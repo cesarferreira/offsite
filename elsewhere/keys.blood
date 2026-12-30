@@ -1,0 +1,86 @@
+namespace elsewhere
+
+// Translates the native window's raw host events into elsewhered commands. Kept pure (no
+// window, no socket) so it is tested without a display.
+
+pub const EV_MOVE: u32 = 3
+pub const EV_DOWN: u32 = 4
+pub const EV_UP: u32 = 5
+pub const EV_SCROLL: u32 = 6
+pub const EV_KEY: u32 = 7
+pub const EV_TEXT: u32 = 8
+pub const EV_KEY_UP: u32 = 18
+
+pub const MOD_CMD: u32 = 1
+pub const MOD_CTRL: u32 = 8
+
+/// The DOM key, DOM code and Windows virtual key code for a named host key, or `.None` for keys
+/// that arrive as text instead.
+pub fn named_key(host_code: i32) -> Option<(str, str, u64)> {
+    match host_code {
+        13 => .Some(("Enter", "Enter", 13)),
+        // Hosts send Space as a named key, not text. "Space" stands in for the DOM key " " because
+        // the command line is space-separated; elsewhered maps it back.
+        32 => .Some(("Space", "Space", 32)),
+        9 => .Some(("Tab", "Tab", 9)),
+        27 => .Some(("Escape", "Escape", 27)),
+        127 => .Some(("Backspace", "Backspace", 8)),
+        63272 => .Some(("Delete", "Delete", 46)),
+        63232 => .Some(("ArrowUp", "ArrowUp", 38)),
+        63233 => .Some(("ArrowDown", "ArrowDown", 40)),
+        63234 => .Some(("ArrowLeft", "ArrowLeft", 37)),
+        63235 => .Some(("ArrowRight", "ArrowRight", 39)),
+        63273 => .Some(("Home", "Home", 36)),
+        63275 => .Some(("End", "End", 35)),
+        63276 => .Some(("PageUp", "PageUp", 33)),
+        63277 => .Some(("PageDown", "PageDown", 34)),
+        _ => .None,
+    }
+}
+
+fn button_name(mods: u32) -> str {
+    // pkg/ui packs the button into bits 4..5 of `mods` on EV_DOWN/EV_UP: 1 right, 2 middle.
+    match (mods >> 4) & 3 {
+        1 => "right",
+        2 => "middle",
+        _ => "left",
+    }
+}
+
+/// One host event as a daemon command. `top` is the height of the client's own toolbar, in
+/// points, above the remote page; `(px, py)` is the last pointer position in page coordinates,
+/// which wheel events need so Chromium scrolls the element under the pointer. Points map 1:1 to
+/// CSS pixels in this spike.
+pub fn host_to_command(kind: u32, mods: u32, a: i32, b: i32, top: f32, px: i64, py: i64) -> Option<str> {
+    let x: i64 = (a.to_f32() / 16.0).to_i64()
+    let y: i64 = (b.to_f32() / 16.0 - top).to_i64()
+    if kind == EV_MOVE {
+        if y < 0 { return .None }
+        return .Some("move $x $y")
+    }
+    if kind == EV_DOWN || kind == EV_UP {
+        if y < 0 { return .None }
+        let verb: str = if kind == EV_DOWN { "down" } else { "up" }
+        return .Some("$verb $x $y ${button_name(mods)} 1")
+    }
+    if kind == EV_SCROLL {
+        // Host deltas use content-motion sign in 1/16 pt; CDP wants viewport motion in px.
+        let dx: i64 = (0.0 - a.to_f32() / 16.0).to_i64()
+        let dy: i64 = (0.0 - b.to_f32() / 16.0).to_i64()
+        if dx == 0 && dy == 0 { return .None }
+        return .Some("wheel $px $py $dx $dy")
+    }
+    if kind == EV_KEY || kind == EV_KEY_UP {
+        let .Some((key, code, vk)) = named_key(a) else { return .None }
+        let verb: str = if kind == EV_KEY { "keydown" } else { "keyup" }
+        return .Some("$verb $key $code $vk")
+    }
+    if kind == EV_TEXT {
+        if (mods & (MOD_CMD | MOD_CTRL)) != 0 || b < 32 || b == 127 { return .None }
+        let .Some(c) = std.text.Char.check(b.to_u32()) else { return .None }
+        let s: str = ""
+        std.text.push_char(mut s, c)
+        return .Some("text $s")
+    }
+    .None
+}

@@ -1,0 +1,188 @@
+namespace elsewhered
+
+// Client command grammar (one command per CMD message, fields separated by single spaces):
+//
+//   move X Y                     mouse moved (not timed: hover rarely repaints)
+//   down X Y BUTTON CLICKS       mouse pressed  (BUTTON: left | middle | right)
+//   up X Y BUTTON CLICKS         mouse released
+//   wheel X Y DX DY              wheel / trackpad scroll, CSS pixels
+//   keydown KEY CODE VK          key pressed  (DOM key, DOM code, Windows virtual key code)
+//   keyup KEY CODE VK            key released
+//   text STRING                  insert text (everything after "text ")
+//   nav URL                      navigate
+//   back | forward | reload
+//   size W H                     viewport size in CSS pixels
+//   quality Q                    JPEG quality 1..100 (restarts the screencast)
+//   ping T                       answered with PONG T by the daemon itself
+//
+// Coordinates are integers in viewport CSS pixels.
+
+pub enum Action {
+    /// A CDP command for the page session: method and its params as a JSON object.
+    Cdp { method: str, params: str, is_input: bool },
+    Pong(u64),
+    Resize { width: u64, height: u64 },
+    Quality(u64),
+}
+
+pub struct BadCommand {
+    pub why: str,
+}
+
+pub fn parse_command(line: str) -> Action fails { BadCommand } {
+    let parts: Vec<str> = line.split(" ")
+    let verb: str = parts[0].clone()
+    match verb {
+        "move" => mouse(parts, "mouseMoved")?,
+        "down" => mouse(parts, "mousePressed")?,
+        "up" => mouse(parts, "mouseReleased")?,
+        "wheel" => {
+            need(parts, 5)?
+            let p: std.bytes.Bytes = std.bytes.Bytes.new()
+            p.push_str("{\"type\":\"mouseWheel\",\"x\":")
+            p.push_i64(int(parts, 1)?)
+            p.push_str(",\"y\":")
+            p.push_i64(int(parts, 2)?)
+            p.push_str(",\"deltaX\":")
+            p.push_i64(int(parts, 3)?)
+            p.push_str(",\"deltaY\":")
+            p.push_i64(int(parts, 4)?)
+            p.push_str("}")
+            Action.Cdp { method: "Input.dispatchMouseEvent", params: to_str(move p), is_input: true }
+        },
+        "keydown" => key(parts, "rawKeyDown")?,
+        "keyup" => key(parts, "keyUp")?,
+        "text" => {
+            if line.len() <= 5 { fail BadCommand { why: "text needs a string" } }
+            let p: std.bytes.Bytes = std.bytes.Bytes.new()
+            p.push_str("{\"text\":")
+            std.json.push_str(mut p, line[5..line.len()].clone())
+            p.push_str("}")
+            Action.Cdp { method: "Input.insertText", params: to_str(move p), is_input: true }
+        },
+        "nav" => {
+            need(parts, 2)?
+            let p: std.bytes.Bytes = std.bytes.Bytes.new()
+            p.push_str("{\"url\":")
+            std.json.push_str(mut p, normalize_url(parts[1]))
+            p.push_str("}")
+            Action.Cdp { method: "Page.navigate", params: to_str(move p), is_input: false }
+        },
+        "back" => eval("history.back()"),
+        "forward" => eval("history.forward()"),
+        "reload" => Action.Cdp { method: "Page.reload", params: "{}", is_input: false },
+        "size" => {
+            need(parts, 3)?
+            let w: i64 = int(parts, 1)?
+            let h: i64 = int(parts, 2)?
+            if w < 100 || h < 100 || w > 8192 || h > 8192 { fail BadCommand { why: "size out of range" } }
+            Action.Resize { width: w.to_u64(), height: h.to_u64() }
+        },
+        "quality" => {
+            need(parts, 2)?
+            let q: i64 = int(parts, 1)?
+            if q < 1 || q > 100 { fail BadCommand { why: "quality must be 1..100" } }
+            Action.Quality(q.to_u64())
+        },
+        "ping" => {
+            need(parts, 2)?
+            let t: u64 = std.num.parse_u64(parts[1]) catch { _ => fail BadCommand { why: "bad ping" } }
+            Action.Pong(t)
+        },
+        _ => fail BadCommand { why: "unknown command: $verb" },
+    }
+}
+
+/// Adds a scheme to bare hosts so typing `example.com` in the omnibar works: `http://` for
+/// `localhost` and IPv4 literals (local dev servers rarely speak TLS), `https://` otherwise.
+pub fn normalize_url(u: str) -> str {
+    if u.contains("://") || u.starts_with("about:") || u.starts_with("data:") {
+        return u.clone()
+    }
+    let host_end: u64 = u.find("/") ?? u.len()
+    let hostport: str = u[0..host_end].clone()
+    let colon: u64 = hostport.find(":") ?? hostport.len()
+    let host: str = hostport[0..colon].clone()
+    let ipv4: bool = !host.is_empty() && loop (i: u64 = 0) {
+        if i >= host.len() { break true }
+        let b: u8 = host.byte(i)
+        if !((b >= '0' && b <= '9') || b == '.') { break false }
+        continue(i + 1)
+    }
+    if host == "localhost" || ipv4 { "http://$u" } else { "https://$u" }
+}
+
+/// Params for `Emulation.setDeviceMetricsOverride`.
+pub fn metrics_params(width: u64, height: u64) -> str {
+    "{\"width\":$width,\"height\":$height,\"deviceScaleFactor\":1,\"mobile\":false}"
+}
+
+/// Params for `Page.startScreencast`.
+pub fn screencast_params(quality: u64, width: u64, height: u64) -> str {
+    "{\"format\":\"jpeg\",\"quality\":$quality,\"maxWidth\":$width,\"maxHeight\":$height,\"everyNthFrame\":1}"
+}
+
+fn mouse(parts: Vec<str>, kind: str) -> Action fails { BadCommand } {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_str("{\"type\":\"$kind\",\"x\":")
+    if kind == "mouseMoved" {
+        need(parts, 3)?
+        p.push_i64(int(parts, 1)?)
+        p.push_str(",\"y\":")
+        p.push_i64(int(parts, 2)?)
+        p.push_str(",\"button\":\"none\"}")
+    } else {
+        need(parts, 5)?
+        let button: str = parts[3].clone()
+        if button != "left" && button != "middle" && button != "right" {
+            fail BadCommand { why: "bad button: $button" }
+        }
+        p.push_i64(int(parts, 1)?)
+        p.push_str(",\"y\":")
+        p.push_i64(int(parts, 2)?)
+        p.push_str(",\"button\":\"$button\",\"clickCount\":")
+        p.push_i64(int(parts, 4)?)
+        p.push_str("}")
+    }
+    Action.Cdp { method: "Input.dispatchMouseEvent", params: to_str(move p), is_input: kind != "mouseMoved" }
+}
+
+fn key(parts: Vec<str>, kind: str) -> Action fails { BadCommand } {
+    need(parts, 4)?
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Enter and Space must carry text, or Chromium never fires keypress: forms do not submit and
+    // no space is typed. "Space" is the wire name for the DOM key " ".
+    let space: bool = parts[1] == "Space"
+    let text: str = if kind != "rawKeyDown" { "" } else if parts[1] == "Enter" { "\\r" } else if space { " " } else { "" }
+    let t: str = if text != "" { "keyDown" } else { kind.clone() }
+    p.push_str("{\"type\":\"$t\",\"key\":")
+    std.json.push_str(mut p, if space { " " } else { parts[1].clone() })
+    p.push_str(",\"code\":")
+    std.json.push_str(mut p, parts[2])
+    p.push_str(",\"windowsVirtualKeyCode\":")
+    p.push_i64(int(parts, 3)?)
+    if text != "" { p.push_str(",\"text\":\"$text\"") }
+    p.push_str("}")
+    Action.Cdp { method: "Input.dispatchKeyEvent", params: to_str(move p), is_input: true }
+}
+
+fn eval(expr: str) -> Action {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_str("{\"expression\":")
+    std.json.push_str(mut p, expr)
+    p.push_str("}")
+    Action.Cdp { method: "Runtime.evaluate", params: to_str(move p), is_input: false }
+}
+
+fn need(parts: Vec<str>, n: u64) fails { BadCommand } {
+    if parts.len() != n { fail BadCommand { why: "${parts[0]} takes ${n - 1} arguments" } }
+}
+
+fn int(parts: Vec<str>, i: u64) -> i64 fails { BadCommand } {
+    std.num.parse_i64(parts[i]) catch { _ => fail BadCommand { why: "not a number: ${parts[i]}" } }
+}
+
+fn to_str(move b: std.bytes.Bytes) -> str {
+    // Only ever built from str pieces and JSON escapes, so always valid UTF-8.
+    b.to_str() ?? ""
+}

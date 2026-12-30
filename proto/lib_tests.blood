@@ -1,0 +1,35 @@
+namespace proto
+
+test "round-trips text, u64 and frame messages through a split stream" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_text(CMD, "nav https://example.com", mut out)
+    encode_u64(PONG, 1234567890123, mut out)
+    encode_frame(FrameHeader { t_ns: 7, input_ns: 9, width: 1280, height: 800 }, [0xffu8, 0xd8u8, 0xd9u8], mut out)
+    let all: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+
+    // Feed one byte at a time: the decoder must reassemble across arbitrary splits.
+    let d: Decoder = Decoder.new()
+    let got: Vec<Message> = []
+    for i in 0..all.len() {
+        d.push(all.slice(i, i + 1))
+        loop {
+            let .Some(m) = d.next()? else { break }
+            got.push(m)
+        }
+    }
+    assert got.len() == 3
+    assert got[0].kind == CMD
+    assert std.text.from_utf8(got[0].payload.clone())? == "nav https://example.com"
+    assert got[1].kind == PONG && read_u64_le(got[1].payload.view_of(), 0) == 1234567890123
+    assert got[2].kind == FRAME
+    let .Some(h) = frame_header(got[2].payload.view_of()) else { assert false; return }
+    assert h.t_ns == 7 && h.input_ns == 9 && h.width == 1280 && h.height == 800
+    assert got[2].payload.len() == FRAME_HEADER_LEN + 3
+}
+
+test "refuses absurd lengths" {
+    let d: Decoder = Decoder.new()
+    d.push([0xffu8, 0xffu8, 0xffu8, 0x7fu8, 1u8])
+    let refused: bool = try { let _ = d.next()?; false } catch { TooLarge { .. } => true }
+    assert refused
+}

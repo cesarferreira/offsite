@@ -1,0 +1,123 @@
+namespace proto
+
+// Wire format between the Elsewhere client and elsewhered, over one TCP stream.
+//
+//   message = len: u32 LE (kind + payload) | kind: u8 | payload: [u8]
+//
+// Server -> client:
+//   FRAME: t_ns u64 | input_ns u64 | width u32 | height u32 | jpeg bytes
+//          input_ns is the time from the daemon dispatching the oldest unanswered input
+//          to Chromium delivering this frame (0 when no input was pending).
+//   INFO:  UTF-8 text, "url <url>" or "error <text>"
+//   PONG:  echo u64 (the client's PING payload, unchanged)
+// Client -> server:
+//   CMD:   one UTF-8 command line (see elsewhered/input.blood for the grammar)
+
+pub const FRAME: u8 = 1
+pub const INFO: u8 = 2
+pub const PONG: u8 = 3
+pub const CMD: u8 = 10
+
+// Messages above this are refused, so a corrupt length cannot make a peer allocate gigabytes.
+pub const MAX_MESSAGE: u64 = 32 * 1024 * 1024
+
+pub struct Message {
+    pub kind: u8,
+    pub payload: Vec<u8>,
+}
+
+@derive(Copy)
+pub struct TooLarge {
+    pub len: u64,
+}
+
+@derive(Copy)
+pub struct FrameHeader {
+    pub t_ns: u64,
+    pub input_ns: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub const FRAME_HEADER_LEN: u64 = 24
+
+/// Appends one framed message to `out`.
+pub fn encode(kind: u8, payload: [u8], mut out: std.bytes.Bytes) {
+    out.push_u32_le((payload.len() + 1).to_u32())
+    out.push_byte(kind)
+    out.push_bytes(payload)
+}
+
+pub fn encode_text(kind: u8, text: str, mut out: std.bytes.Bytes) {
+    encode(kind, std.bytes.of_str(text), mut out)
+}
+
+pub fn encode_frame(h: FrameHeader, jpeg: [u8], mut out: std.bytes.Bytes) {
+    out.push_u32_le((jpeg.len() + FRAME_HEADER_LEN + 1).to_u32())
+    out.push_byte(FRAME)
+    out.push_u64_le(h.t_ns)
+    out.push_u64_le(h.input_ns)
+    out.push_u32_le(h.width)
+    out.push_u32_le(h.height)
+    out.push_bytes(jpeg)
+}
+
+pub fn encode_u64(kind: u8, v: u64, mut out: std.bytes.Bytes) {
+    out.push_u32_le(9)
+    out.push_byte(kind)
+    out.push_u64_le(v)
+}
+
+pub fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+pub fn read_u64_le(b: [u8], at: u64) -> u64 {
+    read_u32_le(b, at).to_u64() | (read_u32_le(b, at + 4).to_u64() << 32)
+}
+
+/// Reads a FRAME payload's header; `.None` when the payload is too short.
+pub fn frame_header(payload: [u8]) -> Option<FrameHeader> {
+    if payload.len() < FRAME_HEADER_LEN { return .None }
+    .Some(FrameHeader {
+        t_ns: read_u64_le(payload, 0),
+        input_ns: read_u64_le(payload, 8),
+        width: read_u32_le(payload, 16),
+        height: read_u32_le(payload, 20),
+    })
+}
+
+/// Splits a byte stream back into messages. Push bytes as they arrive, then call `next`
+/// until it returns `.None`.
+pub struct Decoder {
+    priv buf: Vec<u8>,
+    priv start: u64,
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder { buf: [], start: 0 }
+}
+
+pub fn Decoder.push(mut d: Decoder, data: [u8]) {
+    if d.start > 0 && d.start == d.buf.len() {
+        d.buf.clear()
+        d.start = 0
+    }
+    for b in data { d.buf.push(b) }
+}
+
+pub fn Decoder.next(mut d: Decoder) -> Option<Message> fails { TooLarge } {
+    let avail: u64 = d.buf.len() - d.start
+    if avail < 4 { return .None }
+    let len: u64 = read_u32_le(d.buf.view_of(), d.start).to_u64()
+    if len == 0 || len > MAX_MESSAGE { fail TooLarge { len } }
+    if avail < 4 + len { return .None }
+    let kind: u8 = d.buf[d.start + 4]
+    let payload: Vec<u8> = d.buf.slice(d.start + 5, d.start + 4 + len)
+    d.start = d.start + 4 + len
+    if d.start > 1024 * 1024 {
+        d.buf = d.buf.slice(d.start, d.buf.len())
+        d.start = 0
+    }
+    .Some(Message { kind, payload })
+}

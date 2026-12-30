@@ -1,0 +1,197 @@
+namespace elsewhere
+
+// The native client window: a toolbar (address / status) above the remote page's frames.
+// Input is taken raw from the host window and forwarded; pkg/ui only draws.
+//
+// Shortcuts (Cmd on macOS, Ctrl on Linux): L edit address, [ back, ] forward, R reload.
+
+pub const TOOLBAR_H: f32 = 36.0
+
+@derive(Copy, Eq)
+pub enum Msg { Noop }
+
+pub struct Viewer {
+    pub frame: ui.ImageId,
+    pub fw: f32,
+    pub fh: f32,
+    pub url: str,
+    pub editing: bool,
+    pub draft: str,
+    pub status: str,
+}
+
+impl ui.App<Msg> for Viewer {
+    fn draw(s: Viewer, mut v: ui.View<Msg>) {
+        let bar: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1f2023, 1.0)), pad: ui.Insets.xy(12.0, 9.0) })
+        let addr: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(if s.editing { 0xffffff } else { 0xc8c8c8 }, 1.0)) })
+        let stat: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x8a8a8a, 1.0)) })
+        v.col("root", ui.Box { gap: 0.0 }) { mut v =>
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed(TOOLBAR_H), gap: 12.0, style: bar }) { mut v =>
+                let shown: str = if s.editing { "Go to: ${s.draft}|" } else { s.url.clone() }
+                v.text("addr", shown, addr)
+                v.text("status", s.status.clone(), stat)
+            }
+            if !s.frame.is_none() {
+                v.image("frame", ui.Size { w: s.fw, h: s.fh }, s.frame)
+            }
+        }
+    }
+
+    fn on(mut s: Viewer, msg: Msg, mut cmds: ui.Cmds<Msg>) {}
+}
+
+pub struct WindowConfig {
+    pub addr: str = "127.0.0.1:7878",
+    pub screenshot: str = "",
+    pub screenshot_after_frames: u64 = 120,
+}
+
+/// Opens the client window and runs until it is closed. Returns the exit status.
+pub fn run_window(cfg: WindowConfig) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, ui.WindowHost }
+    fails { std.sys.IoError, proto.TooLarge, LinkError } {
+    let l: Link = Link.connect(cfg.addr)?
+    defer l.close()
+    let width: f32 = 1280.0
+    let height: f32 = 800.0
+    // --screenshot renders offscreen, so the whole client pipeline is checkable without a display.
+    let mode: ui.SurfaceMode = if cfg.screenshot != "" { .Headless { scale: .Scale1x } } else { .Standard {} }
+    let sh: ui.Window = ui.Window.open(width, height + TOOLBAR_H, "Elsewhere", .Dark, mode)
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    let w: ui.Scene<Msg> = ui.Scene.new<Msg>(width, height + TOOLBAR_H)
+    let app: Viewer = Viewer { frame: ui.ImageId.none(), fw: width, fh: height, url: "", editing: false, draft: "", status: "connecting" }
+    l.send("size ${width.to_u64()} ${height.to_u64()}")?
+    let ev: Vec<ui.engine.HostEvent> = Vec.with_capacity(64)
+    for _ in 0u64..64 { ev.push(ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }) }
+    let frames: u64 = 0
+    let shot_taken: bool = false
+    let px: i64 = 0
+    let py: i64 = 0
+    // fps over the last second, for the status line.
+    let window_start: u64 = std.sys.Clock.now()
+    let window_frames: u64 = 0
+    // Where client time goes, summed over the same one-second window (ns).
+    let t_decode: u64 = 0
+    let t_upload: u64 = 0
+    let t_draw: u64 = 0
+    loop {
+        if !sh.is_open() { break }
+        let dirty: bool = false
+        // 1. Host input -> daemon.
+        let n: u64 = sh.poll(1, mut ev.items.slice_mut(0, 64))
+        let quit: bool = false
+        for i in 0..n {
+            let e: ui.engine.HostEvent = ev[i]
+            if e.kind == ui.engine.EV_QUIT { quit = true }
+            if e.kind == EV_MOVE {
+                px = (e.a.to_f32() / 16.0).to_i64()
+                py = (e.b.to_f32() / 16.0 - TOOLBAR_H).to_i64()
+            }
+            let shortcut: bool = (e.mods & (MOD_CMD | MOD_CTRL)) != 0
+            if app.editing {
+                if edit_address(mut app, e) is .Some(cmd) { l.send(cmd)? }
+                dirty = true
+                continue
+            }
+            if shortcut && e.kind == EV_KEY {
+                match e.a {
+                    // Like selecting the whole address in a browser: typing replaces it.
+                    108 => { app.editing = true; app.draft = ""; dirty = true },
+                    91 => l.send("back")?,
+                    93 => l.send("forward")?,
+                    114 => l.send("reload")?,
+                    _ => {},
+                }
+                continue
+            }
+            if host_to_command(e.kind, e.mods, e.a, e.b, TOOLBAR_H, px, py) is .Some(cmd) { l.send(cmd)? }
+        }
+        if quit { break }
+        // 2. Daemon -> screen. Only the newest frame is worth decoding.
+        let latest: Option<proto.Message> = .None
+        loop {
+            let .Some(m) = l.next(0)? else { break }
+            if m.kind == proto.FRAME {
+                latest = .Some(m)
+            } else if m.kind == proto.INFO {
+                let t: str = std.text.from_utf8(m.payload) ?? ""
+                if t.starts_with("url ") { app.url = t[4..t.len()].clone() }
+                if t.starts_with("error ") { app.status = t.clone() }
+                dirty = true
+            }
+        }
+        if latest is .Some(m) {
+            let jpeg: [u8] = m.payload.view_of()[proto.FRAME_HEADER_LEN..m.payload.len()]
+            let t0: u64 = std.sys.Clock.now()
+            let decoded: Option<image.Image> = try { .Some(image.jpeg_decode(jpeg, image.Caps.default(), 8)?) } catch {
+                e => {
+                    app.status = "bad frame: ${std.text.show(e)}"
+                    .None
+                },
+            }
+            let t1: u64 = std.sys.Clock.now()
+            t_decode += t1 - t0
+            if decoded is .Some(img) {
+                app.frame = sh.replace_image(app.frame, img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+                t_upload += std.sys.Clock.now() - t1
+                app.fw = img.w.to_f32()
+                app.fh = img.h.to_f32()
+                frames += 1
+                window_frames += 1
+                dirty = true
+            }
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now - window_start >= 1_000_000_000 {
+            let per: u64 = if window_frames > 0 { window_frames } else { 1 }
+            app.status = "${window_frames} fps  decode ${ms(t_decode / per)} ms  upload ${ms(t_upload / per)} ms  draw ${ms(t_draw / per)} ms"
+            std.sys.Stdio.eprintln("elsewhere: ${app.status}")
+            t_decode = 0
+            t_upload = 0
+            t_draw = 0
+            window_start = now
+            window_frames = 0
+            dirty = true
+        }
+        // 3. Draw.
+        if dirty { w.invalidate() }
+        let td: u64 = std.sys.Clock.now()
+        let kind: ui.engine.FrameKind = w.step_host(app, mut sh)
+        let _ = sh.present(mut w, kind, w.wants_frame())
+        if dirty { t_draw += std.sys.Clock.now() - td }
+        if cfg.screenshot != "" && !shot_taken && frames >= cfg.screenshot_after_frames {
+            let _ = sh.screenshot(cfg.screenshot)
+            shot_taken = true
+            break
+        }
+    }
+    0
+}
+
+/// Address-bar editing: printable text appends, Backspace deletes, Enter navigates, Escape
+/// cancels. Returns the command to send, if any.
+fn edit_address(mut app: Viewer, e: ui.engine.HostEvent) -> Option<str> {
+    if e.kind == EV_TEXT && e.b >= 32 && e.b != 127 && (e.mods & (MOD_CMD | MOD_CTRL)) == 0 {
+        if std.text.Char.check(e.b.to_u32()) is .Some(c) { std.text.push_char(mut app.draft, c) }
+        return .None
+    }
+    if e.kind != EV_KEY { return .None }
+    match e.a {
+        13 => {
+            app.editing = false
+            if app.draft.trim() == "" { return .None }
+            .Some("nav ${app.draft.trim()}")
+        },
+        27 => { app.editing = false; .None },
+        32 => { app.draft.push(" "); .None },
+        127 => {
+            if app.draft.len() > 0 {
+                let cut: u64 = app.draft.floor_char_boundary(app.draft.len() - 1)
+                app.draft = app.draft[0..cut].clone()
+            }
+            .None
+        },
+        _ => .None,
+    }
+}

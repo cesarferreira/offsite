@@ -1,0 +1,23 @@
+namespace elsewhere
+
+test "maps pointer events below the toolbar to page coordinates" {
+    // a and b are points * 16; the toolbar is 36 pt tall.
+    assert host_to_command(EV_DOWN, 0, 100 * 16, 136 * 16, 36.0, 7, 9) == .Some("down 100 100 left 1")
+    assert host_to_command(EV_UP, 1 << 4, 10 * 16, 40 * 16, 36.0, 7, 9) == .Some("up 10 4 right 1")
+    assert host_to_command(EV_MOVE, 0, 5 * 16, 20 * 16, 36.0, 7, 9) == .None
+}
+
+test "flips scroll sign into CDP viewport motion" {
+    assert host_to_command(EV_SCROLL, 0, 0, -48 * 16, 36.0, 7, 9) == .Some("wheel 7 9 0 48")
+    assert host_to_command(EV_SCROLL, 0, 0, 0, 36.0, 7, 9) == .None
+}
+
+test "sends named keys as key events and characters as text" {
+    assert host_to_command(EV_KEY, 0, 13, 0, 0.0, 7, 9) == .Some("keydown Enter Enter 13")
+    assert host_to_command(EV_KEY_UP, 0, 127, 0, 0.0, 7, 9) == .Some("keyup Backspace Backspace 8")
+    assert host_to_command(EV_KEY, 0, 97, 0, 0.0, 7, 9) == .None
+    assert host_to_command(EV_KEY, 0, 32, 0, 0.0, 7, 9) == .Some("keydown Space Space 32")
+    assert host_to_command(EV_TEXT, 0, 0, 0xe9, 0.0, 7, 9) == .Some("text é")
+    assert host_to_command(EV_TEXT, MOD_CMD, 0, 108, 0.0, 7, 9) == .None
+    assert host_to_command(EV_TEXT, 0, 0, 13, 0.0, 7, 9) == .None
+}

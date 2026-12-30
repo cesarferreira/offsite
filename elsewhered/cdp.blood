@@ -1,0 +1,81 @@
+namespace elsewhered
+
+pub struct DaemonError {
+    pub why: str,
+}
+
+/// One CDP connection to the browser endpoint. Page commands go through a flattened
+/// session (`sessionId` on each message), so one WebSocket carries everything.
+pub struct Cdp {
+    priv conn: http.WsConn,
+    priv next_id: u64,
+    pub session: str,
+}
+
+pub fn Cdp.connect(url: str) -> Cdp
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { http.WsConnError } {
+    let cfg: http.WsDialConfig = http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5_000,
+        // Screencast frames arrive as one base64 text message; 4K frames can pass 4 MiB.
+        client: http.WsClientConfig { max_frame_bytes: 32 * 1024 * 1024, max_message_bytes: 32 * 1024 * 1024 },
+    }
+    Cdp { conn: http.WsConn.connect(url, [], .None, cfg)?, next_id: 1, session: "" }
+}
+
+pub fn Cdp.close(move c: Cdp) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    c.conn.abort()
+}
+
+/// Sends a command, to the page session when `page` is true. Returns its id.
+pub fn Cdp.send(mut c: Cdp, method: str, params: str, page: bool) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { http.WsConnError } {
+    let id: u64 = c.next_id
+    c.next_id += 1
+    let m: str = "{\"id\":$id,\"method\":\"$method\""
+    if page { m.push(",\"sessionId\":\"${c.session}\"") }
+    m.push(",\"params\":$params}")
+    c.conn.send_text(m, http.read_deadline(std.sys.Clock.now(), 5_000))?
+    id
+}
+
+/// The next CDP message as JSON text, or `.None` when nothing arrived before `deadline`.
+pub fn Cdp.next(mut c: Cdp, deadline: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { http.WsConnError, DaemonError } {
+    loop {
+        let ev: Option<http.WsEvent> = try {
+            c.conn.next_event(deadline)?
+        } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout { .. }) => return .None,
+            _ => ?,
+        }
+        match move ev {
+            .None => fail DaemonError { why: "chromium closed the DevTools connection" },
+            .Some(.Message(.Text(t))) => return .Some(t),
+            .Some(.Closed(_)) => fail DaemonError { why: "chromium closed the DevTools connection" },
+            .Some(_) => {},
+        }
+    }
+}
+
+/// Sends a command and waits for its response, dropping events that arrive meanwhile.
+/// Use only when no client is attached. Returns the response's `result` object as JSON.
+pub fn Cdp.call(mut c: Cdp, method: str, params: str, page: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { http.WsConnError, DaemonError, std.json.Bad, std.Malformed } {
+    let id: u64 = c.send(method, params, page)?
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 15_000)
+    loop {
+        let .Some(t) = c.next(deadline)? else { fail DaemonError { why: "$method timed out" } }
+        let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(t).view_of())
+        if cur.opt_u64("id")? != .Some(id) { continue }
+        if cur.opt_field("error")? is .Some(e) {
+            fail DaemonError { why: "$method: ${e.opt_str("message")? ?? "error"}" }
+        }
+        return std.text.from_utf8_slice(cur.field("result")?.raw()?)?
+    }
+}

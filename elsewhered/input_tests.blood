@@ -1,0 +1,42 @@
+namespace elsewhered
+
+fn cdp_of(line: str) -> (str, str, bool) fails { BadCommand } {
+    match parse_command(line)? {
+        Action.Cdp { method, params, is_input } => (method, params, is_input),
+        _ => ("", "", false),
+    }
+}
+
+test "translates mouse commands into CDP mouse events" {
+    assert cdp_of("down 10 20 left 1")? == ("Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":10,\"y\":20,\"button\":\"left\",\"clickCount\":1}", true)
+    assert cdp_of("move -3 4")? == ("Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":-3,\"y\":4,\"button\":\"none\"}", false)
+    assert cdp_of("wheel 1 2 0 -120")? == ("Input.dispatchMouseEvent", "{\"type\":\"mouseWheel\",\"x\":1,\"y\":2,\"deltaX\":0,\"deltaY\":-120}", true)
+}
+
+test "escapes key and text payloads as JSON" {
+    assert cdp_of("keydown Enter Enter 13")? == ("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":\"Enter\",\"code\":\"Enter\",\"windowsVirtualKeyCode\":13,\"text\":\"\\r\"}", true)
+    assert cdp_of("keydown Space Space 32")? == ("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":\" \",\"code\":\"Space\",\"windowsVirtualKeyCode\":32,\"text\":\" \"}", true)
+    assert cdp_of("keyup Space Space 32")? == ("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":\" \",\"code\":\"Space\",\"windowsVirtualKeyCode\":32}", true)
+    assert cdp_of("keydown Backspace Backspace 8")? == ("Input.dispatchKeyEvent", "{\"type\":\"rawKeyDown\",\"key\":\"Backspace\",\"code\":\"Backspace\",\"windowsVirtualKeyCode\":8}", true)
+    assert cdp_of("text say \"hi\" now")? == ("Input.insertText", "{\"text\":\"say \\\"hi\\\" now\"}", true)
+}
+
+test "navigation adds https to bare hosts and is not timed as input" {
+    assert cdp_of("nav example.com")? == ("Page.navigate", "{\"url\":\"https://example.com\"}", false)
+    assert cdp_of("nav about:blank")? == ("Page.navigate", "{\"url\":\"about:blank\"}", false)
+    assert normalize_url("127.0.0.1:8099/t.html") == "http://127.0.0.1:8099/t.html"
+    assert normalize_url("localhost:3000") == "http://localhost:3000"
+    assert normalize_url("news.ycombinator.com/item?id=1") == "https://news.ycombinator.com/item?id=1"
+    assert normalize_url("http://example.com") == "http://example.com"
+}
+
+test "answers ping locally and validates size and quality" {
+    assert parse_command("ping 42")? is Action.Pong(42)
+    assert parse_command("size 1280 800")? is Action.Resize { width: 1280, height: 800 }
+    assert parse_command("quality 70")? is Action.Quality(70)
+    let bad: Vec<str> = ["size 5 5", "quality 0", "down 1 2 left", "down 1 2 thumb 1", "launch", "move x 1"]
+    for l in bad {
+        let refused: bool = try { let _ = parse_command(l)?; false } catch { BadCommand { .. } => true }
+        assert refused
+    }
+}

@@ -1,0 +1,58 @@
+namespace elsewhered
+
+pub struct Chrome {
+    pub child: std.sys.IoChild,
+    pub ws_url: str,
+}
+
+pub struct LaunchOptions {
+    pub binary: str,
+    pub profile: str,
+    pub width: u64,
+    pub height: u64,
+    pub no_sandbox: bool,
+}
+
+/// Starts Chromium headless with a DevTools port of its choosing and waits for it to write
+/// `DevToolsActivePort` into the profile. The profile directory persists cookies and sessions
+/// between daemon runs.
+pub fn Chrome.launch(o: LaunchOptions) -> Chrome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, DaemonError } {
+    std.sys.Fs.make_dir_all(o.profile)?
+    let port_file: str = std.path.join(o.profile, "DevToolsActivePort")
+    // A stale file from an earlier run would point at a dead port.
+    if std.sys.Fs.exists(port_file)? { std.sys.Fs.write(port_file, [])? }
+    let cmd: std.sys.Command = std.sys.command(o.binary)
+    cmd.args = [
+        "--headless=new",
+        "--remote-debugging-port=0",
+        "--remote-debugging-address=127.0.0.1",
+        "--user-data-dir=${o.profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--window-size=${o.width},${o.height}",
+    ]
+    // Containers often forbid the user namespaces Chromium's sandbox needs. Opt-in only.
+    if o.no_sandbox { cmd.args.push("--no-sandbox") }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stdout = .Null
+    opts.stderr = .File { path: std.path.join(o.profile, "chrome.log"), append: true }
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
+    errdefer child.abort()
+    let deadline: u64 = std.sys.Clock.now() + 15_000_000_000
+    let text: str = loop {
+        let t: str = std.sys.Fs.read_text(port_file) ?? ""
+        if t.lines().len() >= 2 { break t }
+        if child.try_wait()? is .Some(_) {
+            fail DaemonError { why: "chromium exited during startup; see ${o.profile}/chrome.log" }
+        }
+        if std.sys.Clock.now() > deadline {
+            fail DaemonError { why: "chromium did not open a DevTools port within 15s" }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let lines: Vec<str> = text.lines()
+    Chrome { child, ws_url: "ws://127.0.0.1:${lines[0].trim()}${lines[1].trim()}" }
+}

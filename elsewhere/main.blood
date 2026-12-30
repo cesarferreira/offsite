@@ -1,0 +1,72 @@
+namespace elsewhere
+
+const USAGE: str = "usage:\n  elsewhere connect [HOST:PORT] [--screenshot PNG]   open the browser window\n  elsewhere probe [--addr HOST:PORT] [--out DIR] [--clicks N] [--quality Q] [SITE...]   measure latency and fps\n"
+
+pub fn parse_window_args(args: Vec<str>) -> WindowConfig fails { LinkError } {
+    let c: WindowConfig = WindowConfig {}
+    loop (i: u64 = 1) {
+        if i >= args.len() { break }
+        let a: str = args[i].clone()
+        if a == "--screenshot" {
+            if i + 1 >= args.len() { fail LinkError { why: "missing value for --screenshot" } }
+            c.screenshot = args[i + 1].clone()
+            continue(i + 2)
+        }
+        if a.starts_with("--") { fail LinkError { why: "unknown flag $a\n$USAGE" } }
+        c.addr = a
+        continue(i + 1)
+    }
+    c
+}
+
+pub fn parse_probe_args(args: Vec<str>) -> ProbeConfig fails { LinkError } {
+    let c: ProbeConfig = ProbeConfig {}
+    loop (i: u64 = 1) {
+        if i >= args.len() { break }
+        let a: str = args[i].clone()
+        if !a.starts_with("--") {
+            c.sites.push(a)
+            continue(i + 1)
+        }
+        if i + 1 >= args.len() { fail LinkError { why: "missing value for $a" } }
+        let v: str = args[i + 1].clone()
+        match a {
+            "--addr" => c.addr = v,
+            "--out" => c.out = v,
+            "--clicks" => c.clicks = std.num.parse_u64(v) catch { _ => fail LinkError { why: "bad --clicks" } },
+            "--quality" => c.quality = std.num.parse_u64(v) catch { _ => fail LinkError { why: "bad --quality" } },
+            _ => fail LinkError { why: "unknown flag $a\n$USAGE" },
+        }
+        continue(i + 2)
+    }
+    c
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args: Vec<str> = std.os.args()
+        if args.is_empty() || (args[0] != "probe" && args[0] != "connect") {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let msg: str = try {
+            if args[0] == "connect" {
+                let status: u8 = run_window(parse_window_args(args)?)?
+                if status != 0 { return status }
+            } else {
+                let report: str = probe(parse_probe_args(args)?)?
+                std.sys.Stdio.write_out(std.bytes.of_str(report).view_of())?
+            }
+            ""
+        } catch {
+            LinkError { why } => why,
+            std.sys.IoError { kind, path } => "io error: ${std.text.show(kind)} $path",
+            proto.TooLarge { len } => "daemon sent an oversized message ($len bytes)",
+        }
+        if msg != "" {
+            std.sys.Stdio.eprintln("elsewhere: $msg")
+            return 1
+        }
+    }
+    0
+}
