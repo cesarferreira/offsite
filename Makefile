@@ -1,4 +1,4 @@
-# Elsewhere: build, test and package. Wraps scripts/ so there is one way to do each thing.
+# Offsite: build, test and package. Wraps scripts/ so there is one way to do each thing.
 # Needs Blood 0.0.19 on PATH and Clang 20+ in $$BLOOD_CC (on macOS the Xcode clang is found).
 # Pass script options through ARGS, e.g. `make install-daemon ARGS="--chrome /path/to/chrome"`.
 
@@ -13,12 +13,12 @@ help: ## List the targets
 all: ## Build both binaries and run the unit tests
 	scripts/build.sh all
 
-build: daemon client ## Build bin/elsewhered and bin/elsewhere (no tests)
+build: daemon client ## Build bin/offsited and bin/offsite (no tests)
 
-daemon: ## Build bin/elsewhered only (all the Mac mini needs)
+daemon: ## Build bin/offsited only (all the Mac mini needs)
 	scripts/build.sh daemon
 
-client: ## Build bin/elsewhere only
+client: ## Build bin/offsite only
 	scripts/build.sh client
 
 test: ## Run the unit tests
@@ -30,13 +30,13 @@ check: ## Type-check every package
 lint: ## Lint every package
 	blood lint
 
-app: client ## Wrap the client into dist/Elsewhere.app (ARGS: --addr ssh:HOST, --out DIR)
+app: client ## Wrap the client into dist/Offsite.app (ARGS: --addr ssh:HOST, --out DIR)
 	scripts/make-app.sh $(ARGS)
 
-install-daemon: daemon ## Install elsewhered as a login service (ARGS: --blood-browser PATH | --chrome PATH ...)
+install-daemon: daemon ## Install offsited as a login service (ARGS: --blood-browser PATH | --chrome PATH ...)
 	scripts/install-daemon.sh $(ARGS)
 
-uninstall-daemon: ## Stop and remove the service (keeps ~/.elsewhere)
+uninstall-daemon: ## Stop and remove the service (keeps ~/.offsite)
 	scripts/install-daemon.sh --uninstall
 
 clean: ## Remove build outputs (bin/, dist/)

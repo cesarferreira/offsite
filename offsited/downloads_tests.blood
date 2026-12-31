@@ -1,0 +1,19 @@
+namespace offsited
+
+test "chunks a file and reports progress" {
+    let d: Download = Download { id: 2, guid: "g", name: "a.bin", total: CHUNK * 2 + 10, phase: .Sending }
+    assert next_chunk_len(d) == CHUNK
+    d.sent = CHUNK * 2
+    assert next_chunk_len(d) == 10
+    d.sent = d.total
+    assert next_chunk_len(d) == 0
+    let empty: Download = Download { id: 3, guid: "h", name: "empty", phase: .Sending }
+    assert next_chunk_len(empty) == 0
+    assert download_by_guid([d.clone(), empty.clone()], "h") == .Some(1)
+    assert download_by_id([d.clone(), empty.clone()], 3) == .Some(1)
+    assert download_by_id([d.clone()], 9) == .None
+    assert download_state(d) == .Ready
+    assert download_state(Download { id: 4, guid: "i", name: "x" }) == .Fetching
+    let m: proto.ServerMsg = download_msg(empty, .Fetched)
+    assert m == proto.ServerMsg.Download { id: 3, name: "empty", received: 0, total: 0, state: .Fetched }
+}

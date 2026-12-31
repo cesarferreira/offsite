@@ -1,5 +1,5 @@
 Workspace {
-    members: ["proto", "elsewhered", "elsewhere"]
+    members: ["proto", "offsited", "offsite"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

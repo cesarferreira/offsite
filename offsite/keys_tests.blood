@@ -1,0 +1,101 @@
+namespace offsite
+
+/// One host event: kind, mods, a, b, t_ns.
+@derive(Copy)
+struct Ev {
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    t: u64,
+}
+
+fn run_events(mut m: Mapper, evs: Vec<Ev>) -> Vec<proto.ClientMsg> {
+    let out: Vec<proto.ClientMsg> = []
+    for e in evs { m.event(e.kind, e.mods, e.a, e.b, e.t, mut out) }
+    m.flush_pending(mut out)
+    out
+}
+
+fn ev(kind: u32, mods: u32, a: i32, b: i32, t: u64) -> Ev {
+    Ev { kind, mods, a, b, t }
+}
+
+test "maps pointer events below the toolbar to page coordinates and counts double clicks" {
+    let m: Mapper = Mapper { top: 36.0 }
+    let ms: u64 = 1_000_000
+    let got: Vec<proto.ClientMsg> = run_events(mut m, [
+        ev(EV_MOVE, 0, 5 * 16, 20 * 16, 0),
+        ev(EV_DOWN, 0, 100 * 16, 136 * 16, 10 * ms),
+        ev(EV_UP, 0, 100 * 16, 136 * 16, 20 * ms),
+        ev(EV_DOWN, 0, 101 * 16, 137 * 16, 200 * ms),
+        ev(EV_UP, 0, 101 * 16, 137 * 16, 210 * ms),
+        ev(EV_DOWN, 1 << 4, 10 * 16, 40 * 16, 2000 * ms),
+        ev(EV_UP, 1 << 4, 10 * 16, 40 * 16, 2010 * ms),
+        // An up whose down landed on the toolbar is dropped.
+        ev(EV_DOWN, 0, 10 * 16, 10 * 16, 3000 * ms),
+        ev(EV_UP, 0, 10 * 16, 40 * 16, 3010 * ms),
+    ])
+    let want: Vec<proto.ClientMsg> = [
+        proto.ClientMsg.Mouse { action: .Down, x: 100, y: 100, button: .Left, clicks: 1, mods: 0 },
+        proto.ClientMsg.Mouse { action: .Up, x: 100, y: 100, button: .Left, clicks: 1, mods: 0 },
+        proto.ClientMsg.Mouse { action: .Down, x: 101, y: 101, button: .Left, clicks: 2, mods: 0 },
+        proto.ClientMsg.Mouse { action: .Up, x: 101, y: 101, button: .Left, clicks: 2, mods: 0 },
+        proto.ClientMsg.Mouse { action: .Down, x: 10, y: 4, button: .Right, clicks: 1, mods: 0 },
+        proto.ClientMsg.Mouse { action: .Up, x: 10, y: 4, button: .Right, clicks: 1, mods: 0 },
+    ]
+    assert got == want
+}
+
+test "flips scroll sign into CDP viewport motion at the pointer" {
+    let m: Mapper = Mapper { top: 36.0 }
+    let got: Vec<proto.ClientMsg> = run_events(mut m, [
+        ev(EV_MOVE, 0, 7 * 16, 45 * 16, 0),
+        ev(EV_SCROLL, MOD_SHIFT, 0, -48 * 16, 0),
+        ev(EV_SCROLL, 0, 0, 0, 0),
+    ])
+    let want: Vec<proto.ClientMsg> = [
+        proto.ClientMsg.Mouse { action: .Move, x: 7, y: 9, button: .None, clicks: 0, mods: 0 },
+        proto.ClientMsg.Wheel { x: 7, y: 9, dx: 0, dy: 48, mods: proto.MOD_SHIFT },
+    ]
+    assert got == want
+}
+
+test "pairs printable keydowns with their text and keeps shortcuts textless" {
+    let m: Mapper = Mapper { top: 36.0 }
+    let got: Vec<proto.ClientMsg> = run_events(mut m, [
+        ev(EV_KEY, MOD_SHIFT, 97, 0, 0),
+        ev(EV_TEXT, MOD_SHIFT, 0, 65, 0),
+        ev(EV_KEY_UP, MOD_SHIFT, 97, 0, 0),
+        ev(EV_KEY, 0, 32, 0, 0),
+        ev(EV_KEY, MOD_CMD, 97, 0, 0),
+        ev(EV_TEXT, MOD_CMD, 0, 97, 0),
+        ev(EV_KEY, 0, 127, 0, 0),
+        // Text with no keydown (Linux hosts, input methods) becomes a whole keystroke.
+        ev(EV_TEXT, MOD_SHIFT, 0, 66, 0),
+        ev(EV_TEXT, 0, 0, 0xe9, 0),
+        // A keyup whose keydown was never sent (an intercepted shortcut) is dropped.
+        ev(EV_KEY_UP, 0, 108, 0, 0),
+    ])
+    let want: Vec<proto.ClientMsg> = [
+        proto.ClientMsg.Key { down: true, key: "A", code: "KeyA", vk: 65, text: "A", mods: proto.MOD_SHIFT },
+        proto.ClientMsg.Key { down: false, key: "a", code: "KeyA", vk: 65, text: "", mods: proto.MOD_SHIFT },
+        proto.ClientMsg.Key { down: true, key: " ", code: "Space", vk: 32, text: " ", mods: 0 },
+        proto.ClientMsg.Key { down: true, key: "a", code: "KeyA", vk: 65, text: "", mods: proto.MOD_PRIMARY },
+        proto.ClientMsg.Key { down: true, key: "Backspace", code: "Backspace", vk: 8, text: "", mods: 0 },
+        proto.ClientMsg.Key { down: true, key: "B", code: "KeyB", vk: 66, text: "B", mods: proto.MOD_SHIFT },
+        proto.ClientMsg.Key { down: false, key: "B", code: "KeyB", vk: 66, text: "", mods: proto.MOD_SHIFT },
+        proto.ClientMsg.Key { down: true, key: "é", code: "", vk: 0, text: "é", mods: 0 },
+        proto.ClientMsg.Key { down: false, key: "é", code: "", vk: 0, text: "", mods: 0 },
+    ]
+    assert got == want
+}
+
+test "maps keys to US-layout codes and host modifiers to protocol modifiers" {
+    assert key_code(97) == ("KeyA", 65)
+    assert key_code(90) == ("KeyZ", 90)
+    assert key_code(55) == ("Digit7", 55)
+    assert key_code(47) == ("Slash", 191)
+    assert proto_mods(MOD_CMD | MOD_CTRL) == proto.MOD_PRIMARY
+    assert proto_mods(MOD_CTRL | MOD_ALT) == proto.MOD_CTRL | proto.MOD_ALT
+}

@@ -1,6 +1,6 @@
 namespace proto
 
-// Elsewhere wire protocol, version 2. One TCP stream, client <-> elsewhered.
+// Offsite wire protocol, version 2. One TCP stream, client <-> offsited.
 //
 //   message = len: u32 LE (kind + body) | kind: u8 | body
 //

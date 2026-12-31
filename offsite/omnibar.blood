@@ -1,0 +1,57 @@
+namespace offsite
+
+// What typed omnibar text means, decided here so only the action goes to the daemon: an
+// address to open, or search terms, which the daemon turns into its search engine's page.
+
+/// The navigation for omnibar text: `Nav.Go` for an address, `Nav.Search` for search terms.
+/// Text is an address when it names a scheme ("https://", "about:", "data:"), or its host part
+/// (up to the first "/", "?" or "#") has no spaces and is "localhost", an IPv4 or bracketed
+/// IPv6 literal, carries a port, or has a dot between non-empty labels. A leading "?" forces a
+/// search, as in browsers.
+pub fn omnibar_nav(text: str) -> proto.ClientMsg {
+    let t: str = text.trim()
+    if t.starts_with("?") { return proto.ClientMsg.Nav { kind: .Search, url: t[1..t.len()].trim() } }
+    if looks_like_address(t) { proto.ClientMsg.Nav { kind: .Go, url: t } } else { proto.ClientMsg.Nav { kind: .Search, url: t } }
+}
+
+pub fn looks_like_address(t: str) -> bool {
+    if t.is_empty() || t.contains(" ") || t.contains("\t") { return false }
+    if t.contains("://") || t.starts_with("about:") || t.starts_with("data:") { return true }
+    let end: u64 = loop (i: u64 = 0) {
+        if i >= t.len() { break i }
+        let b: u8 = t.byte(i)
+        if b == '/' || b == '?' || b == '#' { break i }
+        continue(i + 1)
+    }
+    let host: str = t[0..end].clone()
+    if host.starts_with("[") { return host.contains("]") }
+    let colon: u64 = host.find(":") ?? host.len()
+    let name: str = host[0..colon].clone()
+    if colon < host.len() {
+        // "host:port": the port must be digits, else it is something like "define:word".
+        let port: str = host[colon + 1..host.len()].clone()
+        if port.is_empty() || !all_digits(port) { return false }
+        return !name.is_empty()
+    }
+    if name.len() == 9 && ascii_lower(name) == "localhost" { return true }
+    let parts: Vec<str> = name.split(".")
+    if parts.len() < 2 { return false }
+    for p in parts {
+        if p.is_empty() { return false }
+    }
+    true
+}
+
+fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+fn ascii_lower(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..s.len() { b.push_byte(lower(s.byte(i).to_i32()).to_u8()) }
+    b.to_str() ?? ""
+}

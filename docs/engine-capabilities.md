@@ -1,6 +1,6 @@
 # Engine capabilities
 
-elsewhered drives its engine over the Chrome DevTools Protocol (CDP). Two engines are supported,
+offsited drives its engine over the Chrome DevTools Protocol (CDP). Two engines are supported,
 and the engine is always chosen by name: `--engine blood` (the default) or `--engine chromium`.
 A running daemon never switches engines, and nothing falls back from one engine to the other.
 
@@ -19,12 +19,12 @@ A running daemon never switches engines, and nothing falls back from one engine 
 
 ## How capabilities are decided
 
-`documented_capabilities` in `elsewhered/engine.blood` starts from what each engine's documentation
+`documented_capabilities` in `offsited/engine.blood` starts from what each engine's documentation
 claims. At startup the daemon sends each feature's first command (`Target.getTargets`,
 `Target.setDiscoverTargets`, `Fetch.enable`, `Browser.setDownloadBehavior`) and turns the capability
 off if the engine refuses it. The result is:
 
-- logged: `elsewhered: engine blood: experimental: controlled test pages only; frames by screenshot; no downloads`
+- logged: `offsited: engine blood: experimental: controlled test pages only; frames by screenshot; no downloads`
 - sent to the client in ENGINE after WELCOME. The status line then shows `blood (experimental)`, and
   the limits appear as a notice for 8 s.
 

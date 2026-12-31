@@ -1,0 +1,89 @@
+namespace offsited
+
+// Adaptive JPEG quality. Frames are acked to Chromium only once the client socket has taken
+// them, so a slow link already lowers the frame rate by itself. This controller trades
+// fidelity for frame rate on top of that: when the send queue is busy most of a second the link
+// is the bottleneck and quality drops; after a few calm seconds it climbs back.
+
+/// One second of what was sent.
+@derive(Copy, Eq, Show)
+pub struct Window {
+    pub kbit_s: u64,
+    pub fps: u64,
+    /// Permille of the second the client send queue held data.
+    pub busy_permille: u64,
+    pub quality: u64,
+    pub changed: bool,
+}
+
+pub struct Adapt {
+    pub quality: u64,
+    pub max: u64,
+    pub min: u64 = 25,
+    pub enabled: bool = true,
+    priv start: u64 = 0,
+    priv busy_ns: u64 = 0,
+    priv bytes: u64 = 0,
+    priv frames: u64 = 0,
+    priv calm: u64 = 0,
+}
+
+pub fn Adapt.new(max: u64, enabled: bool) -> Adapt {
+    Adapt { quality: max, max, enabled }
+}
+
+/// Starts a fresh measurement window, as when a client connects.
+pub fn Adapt.reset(mut a: Adapt, now: u64) {
+    a.start = now
+    a.busy_ns = 0
+    a.bytes = 0
+    a.frames = 0
+    a.calm = 0
+}
+
+/// Records a frame of `bytes` handed to the client socket.
+pub fn Adapt.frame(mut a: Adapt, bytes: u64) {
+    a.bytes += bytes
+    a.frames += 1
+}
+
+/// Records `ns` during which the client send queue held unsent bytes.
+pub fn Adapt.busy(mut a: Adapt, ns: u64) {
+    a.busy_ns += ns
+}
+
+/// Closes the window once a second has passed, adjusting quality. `.None` before then.
+pub fn Adapt.tick(mut a: Adapt, now: u64) -> Option<Window> {
+    if a.start == 0 { a.start = now }
+    let elapsed: u64 = now - a.start
+    if elapsed < 1_000_000_000 { return .None }
+    let busy: u64 = std.num.min(a.busy_ns * 1000 / elapsed, 1000)
+    let before: u64 = a.quality
+    if a.enabled {
+        if busy > 500 {
+            let step: u64 = if busy > 800 { 15 } else { 10 }
+            a.quality = if a.quality > a.min + step { a.quality - step } else { a.min }
+            a.calm = 0
+        } else if busy < 150 {
+            a.calm += 1
+            if a.calm >= 3 && a.quality < a.max {
+                a.quality = std.num.min(a.quality + 5, a.max)
+                a.calm = 0
+            }
+        } else {
+            a.calm = 0
+        }
+    }
+    let w: Window = Window {
+        kbit_s: a.bytes * 8 * 1_000_000 / elapsed,
+        fps: a.frames * 1_000_000_000 / elapsed,
+        busy_permille: busy,
+        quality: a.quality,
+        changed: a.quality != before,
+    }
+    a.start = now
+    a.busy_ns = 0
+    a.bytes = 0
+    a.frames = 0
+    .Some(w)
+}

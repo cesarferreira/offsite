@@ -1,0 +1,79 @@
+namespace offsited
+
+fn write_twice(path: str) -> bool needs { std.sys.Fs } fails { DaemonError } {
+    let db: bsqlite.Database = open_store(path)?
+    defer bsqlite.Database.close(move db)
+    let empty: bool = load_tabs(mut db)?.is_empty()
+    save_tabs(mut db, [
+        SavedTab { url: "https://a.example/", title: "A — ü", active: false },
+        SavedTab { url: "https://b.example/?q='x'", title: "", active: true },
+    ])?
+    // Saving again replaces rather than appends.
+    save_tabs(mut db, [
+        SavedTab { url: "https://a.example/", title: "A — ü", active: false },
+        SavedTab { url: "https://b.example/?q='x'", title: "B", active: true },
+    ])?
+    empty
+}
+
+fn read_back(path: str) -> Vec<SavedTab> needs { std.sys.Fs } fails { DaemonError } {
+    let db: bsqlite.Database = open_store(path)?
+    defer bsqlite.Database.close(move db)
+    load_tabs(mut db)?
+}
+
+test "saves and restores tabs across reopening the database" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("offsite-store")?
+        defer dir.close_quiet()
+        let path: str = dir.join("state.db")?
+        assert write_twice(path)?
+        let tabs: Vec<SavedTab> = read_back(path)?
+        assert tabs.len() == 2
+        assert tabs[0] == SavedTab { url: "https://a.example/", title: "A — ü", active: false }
+        assert tabs[1] == SavedTab { url: "https://b.example/?q='x'", title: "B", active: true }
+    }
+}
+
+fn browse(path: str) -> (Vec<proto.Suggestion>, Vec<proto.Suggestion>, Vec<proto.Suggestion>, bool) needs { std.sys.Fs } fails { DaemonError } {
+    let db: bsqlite.Database = open_store(path)?
+    defer bsqlite.Database.close(move db)
+    record_visit(mut db, "https://news.example/", "", 1)?
+    // The title arrives after the URL: same row.
+    record_visit(mut db, "https://news.example/", "News", 2)?
+    record_visit(mut db, "https://docs.example/blood", "Blood docs", 3)?
+    record_visit(mut db, "https://news.example/", "News", 4)?
+    record_visit(mut db, "about:blank", "", 5)?
+    record_visit(mut db, "https://100%.example/", "Percent", 6)?
+    let added: bool = toggle_bookmark(mut db, "https://docs.example/blood", "Blood docs", 7)?
+    let added2: bool = toggle_bookmark(mut db, "https://gone.example/", "Gone", 8)?
+    let removed: bool = !toggle_bookmark(mut db, "https://gone.example/", "Gone", 9)?
+    let marked: bool = added && added2 && removed && is_bookmarked(mut db, "https://docs.example/blood")?
+    (suggest(mut db, "ex", 8)?, suggest(mut db, "100%", 8)?, suggest(mut db, "", 1)?, marked)
+}
+
+test "records history and bookmarks and suggests from both" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("offsite-hist")?
+        defer dir.close_quiet()
+        let (all, pct, one, marked) = browse(dir.join("state.db")?)?
+        assert marked
+        // The bookmark first, then history by visit count; about:blank was never recorded.
+        assert all.len() == 3
+        assert all[0] == proto.Suggestion { url: "https://docs.example/blood", title: "Blood docs", bookmark: true }
+        assert all[1] == proto.Suggestion { url: "https://news.example/", title: "News", bookmark: false }
+        assert all[2].url == "https://100%.example/"
+        // `%` in the query matches only a literal percent sign.
+        assert pct.len() == 1
+        assert pct[0].title == "Percent"
+        assert one.len() == 1
+        assert one[0].bookmark
+    }
+}
+
+test "escapes LIKE wildcards" {
+    assert like_pattern(" a_b%c\\ ") == "%a\\_b\\%c\\\\%"
+    assert worth_recording("https://x/")
+    assert !worth_recording("about:blank")
+    assert !worth_recording("data:text/html,hi")
+}

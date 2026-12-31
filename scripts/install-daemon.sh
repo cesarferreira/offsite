@@ -1,13 +1,13 @@
 #!/bin/sh
-# Installs elsewhered as a per-user service that starts at login and restarts if it exits:
+# Installs offsited as a per-user service that starts at login and restarts if it exits:
 # a launchd agent on macOS, a systemd user unit on Linux.
 #
 #   scripts/install-daemon.sh --blood-browser PATH | --chrome PATH  [--port N] [--prefix DIR] [--url URL] [--allow-downloads]
 #   scripts/install-daemon.sh --print ...     show the service file, change nothing
-#   scripts/install-daemon.sh --uninstall     stop and remove the service (keeps ~/.elsewhere)
+#   scripts/install-daemon.sh --uninstall     stop and remove the service (keeps ~/.offsite)
 #
 # The daemon listens on 127.0.0.1 only (port 7330 by default); clients reach it through an SSH
-# tunnel (`elsewhere connect ssh:HOST`), so enable Remote Login for this account and restrict it
+# tunnel (`offsite connect ssh:HOST`), so enable Remote Login for this account and restrict it
 # with your tailnet ACLs. The engine is whichever binary you name: --blood-browser (experimental,
 # controlled test pages only) or --chrome (Chromium). Build first: scripts/build.sh daemon.
 set -eu
@@ -20,7 +20,7 @@ port=7330
 url=""
 downloads=""
 mode=install
-label=dev.elsewhere.elsewhered
+label=dev.offsite.offsited
 
 usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
@@ -39,22 +39,22 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# ELSEWHERE_INSTALL_OS=Darwin|Linux picks the service format, for checking `--print` output elsewhere.
-os=${ELSEWHERE_INSTALL_OS:-$(uname -s)}
+# OFFSITE_INSTALL_OS=Darwin|Linux picks the service format, for checking `--print` output elsewhere.
+os=${OFFSITE_INSTALL_OS:-$(uname -s)}
 plist="$HOME/Library/LaunchAgents/$label.plist"
-unit="$HOME/.config/systemd/user/elsewhered.service"
+unit="$HOME/.config/systemd/user/offsited.service"
 
 if [ "$mode" = uninstall ]; then
     if [ "$os" = Darwin ]; then
         launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
         rm -f "$plist"
     else
-        systemctl --user disable --now elsewhered.service 2>/dev/null || true
+        systemctl --user disable --now offsited.service 2>/dev/null || true
         rm -f "$unit"
         systemctl --user daemon-reload 2>/dev/null || true
     fi
-    rm -f "$prefix/bin/elsewhered"
-    echo "removed the elsewhered service; ~/.elsewhere (token, profile, saved tabs) is kept"
+    rm -f "$prefix/bin/offsited"
+    echo "removed the offsited service; ~/.offsite (token, profile, saved tabs) is kept"
     exit 0
 fi
 
@@ -68,8 +68,8 @@ fi
 case "$port" in ''|*[!0-9]*) echo "--port takes a number" >&2; exit 2 ;; esac
 listen="127.0.0.1:$port"
 
-bin="$prefix/bin/elsewhered"
-log="$HOME/.elsewhere/elsewhered.log"
+bin="$prefix/bin/offsited"
+log="$HOME/.offsite/offsited.log"
 
 # Arguments, one per line, for both service formats.
 if [ -n "$blood" ]; then
@@ -120,7 +120,7 @@ systemd_unit() {
     done)
     cat <<EOF
 [Unit]
-Description=Elsewhere remote browser daemon
+Description=Offsite remote browser daemon
 After=network-online.target
 
 [Service]
@@ -142,9 +142,9 @@ if [ "$mode" = print ]; then
     exit 0
 fi
 
-[ -x "$here/bin/elsewhered" ] || { echo "build first: scripts/build.sh daemon" >&2; exit 1; }
-mkdir -p "$prefix/bin" "$HOME/.elsewhere" "$(dirname "$target")"
-install -m 0755 "$here/bin/elsewhered" "$bin"
+[ -x "$here/bin/offsited" ] || { echo "build first: scripts/build.sh daemon" >&2; exit 1; }
+mkdir -p "$prefix/bin" "$HOME/.offsite" "$(dirname "$target")"
+install -m 0755 "$here/bin/offsited" "$bin"
 printf '%s\n' "$content" > "$target"
 
 if [ "$os" = Darwin ]; then
@@ -153,8 +153,8 @@ if [ "$os" = Darwin ]; then
     launchctl bootstrap "gui/$(id -u)" "$target"
 else
     systemctl --user daemon-reload
-    systemctl --user enable --now elsewhered.service
+    systemctl --user enable --now offsited.service
 fi
-echo "elsewhered installed at $bin, listening on $listen; log: $log"
+echo "offsited installed at $bin, listening on $listen; log: $log"
 echo "check it with: $bin doctor && $bin status"
-echo "then on the client: elsewhere connect ssh:<this host> (it fetches the token over ssh)"
+echo "then on the client: offsite connect ssh:<this host> (it fetches the token over ssh)"

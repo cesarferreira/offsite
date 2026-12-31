@@ -1,22 +1,22 @@
 #!/bin/sh
-# Installs Elsewhere from source: the server (elsewhered, as a login service) or the client.
+# Installs Offsite from source: the server (offsited, as a login service) or the client.
 #
-#   curl -fsSL https://raw.githubusercontent.com/cesarferreira/elsewhere/main/scripts/install.sh | sh -s -- server --chrome PATH
-#   curl -fsSL https://raw.githubusercontent.com/cesarferreira/elsewhere/main/scripts/install.sh | sh -s -- server --blood-browser PATH
-#   curl -fsSL https://raw.githubusercontent.com/cesarferreira/elsewhere/main/scripts/install.sh | sh -s -- client --host mini
+#   curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- server --chrome PATH
+#   curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- server --blood-browser PATH
+#   curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- client --host mini
 #
-# server: builds elsewhered and runs scripts/install-daemon.sh with the remaining arguments
+# server: builds offsited and runs scripts/install-daemon.sh with the remaining arguments
 #         (--chrome PATH or --blood-browser PATH, plus e.g. --port N, --allow-downloads).
-# client: builds elsewhere into ~/.local/bin; with --host HOST it remembers ssh:HOST as the
-#         server, and on macOS also installs ~/Applications/Elsewhere.app.
+# client: builds offsite into ~/.local/bin; with --host HOST it remembers ssh:HOST as the
+#         server, and on macOS also installs ~/Applications/Offsite.app.
 #
 # Needs git, Blood 0.0.19 on PATH (https://github.com/anomalyco/blood/releases) and Clang 20+ in
-# $BLOOD_CC (on macOS the Xcode clang is used). The source goes to $ELSEWHERE_DIR
-# (default ~/.local/src/elsewhere); running the script again updates and rebuilds it.
+# $BLOOD_CC (on macOS the Xcode clang is used). The source goes to $OFFSITE_DIR
+# (default ~/.local/src/offsite); running the script again updates and rebuilds it.
 set -eu
 
-repo=${ELSEWHERE_REPO:-https://github.com/cesarferreira/elsewhere.git}
-dir=${ELSEWHERE_DIR:-$HOME/.local/src/elsewhere}
+repo=${OFFSITE_REPO:-https://github.com/cesarferreira/offsite.git}
+dir=${OFFSITE_DIR:-$HOME/.local/src/offsite}
 
 usage() { sed -n '2,16p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true; }
 die() { echo "install.sh: $*" >&2; exit 1; }
@@ -66,18 +66,18 @@ while [ $# -gt 0 ]; do
 done
 scripts/build.sh client
 mkdir -p "$HOME/.local/bin"
-install -m 0755 bin/elsewhere "$HOME/.local/bin/elsewhere"
-echo "installed $HOME/.local/bin/elsewhere"
+install -m 0755 bin/offsite "$HOME/.local/bin/offsite"
+echo "installed $HOME/.local/bin/offsite"
 if [ -n "$host" ]; then
-    mkdir -p "$HOME/.elsewhere"
-    printf 'ssh:%s\n' "$host" > "$HOME/.elsewhere/address"
-    echo "server: ssh:$host (in ~/.elsewhere/address)"
+    mkdir -p "$HOME/.offsite"
+    printf 'ssh:%s\n' "$host" > "$HOME/.offsite/address"
+    echo "server: ssh:$host (in ~/.offsite/address)"
 fi
 if [ "$(uname -s)" = Darwin ]; then
     if [ -n "$host" ]; then scripts/make-app.sh --addr "ssh:$host"; else scripts/make-app.sh; fi
     mkdir -p "$HOME/Applications"
-    rm -rf "$HOME/Applications/Elsewhere.app"
-    cp -R dist/Elsewhere.app "$HOME/Applications/"
-    echo "installed $HOME/Applications/Elsewhere.app"
+    rm -rf "$HOME/Applications/Offsite.app"
+    cp -R dist/Offsite.app "$HOME/Applications/"
+    echo "installed $HOME/Applications/Offsite.app"
 fi
-echo "check ssh works without a prompt (ssh ${host:-HOST} true), then run: elsewhere connect${host:+ ssh:$host}"
+echo "check ssh works without a prompt (ssh ${host:-HOST} true), then run: offsite connect${host:+ ssh:$host}"

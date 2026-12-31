@@ -1,0 +1,63 @@
+namespace offsited
+
+test "tracks held buttons so moves become drags" {
+    let st: InputState = InputState {}
+    let down: CdpCall = mouse_call(mut st, .Down, 10, 20, .Left, 2, proto.MOD_SHIFT)
+    assert down.params == "{\"type\":\"mousePressed\",\"x\":10,\"y\":20,\"button\":\"left\",\"buttons\":1,\"modifiers\":8,\"clickCount\":2}"
+    assert down.is_input
+    let drag: CdpCall = mouse_call(mut st, .Move, 30, 20, .None, 0, 0)
+    assert drag.params == "{\"type\":\"mouseMoved\",\"x\":30,\"y\":20,\"button\":\"left\",\"buttons\":1,\"modifiers\":0}"
+    assert drag.is_input
+    let up: CdpCall = mouse_call(mut st, .Up, 30, 20, .Left, 2, 0)
+    assert up.params == "{\"type\":\"mouseReleased\",\"x\":30,\"y\":20,\"button\":\"left\",\"buttons\":0,\"modifiers\":0,\"clickCount\":2}"
+    let hover: CdpCall = mouse_call(mut st, .Move, -3, 4, .None, 0, 0)
+    assert hover.params == "{\"type\":\"mouseMoved\",\"x\":-3,\"y\":4,\"button\":\"none\",\"buttons\":0,\"modifiers\":0}"
+    assert !hover.is_input
+    assert wheel_call(st, 1, 2, 0, -120, 0).params == "{\"type\":\"mouseWheel\",\"x\":1,\"y\":2,\"deltaX\":0,\"deltaY\":-120,\"modifiers\":0}"
+}
+
+test "maps the primary modifier to Meta on macOS and Ctrl elsewhere" {
+    assert cdp_mods(proto.MOD_PRIMARY | proto.MOD_SHIFT, true) == proto.MOD_META | proto.MOD_SHIFT
+    assert cdp_mods(proto.MOD_PRIMARY, false) == proto.MOD_CTRL
+    assert cdp_mods(proto.MOD_ALT, false) == proto.MOD_ALT
+}
+
+test "types text with keydown and adds macOS editing commands" {
+    let linux: InputState = InputState {}
+    assert key_call(linux, true, "Enter", "Enter", 13, "", 0).params == "{\"type\":\"keyDown\",\"key\":\"Enter\",\"code\":\"Enter\",\"windowsVirtualKeyCode\":13,\"modifiers\":0,\"text\":\"\\r\",\"unmodifiedText\":\"\\r\"}"
+    assert key_call(linux, true, "ö", "Semicolon", 186, "ö", 0).params == "{\"type\":\"keyDown\",\"key\":\"ö\",\"code\":\"Semicolon\",\"windowsVirtualKeyCode\":186,\"modifiers\":0,\"text\":\"ö\",\"unmodifiedText\":\"ö\"}"
+    assert key_call(linux, true, "Backspace", "Backspace", 8, "", 0).params == "{\"type\":\"rawKeyDown\",\"key\":\"Backspace\",\"code\":\"Backspace\",\"windowsVirtualKeyCode\":8,\"modifiers\":0}"
+    assert key_call(linux, false, "a", "KeyA", 65, "a", 0).params == "{\"type\":\"keyUp\",\"key\":\"a\",\"code\":\"KeyA\",\"windowsVirtualKeyCode\":65,\"modifiers\":0}"
+    // Ctrl+A on Linux: Chromium handles it from the key alone.
+    assert key_call(linux, true, "a", "KeyA", 65, "", proto.MOD_PRIMARY).params == "{\"type\":\"rawKeyDown\",\"key\":\"a\",\"code\":\"KeyA\",\"windowsVirtualKeyCode\":65,\"modifiers\":2}"
+    let mac: InputState = InputState { mac: true }
+    assert key_call(mac, true, "a", "KeyA", 65, "", proto.MOD_PRIMARY).params == "{\"type\":\"rawKeyDown\",\"key\":\"a\",\"code\":\"KeyA\",\"windowsVirtualKeyCode\":65,\"modifiers\":4,\"commands\":[\"selectAll\"]}"
+    assert mac_command("ArrowLeft", proto.MOD_ALT | proto.MOD_SHIFT) == "moveWordLeftAndModifySelection"
+    assert mac_command("z", proto.MOD_PRIMARY | proto.MOD_SHIFT) == "redo"
+    assert mac_command("q", proto.MOD_PRIMARY) == ""
+    assert text_call("say \"hi\" now").params == "{\"text\":\"say \\\"hi\\\" now\"}"
+}
+
+test "navigation adds a scheme to bare hosts and is not timed as input" {
+    let go: CdpCall = nav_call(.Go, " example.com ")
+    assert go.method == "Page.navigate"
+    assert go.params == "{\"url\":\"https://example.com\"}"
+    assert !go.is_input
+    assert nav_call(.Go, "about:blank").params == "{\"url\":\"about:blank\"}"
+    assert nav_call(.Back, "").params == "{\"expression\":\"history.back()\"}"
+    assert normalize_url("127.0.0.1:8099/t.html") == "http://127.0.0.1:8099/t.html"
+    assert normalize_url("localhost:3000") == "http://localhost:3000"
+    assert search_url(DEFAULT_SEARCH, " blood language ") == "https://duckduckgo.com/?q=blood%20language"
+    assert search_url("https://s.example/search?q=%s&x=1", "a+b/é") == "https://s.example/search?q=a%2Bb%2F%C3%A9&x=1"
+    assert normalize_url("news.ycombinator.com/item?id=1") == "https://news.ycombinator.com/item?id=1"
+    assert normalize_url("http://example.com") == "http://example.com"
+}
+
+test "sizes Retina screencasts in device pixels" {
+    assert metrics_params(1280, 800, 2) == "{\"width\":1280,\"height\":800,\"deviceScaleFactor\":2,\"mobile\":false}"
+    assert screencast_params(70, 1280, 800, 2) == "{\"format\":\"jpeg\",\"quality\":70,\"maxWidth\":2560,\"maxHeight\":1600,\"everyNthFrame\":1}"
+}
+
+test "reads URL and title in one evaluation" {
+    assert title_call().params == "{\"expression\":\"location.href + '\\\\n' + document.title\",\"returnByValue\":true}"
+}

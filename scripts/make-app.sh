@@ -1,9 +1,9 @@
 #!/bin/sh
-# Wraps bin/elsewhere into Elsewhere.app (macOS), so the client opens from Finder or the Dock.
+# Wraps bin/offsite into Offsite.app (macOS), so the client opens from Finder or the Dock.
 #
 #   scripts/make-app.sh [--out DIR] [--addr ssh:HOST]
 #
-# The app runs `elsewhere connect` with no address, so it uses ~/.elsewhere/address; --addr
+# The app runs `offsite connect` with no address, so it uses ~/.offsite/address; --addr
 # writes that file. Build first: scripts/build.sh client. On macOS the bundle is signed ad hoc so
 # Gatekeeper lets a locally built copy run.
 set -eu
@@ -20,22 +20,22 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-[ -x "$here/bin/elsewhere" ] || { echo "build first: scripts/build.sh client" >&2; exit 1; }
-version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' "$here/elsewhere/package.blood")
-app="$out/Elsewhere.app"
+[ -x "$here/bin/offsite" ] || { echo "build first: scripts/build.sh client" >&2; exit 1; }
+version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' "$here/offsite/package.blood")
+app="$out/Offsite.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-install -m 0755 "$here/bin/elsewhere" "$app/Contents/MacOS/elsewhere"
+install -m 0755 "$here/bin/offsite" "$app/Contents/MacOS/offsite"
 
-cat > "$app/Contents/MacOS/Elsewhere" <<'EOF'
+cat > "$app/Contents/MacOS/Offsite" <<'EOF'
 #!/bin/sh
 # Finder starts apps with no arguments and no terminal: connect to the saved address and keep a log.
 # The client never logs what you browse (URLs, titles, file names), so the log holds only
 # connection errors.
-mkdir -p "$HOME/.elsewhere"
-exec "$(dirname "$0")/elsewhere" connect 2>>"$HOME/.elsewhere/client.log"
+mkdir -p "$HOME/.offsite"
+exec "$(dirname "$0")/offsite" connect 2>>"$HOME/.offsite/client.log"
 EOF
-chmod 0755 "$app/Contents/MacOS/Elsewhere"
+chmod 0755 "$app/Contents/MacOS/Offsite"
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -43,13 +43,13 @@ cat > "$app/Contents/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>Elsewhere</string>
+    <string>Offsite</string>
     <key>CFBundleDisplayName</key>
-    <string>Elsewhere</string>
+    <string>Offsite</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.elsewhere.client</string>
+    <string>dev.offsite.client</string>
     <key>CFBundleExecutable</key>
-    <string>Elsewhere</string>
+    <string>Offsite</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>
@@ -67,9 +67,9 @@ cat > "$app/Contents/Info.plist" <<EOF
 EOF
 
 if [ -n "$addr" ]; then
-    mkdir -p "$HOME/.elsewhere"
-    printf '%s\n' "$addr" > "$HOME/.elsewhere/address"
-    echo "saved $addr to ~/.elsewhere/address"
+    mkdir -p "$HOME/.offsite"
+    printf '%s\n' "$addr" > "$HOME/.offsite/address"
+    echo "saved $addr to ~/.offsite/address"
 fi
 if [ "$(uname -s)" = Darwin ]; then
     plutil -lint "$app/Contents/Info.plist" >/dev/null

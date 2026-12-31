@@ -1,0 +1,424 @@
+namespace offsited
+
+// The daemon's commands besides running: start and stop it in the background, report on it,
+// check its setup, rotate its token and read its log. And its config file: JSON whose keys are
+// the flag names without dashes, read before the command line so flags override it.
+
+/// What a config key takes: a switch (true sets the flag), one value, or a list of values (the
+/// flag repeated).
+@derive(Copy, Eq)
+pub enum Setting { Switch, Value, List }
+
+pub fn setting_kind(key: str) -> Option<Setting> {
+    match key {
+        "no-sandbox" | "no-adapt" | "allow-remote-listen" | "fresh" | "allow-downloads" | "allow-private" => .Some(Setting.Switch),
+        "listen" | "chrome" | "engine" | "blood-browser" | "engine-port" | "frames" | "profile" | "token-file" | "db"
+            | "downloads" | "url" | "quality" | "device-scale" | "size" | "search" | "max-tabs" | "idle-timeout" | "log" | "pid-file" => .Some(Setting.Value),
+        "engine-arg" => .Some(Setting.List),
+        _ => .None,
+    }
+}
+
+/// The config file's settings as command-line arguments. `path` only names it in errors.
+pub fn config_args(text: str, path: str) -> Vec<str> fails { DaemonError } {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let out: Vec<str> = []
+    try { config_into(std.json.Cursor.new(raw.view_of()), mut out)? } catch {
+        DaemonError { why } => fail DaemonError { why: "$path: $why" },
+        std.json.Bad { .. } => fail DaemonError { why: "$path: not valid JSON" },
+    }
+    out
+}
+
+fn config_into(top: std.json.Cursor, mut out: Vec<str>) fails { DaemonError, std.json.Bad } {
+    if top.kind()? != .Object { fail DaemonError { why: "the config must be one JSON object" } }
+    let c: std.json.Cursor = top
+    loop {
+        let .Some(f) = c.next_field()? else { break }
+        let key: str = std.text.from_utf8_slice(f.key_raw) catch { _ => fail DaemonError { why: "a key is not UTF-8" } }
+        let flag: str = "--$key"
+        match setting_kind(key) {
+            .None => fail DaemonError { why: "unknown setting \"$key\"" },
+            .Some(Setting.Switch) => {
+                if f.value.kind()? != .Bool { fail DaemonError { why: "\"$key\" takes true or false" } }
+                if f.value.as_bool()? { out.push(flag) }
+            },
+            .Some(Setting.Value) => {
+                out.push(flag)
+                out.push(scalar(key, f.value)?)
+            },
+            .Some(Setting.List) => {
+                if f.value.kind()? != .Array { fail DaemonError { why: "\"$key\" takes a list" } }
+                let items: std.json.Cursor = f.value
+                loop {
+                    let .Some(e) = items.next_elem()? else { break }
+                    out.push(flag.clone())
+                    out.push(scalar(key, e)?)
+                }
+            },
+        }
+    }
+}
+
+fn scalar(key: str, v: std.json.Cursor) -> str fails { DaemonError, std.json.Bad } {
+    match v.kind()? {
+        .Str => v.as_str()?,
+        .Number => "${v.as_u64()?}",
+        _ => fail DaemonError { why: "\"$key\" takes a string or a whole number" },
+    }
+}
+
+/// Splits `--config PATH` out of `args`: (the path, or "" when not given; the other arguments).
+pub fn take_config_flag(args: Vec<str>) -> (str, Vec<str>) fails { DaemonError } {
+    let rest: Vec<str> = []
+    let path: str = ""
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        if args[i] == "--config" {
+            if i + 1 >= args.len() { fail DaemonError { why: "missing value for --config" } }
+            path = args[i + 1].clone()
+            continue(i + 2)
+        }
+        rest.push(args[i].clone())
+        continue(i + 1)
+    }
+    (path, rest)
+}
+
+/// The daemon's configuration from the config file (`--config`, else ~/.offsite/config.json
+/// when it exists) and then `args`, which win.
+pub fn load_config(args: Vec<str>, home: str) -> Config needs { std.sys.Fs } fails { DaemonError } {
+    let (given, rest) = take_config_flag(args)?
+    let path: str = if given != "" { given.clone() } else { std.path.join(home, ".offsite/config.json") }
+    let exists: bool = std.sys.Fs.exists(path) ?? false
+    if given != "" && !exists { fail DaemonError { why: "no config file at $path" } }
+    let all: Vec<str> = []
+    if exists {
+        let text: str = std.sys.Fs.read_text(path) catch { _ => fail DaemonError { why: "cannot read $path" } }
+        all = config_args(text, path)?
+    }
+    for a in rest { all.push(a.clone()) }
+    let c: Config = parse_args(all, home)?
+    if exists { c.config_file = path }
+    if c.device_scale == 0 { c.device_scale = if std.os.target() == .MacOs { 2 } else { 1 } }
+    c
+}
+
+/// The pid in the pid file, when that process is alive (0 = not running).
+pub fn running_pid(pid_file: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let text: str = std.sys.Fs.read_text(pid_file) catch { _ => return 0 }
+    let first: str = text.lines().get_cloned(0) ?? ""
+    let pid: u64 = std.num.parse_u64(first.trim()) catch { _ => return 0 }
+    if pid == 0 || !pid_alive(pid) { return 0 }
+    pid
+}
+
+/// The address the running daemon listens on, from its pid file; `fallback` when not recorded.
+pub fn running_listen(pid_file: str, fallback: str) -> str needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(pid_file) catch { _ => return fallback.clone() }
+    let second: str = (text.lines().get_cloned(1) ?? "").trim()
+    if second == "" { fallback.clone() } else { second }
+}
+
+/// Whether process `pid` exists (`kill -0`; std has no signal-by-pid call).
+pub fn pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    signal(pid, "-0")
+}
+
+fn signal(pid: u64, sig: str) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("kill")
+    cmd.args = [sig.clone(), "$pid"]
+    cmd.timeout_ns = 5_000_000_000
+    try { let _ = std.sys.Process.run(cmd)?; true } catch { _ => false }
+}
+
+/// Whether something accepts connections at `listen` (HOST:PORT).
+fn accepting(listen: str) -> bool needs { std.sys.Net } {
+    let addr: std.sys.SocketAddr = parse_listen(listen) catch { _ => return false }
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 })) catch { _ => return false }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+/// The service file `scripts/install-daemon.sh` writes, when it is installed ("" when not).
+fn installed_service(home: str) -> str needs { std.sys.Fs } {
+    let paths: Vec<str> = [std.path.join(home, "Library/LaunchAgents/dev.offsite.offsited.plist"), std.path.join(home, ".config/systemd/user/offsited.service")]
+    for p in paths {
+        if std.sys.Fs.exists(p) ?? false { return p.clone() }
+    }
+    ""
+}
+
+fn say(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$s\n").view_of()) ?? ()
+}
+
+/// `start`: runs `offsited run` with the same arguments in the background, its output going to
+/// the log, and waits until it accepts connections.
+pub fn cmd_start(cfg: Config, run_args: Vec<str>, home: str) -> u8 needs { std.sys.Host } {
+    let pid: u64 = running_pid(cfg.pid_file)
+    if pid != 0 {
+        say("offsited is already running (pid $pid)")
+        return 0
+    }
+    let s: str = installed_service(home)
+    if s != "" {
+        say("note: offsited is installed as a service ($s), which starts it at login on its own")
+    }
+    let me: str = std.sys.Process.self_path() catch { _ => "offsited" }
+    std.sys.Fs.make_dir_all(std.path.parent(cfg.log_file) ?? ".") ?? ()
+    let cmd: std.sys.Command = std.sys.command(me)
+    cmd.args = ["run"]
+    for a in run_args { cmd.args.push(a.clone()) }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stdout = .File { path: cfg.log_file.clone(), append: true }
+    opts.stderr = .File { path: cfg.log_file.clone(), append: true }
+    opts.detached = true
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, .. } => {
+            say("cannot start $me: ${std.text.show(kind)}")
+            return 1
+        },
+    }
+    let started: u64 = match child.detach() {
+        .Ok(p) => p.to_u64(),
+        .Err(std.sys.IoDetachError { child: c, .. }) => {
+            c.abort()
+            0
+        },
+    }
+    let deadline: u64 = std.sys.Clock.now() + 30_000_000_000
+    loop {
+        if accepting(cfg.listen) && running_pid(cfg.pid_file) != 0 {
+            say("offsited started (pid $started), listening on ${cfg.listen}; log: ${cfg.log_file}")
+            return 0
+        }
+        if started != 0 && !pid_alive(started) || std.sys.Clock.now() >= deadline {
+            say("offsited did not start; the end of ${cfg.log_file}:")
+            say(log_tail(cfg.log_file, 10))
+            return 1
+        }
+        std.sys.Clock.sleep(std.time.nanos(200_000_000))
+    }
+}
+
+/// `stop`: SIGTERM to the running daemon, then waits for it to exit (it shuts the engine down).
+pub fn cmd_stop(cfg: Config, home: str) -> u8 needs { std.sys.Host } {
+    let pid: u64 = running_pid(cfg.pid_file)
+    if pid == 0 {
+        say("offsited is not running")
+        return 0
+    }
+    if !signal(pid, "-TERM") {
+        say("cannot signal pid $pid")
+        return 1
+    }
+    let deadline: u64 = std.sys.Clock.now() + 15_000_000_000
+    loop {
+        if !pid_alive(pid) { break }
+        if std.sys.Clock.now() >= deadline {
+            say("offsited (pid $pid) did not exit within 15 s")
+            return 1
+        }
+        std.sys.Clock.sleep(std.time.nanos(100_000_000))
+    }
+    say("offsited stopped (pid $pid)")
+    let s: str = installed_service(home)
+    if s != "" {
+        say("note: its service ($s) restarts it; scripts/install-daemon.sh --uninstall removes the service")
+    }
+    0
+}
+
+/// `status`: exit 0 when running and accepting connections, 3 when not running (as init scripts do).
+pub fn cmd_status(cfg: Config, home: str) -> u8 needs { std.sys.Host } {
+    let pid: u64 = running_pid(cfg.pid_file)
+    let listen: str = if pid != 0 { running_listen(cfg.pid_file, cfg.listen) } else { cfg.listen.clone() }
+    let up: bool = accepting(listen)
+    if pid != 0 {
+        say("offsited is running (pid $pid)${if up { "" } else { " but not accepting connections yet" }}")
+    } else if up {
+        say("offsited is not running, but something else listens on $listen")
+    } else {
+        say("offsited is not running")
+    }
+    say("  listen:  $listen")
+    say("  engine:  ${engine_name(cfg.engine)} (${engine_binary(cfg)})")
+    say("  config:  ${if cfg.config_file == "" { "none (flags and defaults)" } else { cfg.config_file.clone() }}")
+    say("  log:     ${cfg.log_file}")
+    let svc: str = installed_service(home)
+    if svc != "" { say("  service: $svc") }
+    if pid != 0 && up { 0 } else if pid != 0 { 1 } else { 3 }
+}
+
+pub fn engine_binary(cfg: Config) -> str {
+    match cfg.engine { .Blood => cfg.blood_browser.clone(), .Chromium => cfg.chrome.clone() }
+}
+
+/// `token rotate`: a fresh token, written atomically with mode 0600. The running daemon reads the
+/// file at each new connection, so clients need the new one from their next connection on.
+pub fn cmd_token(cfg: Config, args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() != 1 || args[0] != "rotate" {
+        say("usage: offsited token rotate")
+        return 2
+    }
+    let ok: bool = try {
+        let dir: str = std.path.parent(cfg.token_file) ?? "."
+        std.sys.Fs.make_dir_all(dir)?
+        let tmp: str = "${cfg.token_file}.new"
+        if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove(tmp)? }
+        let t: str = std.enc.hex_str(std.sys.Random.bytes(32)?.view_of())
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384)?
+        let wrote: bool = try { std.sys.Fs.write_all(fd, std.bytes.of_str("$t\n").view_of())?; true } catch { _ => false }
+        std.sys.Fs.close(move fd)?
+        if wrote { std.sys.Fs.rename(tmp, cfg.token_file)? }
+        wrote
+    } catch {
+        _ => false,
+    }
+    if !ok {
+        say("could not write a new token to ${cfg.token_file}")
+        return 1
+    }
+    say("new token written to ${cfg.token_file}; the old one no longer connects.")
+    say("clients using ssh:HOST fetch it on their next connection; others need the file copied again.")
+    0
+}
+
+/// The last `n` lines of the log.
+pub fn log_tail(path: str, n: u64) -> str needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path) catch { _ => return "(no log at $path yet)" }
+    last_lines(text, n)
+}
+
+pub fn last_lines(text: str, n: u64) -> str {
+    let lines: Vec<str> = text.trim().lines()
+    let from: u64 = if lines.len() > n { lines.len() - n } else { 0 }
+    std.text.join(lines.slice(from, lines.len()), "\n")
+}
+
+/// `logs [-n N] [-f]`: the end of the log, and with -f what is appended after it.
+pub fn cmd_logs(cfg: Config, args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let n: u64 = 100
+    let follow: bool = false
+    let ok: bool = loop (i: u64 = 0) {
+        if i >= args.len() { break true }
+        if args[i] == "-f" || args[i] == "--follow" {
+            follow = true
+            continue(i + 1)
+        }
+        if (args[i] == "-n" || args[i] == "--lines") && i + 1 < args.len() {
+            n = std.num.parse_u64(args[i + 1]) catch { _ => break false }
+            continue(i + 2)
+        }
+        break false
+    }
+    if !ok {
+        say("usage: offsited logs [-n LINES] [-f]")
+        return 2
+    }
+    say(log_tail(cfg.log_file, n))
+    if !follow { return 0 }
+    let seen: u64 = (std.sys.Fs.stat(cfg.log_file) catch { _ => std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } }).len
+    let following: bool = true
+    while following {
+        std.sys.Clock.sleep(std.time.nanos(500_000_000))
+        let data: Vec<u8> = std.sys.Fs.read(cfg.log_file) catch { _ => continue }
+        if data.len() < seen { seen = 0 }
+        if data.len() > seen {
+            std.sys.Stdio.write_out(data.slice(seen, data.len()).view_of()) ?? ()
+            seen = data.len()
+        }
+    }
+    0
+}
+
+/// One `doctor` finding.
+@derive(Copy, Eq)
+pub enum Verdict { Ok, Warn, Fail }
+
+fn report(mut fails: u64, v: Verdict, what: str) needs { std.sys.Stdio } {
+    let tag: str = match v { .Ok => "ok  ", .Warn => "warn", .Fail => "FAIL" }
+    if v == .Fail { fails += 1 }
+    say("$tag  $what")
+}
+
+/// Where `program` runs from: itself when it names a path, else the first match on $PATH ("" when
+/// nothing executable is found).
+pub fn find_program(program: str, path_var: str) -> str needs { std.sys.Fs } {
+    if program.contains("/") { return if executable(program) { program.clone() } else { "" } }
+    for dir in path_var.split(":") {
+        if dir == "" { continue }
+        let p: str = std.path.join(dir, program)
+        if executable(p) { return p }
+    }
+    ""
+}
+
+fn executable(p: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)) catch { _ => return false }
+    st.kind == .File && (st.mode & 73) != 0
+}
+
+/// Permission bits other than the owner's (`mode & 0o077`); 0 also for filesystems without them.
+fn others_bits(p: str) -> u16 needs { std.sys.Fs } {
+    let st: std.sys.Stat = std.sys.Fs.stat(p) catch { _ => return 0 }
+    st.mode & 63
+}
+
+/// `doctor`: checks the setup without changing anything. Exit 1 when something would stop the
+/// daemon working or weaken its isolation.
+pub fn cmd_doctor(cfg: Config, home: str) -> u8 needs { std.sys.Host } {
+    let fails: u64 = 0
+    report(mut fails, .Ok, "config: ${if cfg.config_file == "" { "none (flags and defaults)" } else { cfg.config_file.clone() }}")
+    if cfg.listen.starts_with("127.") {
+        report(mut fails, .Ok, "listens on loopback (${cfg.listen}); clients come in through ssh")
+    } else {
+        report(mut fails, if cfg.allow_remote_listen { .Warn } else { .Fail }, "listens on ${cfg.listen}, not loopback")
+    }
+    let found: str = find_program(engine_binary(cfg), std.sys.Env.var("PATH") ?? "")
+    if found == "" {
+        let flag: str = if cfg.engine == .Blood { "--blood-browser" } else { "--chrome" }
+        report(mut fails, .Fail, "engine ${engine_name(cfg.engine)}: ${engine_binary(cfg)} not found or not executable (pass $flag PATH)")
+    } else {
+        report(mut fails, if cfg.engine == .Blood { .Warn } else { .Ok }, "engine ${engine_name(cfg.engine)}: $found${if cfg.engine == .Blood { " (experimental: controlled test pages only)" } else { "" }}")
+    }
+    let token: Option<str> = try { .Some(std.sys.Fs.read_text(cfg.token_file)?) } catch { _ => .None }
+    match token {
+        .Some(t) => {
+            if t.trim().len() < 32 { report(mut fails, .Fail, "token ${cfg.token_file} is shorter than 32 characters") }
+            else if others_bits(cfg.token_file) != 0 { report(mut fails, .Fail, "token ${cfg.token_file} is readable by others (chmod 600 it)") }
+            else { report(mut fails, .Ok, "token ${cfg.token_file} (owner-only)") }
+        },
+        .None => report(mut fails, .Warn, "no token at ${cfg.token_file} yet; the first run creates one"),
+    }
+    let state: str = std.path.join(home, ".offsite")
+    if (others_bits(state) & 18) != 0 { report(mut fails, .Fail, "$state is writable by others (chmod 700 it)") }
+    if std.sys.Fs.exists(cfg.profile) ?? false {
+        if others_bits(cfg.profile) != 0 { report(mut fails, .Warn, "profile ${cfg.profile} (cookies, logins) is open to others (chmod 700 it)") }
+        else { report(mut fails, .Ok, "profile ${cfg.profile} (owner-only)") }
+    }
+    if std.sys.Fs.exists(cfg.db_file) ?? false {
+        let n: str = try {
+            let db: bsqlite.Database = open_store(cfg.db_file)?
+            defer bsqlite.Database.close(move db)
+            "${load_tabs(mut db)?.len()}"
+        } catch { DaemonError { why } => "error: $why" }
+        report(mut fails, if n.starts_with("error") { .Fail } else { .Ok }, "state ${cfg.db_file}: ${if n.starts_with("error") { n } else { "$n saved tabs" }}")
+    }
+    let pid: u64 = running_pid(cfg.pid_file)
+    if pid != 0 {
+        report(mut fails, .Ok, "running (pid $pid)${if accepting(running_listen(cfg.pid_file, cfg.listen)) { ", accepting connections" } else { ", NOT accepting connections" }}")
+    } else if accepting(cfg.listen) {
+        report(mut fails, .Fail, "not running, but something else listens on ${cfg.listen}")
+    } else {
+        report(mut fails, .Ok, "not running; ${cfg.listen} is free")
+        if cfg.engine == .Blood && http_get_local(cfg.engine_port, "/json/version") is .Some(_) {
+            report(mut fails, .Fail, "port ${cfg.engine_port} already serves DevTools; Blood Browser needs it (or pass --engine-port)")
+        }
+    }
+    report(mut fails, .Ok, "downloads ${if cfg.allow_downloads { "on (kept on the server until exported)" } else { "off" }}")
+    report(mut fails, if cfg.allow_private { .Warn } else { .Ok }, "private destinations ${if cfg.allow_private { "allowed (--allow-private: test pages only)" } else { "blocked" }}")
+    if fails == 0 { 0 } else { 1 }
+}

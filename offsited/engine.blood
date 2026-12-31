@@ -1,0 +1,183 @@
+namespace offsited
+
+// The browser engine behind the daemon. Both engines speak CDP, so the daemon drives either one
+// with the same commands; what differs is how the engine is started and which commands it
+// actually honours. The choice is explicit (`--engine`), and a session never switches engines.
+//
+// Blood Browser (Context.dev) is the default and experimental: a headless engine without Chromium
+// with a partial CDP surface. Chromium is the maintained, explicit alternative. What each engine
+// supports is not taken on faith: `Probe` records what the engine answered at startup, and the
+// daemon falls back (screenshots for screencast, its own tab tracking for Target events) or
+// reports the gap instead of pretending.
+
+@derive(Copy, Eq, Show)
+pub enum EngineKind { Blood, Chromium }
+
+pub fn parse_engine(s: str) -> Option<EngineKind> {
+    match s {
+        "blood" => .Some(.Blood),
+        "chromium" => .Some(.Chromium),
+        _ => .None,
+    }
+}
+
+pub fn engine_name(k: EngineKind) -> str {
+    match k {
+        .Blood => "blood",
+        .Chromium => "chromium",
+    }
+}
+
+/// How frames are produced.
+@derive(Copy, Eq, Show)
+pub enum FrameSource {
+    /// `Page.startScreencast` pushes frames; each is acknowledged.
+    Screencast,
+    /// The daemon asks for `Page.captureScreenshot` while a client watches and skips unchanged ones.
+    Screenshot,
+}
+
+/// What the engine was found to support. Starts from what each engine documents, then narrowed by
+/// the startup probe: a command the engine refuses turns its capability off.
+@derive(Eq, Show)
+pub struct Capabilities {
+    pub frames: FrameSource,
+    /// `Target.setDiscoverTargets` events: new tabs and popups, URL and title changes, closes.
+    pub target_events: bool,
+    /// `Fetch` interception: the destination policy covers every request, redirects included.
+    /// Without it only typed URLs are checked.
+    pub request_policy: bool,
+    pub downloads: bool,
+    /// Production-ready. False for engines that must only see controlled fixtures.
+    pub experimental: bool,
+}
+
+pub fn documented_capabilities(k: EngineKind) -> Capabilities {
+    match k {
+        // Upstream lists screencast handlers but their frame delivery is unverified, so frames come
+        // from screenshots until `--frames screencast` is chosen after testing.
+        .Blood => Capabilities { frames: .Screenshot, target_events: true, request_policy: true, downloads: false, experimental: true },
+        .Chromium => Capabilities { frames: .Screencast, target_events: true, request_policy: true, downloads: true, experimental: false },
+    }
+}
+
+/// The engine's gaps, for the log and for the client's status line ("" when none).
+pub fn capability_limits(c: Capabilities) -> str {
+    let parts: Vec<str> = []
+    if c.experimental { parts.push("experimental: controlled test pages only") }
+    if c.frames == .Screenshot { parts.push("frames by screenshot") }
+    if !c.target_events { parts.push("no popups or tab events") }
+    if !c.request_policy { parts.push("destination policy covers typed URLs only") }
+    if !c.downloads { parts.push("no downloads") }
+    std.text.join(parts, "; ")
+}
+
+pub struct BloodOptions {
+    pub binary: str,
+    /// The loopback port its CDP server listens on.
+    pub port: u64 = 9222,
+    /// Where its log goes.
+    pub dir: str,
+    /// Passed after `serve --cdp`, for flags of the pinned version (bind address, profile).
+    pub extra_args: Vec<str> = [],
+}
+
+/// Starts `blood-browser serve --cdp` and waits for its DevTools endpoint on 127.0.0.1:port,
+/// found the standard way: `GET /json/version` answers `webSocketDebuggerUrl`.
+pub fn launch_blood(o: BloodOptions) -> Chrome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net }
+    fails { std.sys.IoError, DaemonError } {
+    std.sys.Fs.make_dir_all(o.dir)?
+    // Something already on the port would be mistaken for our engine.
+    if http_get_local(o.port, "/json/version") is .Some(_) {
+        fail DaemonError { why: "port ${o.port} is already serving DevTools; stop that or pass --engine-port" }
+    }
+    let cmd: std.sys.Command = std.sys.command(o.binary)
+    cmd.args = ["serve", "--cdp"]
+    for a in o.extra_args { cmd.args.push(a.clone()) }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stdout = .Null
+    opts.stderr = .File { path: std.path.join(o.dir, "engine.log"), append: true }
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
+    errdefer child.abort()
+    let deadline: u64 = std.sys.Clock.now() + 15_000_000_000
+    loop {
+        if http_get_local(o.port, "/json/version") is .Some(body) {
+            let url: str = ws_debugger_url(body)
+            if url == "" { fail DaemonError { why: "blood-browser's /json/version has no webSocketDebuggerUrl" } }
+            if !url.starts_with("ws://127.0.0.1:") && !url.starts_with("ws://localhost:") {
+                fail DaemonError { why: "blood-browser offers DevTools at a non-loopback address; refusing it" }
+            }
+            return Chrome { child, ws_url: url.replace("ws://localhost:", "ws://127.0.0.1:") }
+        }
+        if child.try_wait()? is .Some(_) {
+            fail DaemonError { why: "blood-browser exited during startup; see ${o.dir}/engine.log" }
+        }
+        if std.sys.Clock.now() > deadline {
+            fail DaemonError { why: "blood-browser did not serve DevTools on 127.0.0.1:${o.port} within 15s (pass --engine-port if the pinned version uses another)" }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// `webSocketDebuggerUrl` from a `/json/version` body, or "".
+pub fn ws_debugger_url(body: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(body)
+    let cur: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    (try { cur.opt_str("webSocketDebuggerUrl")? } catch { std.json.Bad { .. } => .None }) ?? ""
+}
+
+/// The body of `GET path` from 127.0.0.1:port, or `.None` when nothing answers there with 200
+/// within 2 s.
+pub fn http_get_local(port: u64, path: str) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port.to_u16() }
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 })) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Net.close_quiet(move fd)
+    // DevTools servers refuse HTTP/1.0.
+    let req: std.bytes.Bytes = std.bytes.Bytes.new()
+    req.push_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+    let sent: u64 = 0
+    while sent < req.len() {
+        sent += std.sys.Net.send_from(fd, req, sent) catch { std.sys.IoError { .. } => return .None }
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => return .None }
+    let deadline: u64 = std.sys.Clock.now() + 2_000_000_000
+    let resp: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = try { std.sys.Net.recv_upto(fd, mut resp, 65536)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if std.sys.Clock.now() > deadline { return .None }
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            },
+            std.sys.IoError { .. } => return .None,
+        }
+        if n == 0 || resp.len() > 1 << 20 { break }
+        // Servers that keep the connection open anyway: stop once the body is complete.
+        let sofar: str = resp.to_str() catch { std.Malformed { .. } => continue }
+        if response_complete(sofar) { break }
+    }
+    let text: str = resp.to_str() catch { std.Malformed { .. } => return .None }
+    http_body(text)
+}
+
+/// Whether a response holds its whole body by its Content-Length (false when it has none).
+pub fn response_complete(resp: str) -> bool {
+    let head_end: u64 = resp.find("\r\n\r\n") ?? return false
+    let head: str = lower_ascii(resp[0..head_end].clone())
+    let at: u64 = head.find("content-length:") ?? return false
+    let rest: str = head[at + 15..head.len()].clone()
+    let end: u64 = rest.find("\r\n") ?? rest.len()
+    let want: u64 = std.num.parse_u64(rest[0..end].trim()) catch { _ => return false }
+    resp.len() - (head_end + 4) >= want
+}
+
+/// The body of an HTTP/1.x 200 response, or `.None`.
+pub fn http_body(resp: str) -> Option<str> {
+    if !resp.starts_with("HTTP/1.") { return .None }
+    let line_end: u64 = resp.find("\r\n") ?? resp.len()
+    if !resp[0..line_end].contains(" 200") { return .None }
+    let head_end: u64 = resp.find("\r\n\r\n") ?? return .None
+    .Some(resp[head_end + 4..resp.len()].clone())
+}

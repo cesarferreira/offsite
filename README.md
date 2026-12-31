@@ -1,8 +1,8 @@
-# Elsewhere
+# Offsite
 
 A browser on one computer, viewed and driven from another. The browser engine runs on the
-server (the Mac mini), under `elsewhered`: Context.dev's Blood Browser by default (experimental),
-or Chromium when chosen with `--engine chromium`. The client (`elsewhere`) receives JPEG frames and sends
+server (the Mac mini), under `offsited`: Context.dev's Blood Browser by default (experimental),
+or Chromium when chosen with `--engine chromium`. The client (`offsite`) receives JPEG frames and sends
 mouse and keyboard input back. Both are written in [Blood](https://github.com/anomalyco/blood).
 
 Status: the PRD's browser features are in: tabs, reconnect, search, loading and stop, honest
@@ -17,17 +17,17 @@ the server, for example over Tailscale. Both need Blood 0.0.19 and Clang 20+ to 
 
 ### 1. Install on the server
 
-With the installer (it clones into `~/.local/src/elsewhere`, builds, and installs the service):
+With the installer (it clones into `~/.local/src/offsite`, builds, and installs the service):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/cesarferreira/elsewhere/main/scripts/install.sh | sh -s -- server --chrome PATH
+curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- server --chrome PATH
 ```
 
 Or by hand:
 
 ```sh
-git clone https://github.com/cesarferreira/elsewhere && cd elsewhere
-make daemon                                   # builds bin/elsewhered
+git clone https://github.com/cesarferreira/offsite && cd offsite
+make daemon                                   # builds bin/offsited
 ```
 
 Get an engine. Chromium is the tested one: download `chrome-headless-shell` for your platform from
@@ -41,57 +41,57 @@ make install-daemon ARGS="--chrome $HOME/chrome-headless-shell-mac-arm64/chrome-
 # or: make install-daemon ARGS="--blood-browser $HOME/bin/blood-browser"
 ```
 
-This copies `elsewhered` to `~/.local/bin`, starts it now and at every login, and restarts it if
+This copies `offsited` to `~/.local/bin`, starts it now and at every login, and restarts it if
 it exits. It listens on 127.0.0.1:7330 only. Then:
 
 - turn on **Remote Login** for your account (System Settings → General → Sharing → Remote Login),
   and allow only your own keys and devices (SSH keys, tailnet ACLs);
-- check the setup: `~/.local/bin/elsewhered doctor`, then `~/.local/bin/elsewhered status`.
+- check the setup: `~/.local/bin/offsited doctor`, then `~/.local/bin/offsited status`.
 
-To try it without installing a service, `bin/elsewhered start --engine chromium --chrome PATH`
-runs it in the background (`bin/elsewhered stop` stops it), or `bin/elsewhered run ...` in the
+To try it without installing a service, `bin/offsited start --engine chromium --chrome PATH`
+runs it in the background (`bin/offsited stop` stops it), or `bin/offsited run ...` in the
 foreground.
 
 ### 2. Connect from the client
 
-With the installer (builds `~/.local/bin/elsewhere`; on macOS also `~/Applications/Elsewhere.app`):
+With the installer (builds `~/.local/bin/offsite`; on macOS also `~/Applications/Offsite.app`):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/cesarferreira/elsewhere/main/scripts/install.sh | sh -s -- client --host mini
+curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- client --host mini
 ```
 
 Or by hand:
 
 ```sh
 ssh mini true                                 # once: accept the host key and check that keys work
-git clone https://github.com/cesarferreira/elsewhere && cd elsewhere
-make client                                   # builds bin/elsewhere
-bin/elsewhere connect ssh:mini
+git clone https://github.com/cesarferreira/offsite && cd offsite
+make client                                   # builds bin/offsite
+bin/offsite connect ssh:mini
 ```
 
 The installer builds from source, so Blood 0.0.19 and Clang 20+ must already be installed. While
 the repository is private, `raw.githubusercontent.com` needs credentials: fetch the script with
-`gh api repos/cesarferreira/elsewhere/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh -s -- client --host mini`
+`gh api repos/cesarferreira/offsite/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh -s -- client --host mini`
 instead (git then clones with your GitHub credentials).
 
 `mini` is whatever `ssh` reaches without a password prompt: an alias in `~/.ssh/config`, a
 MagicDNS name or a Tailscale IP. On first connect the client fetches the daemon's token over SSH
-(`~/.elsewhere/token`, mode 0600), opens a tunnel to the daemon's loopback port, and shows the
+(`~/.offsite/token`, mode 0600), opens a tunnel to the daemon's loopback port, and shows the
 browser window. It reconnects by itself if the link drops.
 
 On macOS, make it an app you can open from the Dock:
 
 ```sh
-make app ARGS="--addr ssh:mini"               # writes dist/Elsewhere.app and ~/.elsewhere/address
-cp -R dist/Elsewhere.app /Applications/
+make app ARGS="--addr ssh:mini"               # writes dist/Offsite.app and ~/.offsite/address
+cp -R dist/Offsite.app /Applications/
 ```
 
 ### 3. If something is wrong
 
-- On the server: `elsewhered doctor` (setup), `elsewhered status`, `elsewhered logs -f`.
-- "elsewhered refused the connection: bad token": after `elsewhered token rotate`, clients using
-  `ssh:HOST` fetch the new token on their own; otherwise copy `~/.elsewhere/token` again.
-- "cannot reach elsewhered": check `ssh mini true` works without a prompt and the daemon is running.
+- On the server: `offsited doctor` (setup), `offsited status`, `offsited logs -f`.
+- "offsited refused the connection: bad token": after `offsited token rotate`, clients using
+  `ssh:HOST` fetch the new token on their own; otherwise copy `~/.offsite/token` again.
+- "cannot reach offsited": check `ssh mini true` works without a prompt and the daemon is running.
 - Page addresses on your local network are blocked by design (see [Destination policy](#destination-policy)).
 
 ## Layout
@@ -99,12 +99,12 @@ cp -R dist/Elsewhere.app /Applications/
 | Path | What |
 |---|---|
 | `proto/` | Wire protocol v1 shared by both sides: typed client and daemon messages, framing, handshake |
-| `elsewhered/` | Daemon: launches Chromium, speaks CDP over WebSocket, keeps the tabs, screencasts the shown one to one authenticated client, translates input, adapts JPEG quality |
-| `elsewhere/` | Client: `connect` (native window via `pkg/ui`) and `probe` (headless measurement harness) |
+| `offsited/` | Daemon: launches Chromium, speaks CDP over WebSocket, keeps the tabs, screencasts the shown one to one authenticated client, translates input, adapts JPEG quality |
+| `offsite/` | Client: `connect` (native window via `pkg/ui`) and `probe` (headless measurement harness) |
 | `scripts/build.sh` | Builds both binaries into `bin/` and runs the unit tests |
 
 ```
-elsewhere (client)  --TCP: HELLO, MOUSE, KEY, NAV, VIEWPORT, TAB_*...-->  elsewhered  --CDP/WebSocket-->  Chromium (headless)
+offsite (client)  --TCP: HELLO, MOUSE, KEY, NAV, VIEWPORT, TAB_*...-->  offsited  --CDP/WebSocket-->  Chromium (headless)
                     <--WELCOME, FRAME, URL, TITLE, TABS, DOWNLOAD, FILE, CLIPBOARD, STATS, BYE--     <--screencastFrame--
 ```
 
@@ -146,10 +146,10 @@ to 5 s (Cmd+R retries at once), and sends its viewport again once it is back. Wh
 page input is dropped, not queued: nothing typed or clicked then reaches a page later, and nothing
 falls back to a local browser. A REJECT (bad token, wrong version) or a BYE ends the client
 with exit status 1, since retrying would not help. The
-profile directory (default `~/.elsewhere/profile`) keeps cookies and logins between daemon runs.
+profile directory (default `~/.offsite/profile`) keeps cookies and logins between daemon runs.
 
 The open tabs (URL, title, which one is shown) are saved to a SQLite file (`--db`, default
-`~/.elsewhere/elsewhere.db`) at most once a second after a change, and at shutdown. The next
+`~/.offsite/offsite.db`) at most once a second after a change, and at shutdown. The next
 start reopens them in order and shows the same tab. The file is written by `pkg/bsqlite` and is a
 normal SQLite 3 database, readable with `sqlite3`. Titles of background tabs are refreshed by
 polling one tab a second, since headless Chromium does not report them. The same file keeps
@@ -170,8 +170,8 @@ declaring them.
 ```sh
 export BLOOD_CC=/path/to/clang-20   # on macOS, build.sh defaults to the Xcode clang
 scripts/build.sh                    # both binaries + the unit tests
-scripts/build.sh daemon             # only bin/elsewhered (all the Mac mini needs)
-scripts/build.sh client             # only bin/elsewhere
+scripts/build.sh daemon             # only bin/offsited (all the Mac mini needs)
+scripts/build.sh client             # only bin/offsite
 ```
 
 Or through `make` (`make help` lists the targets): `make all`, `make daemon`, `make client`,
@@ -197,36 +197,36 @@ scripts/install-daemon.sh --blood-browser ~/bin/blood-browser          # experim
 scripts/install-daemon.sh --chrome ~/chrome/chrome-headless-shell-mac-arm64/chrome-headless-shell
 ```
 
-This copies `elsewhered` to `~/.local/bin` and installs a launchd agent
-(`~/Library/LaunchAgents/dev.elsewhere.elsewhered.plist`) that starts it at login and restarts it
+This copies `offsited` to `~/.local/bin` and installs a launchd agent
+(`~/Library/LaunchAgents/dev.offsite.offsited.plist`) that starts it at login and restarts it
 if it exits, listening on 127.0.0.1:7330 only (`--port` changes the port). Turn on Remote Login
 (System Settings → General → Sharing) for the account, and limit who can reach it with your
-tailnet ACLs and SSH keys. Logs go to `~/.elsewhere/elsewhered.log`. On Linux the same script
+tailnet ACLs and SSH keys. Logs go to `~/.offsite/offsited.log`. On Linux the same script
 installs a systemd user unit instead. `--print` shows the service file without installing;
-`--uninstall` removes it (keeping `~/.elsewhere`).
+`--uninstall` removes it (keeping `~/.offsite`).
 
 On the MacBook, after `scripts/build.sh client`:
 
 ```sh
 ssh mini true                               # once, from a terminal: accept the host key, check keys
-scripts/make-app.sh --addr ssh:mini         # writes dist/Elsewhere.app and ~/.elsewhere/address
-cp -R dist/Elsewhere.app /Applications/
+scripts/make-app.sh --addr ssh:mini         # writes dist/Offsite.app and ~/.offsite/address
+cp -R dist/Offsite.app /Applications/
 ```
 
 `mini` is any host your `ssh` reaches without a prompt: an alias in `~/.ssh/config`, a MagicDNS
 name or a Tailscale IP. The client runs `ssh -N -L 127.0.0.1:<free port>:127.0.0.1:7330 mini`
 (BatchMode, ExitOnForwardFailure, keep-alives), connects through it, and opens a new tunnel when
 the old one dies. On first connect it fetches the daemon's token with `ssh mini cat
-~/.elsewhere/token` and saves it to `~/.elsewhere/token` (mode 0600). The app runs `elsewhere
-connect` with no address, which reads `~/.elsewhere/address`.
+~/.offsite/token` and saves it to `~/.offsite/token` (mode 0600). The app runs `offsite
+connect` with no address, which reads `~/.offsite/address`.
 
 ## Run
 
 On the server:
 
 ```sh
-bin/elsewhered --blood-browser ~/bin/blood-browser      # experimental, test pages only
-bin/elsewhered --engine chromium --chrome ~/chrome/chrome-headless-shell-mac-arm64/chrome-headless-shell
+bin/offsited --blood-browser ~/bin/blood-browser      # experimental, test pages only
+bin/offsited --engine chromium --chrome ~/chrome/chrome-headless-shell-mac-arm64/chrome-headless-shell
 ```
 
 The engine is chosen by name and never switched or substituted: `--chrome` without
@@ -236,28 +236,28 @@ and what is still unverified for Blood Browser is in
 engine (`blood (experimental)`), and its limits appear as a notice on connect.
 
 It listens on 127.0.0.1:7330 and refuses a non-loopback `--listen` unless also given
-`--allow-remote-listen`. On first run it writes a random token to `~/.elsewhere/token` (mode
-0600); the client fetches it over SSH, or you can copy it, or set `$ELSEWHERE_TOKEN` on the client.
+`--allow-remote-listen`. On first run it writes a random token to `~/.offsite/token` (mode
+0600); the client fetches it over SSH, or you can copy it, or set `$OFFSITE_TOKEN` on the client.
 
-Commands (`elsewhered help` lists them; with none, or with only flags, it runs in the foreground,
+Commands (`offsited help` lists them; with none, or with only flags, it runs in the foreground,
 which is how the installed service starts it):
 
 | Command | What |
 |---|---|
-| `elsewhered run [FLAGS]` | Run in the foreground |
-| `elsewhered start [FLAGS]` | Run in the background (detached, own session), output appended to `~/.elsewhere/elsewhered.log`; returns once it accepts connections |
-| `elsewhered stop` | SIGTERM the running daemon and wait for it (it shuts its engine down) |
-| `elsewhered status` | Running or not (exit 0 / 3), listen address, engine binary, config, log, installed service |
-| `elsewhered doctor` | Check the setup without changing anything: listen address, engine binary, token and profile permissions, state database, port conflicts; exit 1 on a failure |
-| `elsewhered token rotate` | Write a new token (mode 0600). New connections need it at once; clients using `ssh:HOST` fetch it on their next connection |
-| `elsewhered logs [-n N] [-f]` | The end of the log; `-f` follows it |
+| `offsited run [FLAGS]` | Run in the foreground |
+| `offsited start [FLAGS]` | Run in the background (detached, own session), output appended to `~/.offsite/offsited.log`; returns once it accepts connections |
+| `offsited stop` | SIGTERM the running daemon and wait for it (it shuts its engine down) |
+| `offsited status` | Running or not (exit 0 / 3), listen address, engine binary, config, log, installed service |
+| `offsited doctor` | Check the setup without changing anything: listen address, engine binary, token and profile permissions, state database, port conflicts; exit 1 on a failure |
+| `offsited token rotate` | Write a new token (mode 0600). New connections need it at once; clients using `ssh:HOST` fetch it on their next connection |
+| `offsited logs [-n N] [-f]` | The end of the log; `-f` follows it |
 
-The running daemon's pid is in `~/.elsewhere/elsewhered.pid` (`--pid-file`); a second `run` refuses
+The running daemon's pid is in `~/.offsite/offsited.pid` (`--pid-file`); a second `run` refuses
 to start while it is alive. When the engine exits under it, the daemon starts it again after 1 s
 (doubling up to 30 s), reopens the saved tabs and tells the next client why; after 5 exits in 10
 minutes it gives up and exits (the service manager may then restart the whole daemon).
 
-Settings can live in a config file, `~/.elsewhere/config.json` or `--config PATH`: one JSON object
+Settings can live in a config file, `~/.offsite/config.json` or `--config PATH`: one JSON object
 whose keys are the flag names without dashes. Switches take `true`/`false`, `engine-arg` a list.
 Flags given on the command line override it; an unknown key or wrong type is refused.
 
@@ -283,11 +283,11 @@ Daemon flags:
 | `--engine-arg ARG` | none | Extra argument for `blood-browser serve --cdp` (repeatable) |
 | `--frames screencast\|screenshot` | per engine | How frames are captured (Blood: screenshot until screencast is verified) |
 | `--chrome PATH` | `chrome-headless-shell` on `PATH` | Chromium binary (needs `--engine chromium`) |
-| `--profile DIR` | `~/.elsewhere/profile` | Chromium profile (cookies, logins) |
-| `--token-file PATH` | `~/.elsewhere/token` | Shared secret; created when missing |
-| `--db PATH` | `~/.elsewhere/elsewhere.db` | State database: open tabs, history, bookmarks |
+| `--profile DIR` | `~/.offsite/profile` | Chromium profile (cookies, logins) |
+| `--token-file PATH` | `~/.offsite/token` | Shared secret; created when missing |
+| `--db PATH` | `~/.offsite/offsite.db` | State database: open tabs, history, bookmarks |
 | `--allow-downloads` | off | Let pages download files; they stay on the server until the client exports one |
-| `--downloads DIR` | `~/.elsewhere/downloads` | Where downloaded files are kept |
+| `--downloads DIR` | `~/.offsite/downloads` | Where downloaded files are kept |
 | `--fresh` | off | Ignore the saved tabs and start with one tab at `--url` |
 | `--allow-private` | off | Let pages reach loopback, private, link-local and tailnet addresses (local test pages only) |
 | `--size WxH` | `1280x800` | Viewport until a client sends its own |
@@ -299,23 +299,23 @@ Daemon flags:
 | `--max-tabs N` | `5` | Most tabs open at once (1–50) |
 | `--idle-timeout MIN` | `120` | Free live pages after this long with no client, reopening them on connect (0 = never) |
 | `--no-sandbox` | off | Containers only; never on the Mac |
-| `--config PATH` | `~/.elsewhere/config.json` if present | Read settings from this JSON file first |
-| `--log PATH` | `~/.elsewhere/elsewhered.log` | Where `start` writes output and `logs` reads |
-| `--pid-file PATH` | `~/.elsewhere/elsewhered.pid` | The running daemon's pid, for `stop` and `status` |
+| `--config PATH` | `~/.offsite/config.json` if present | Read settings from this JSON file first |
+| `--log PATH` | `~/.offsite/offsited.log` | Where `start` writes output and `logs` reads |
+| `--pid-file PATH` | `~/.offsite/offsited.pid` | The running daemon's pid, for `stop` and `status` |
 
-SIGTERM or Ctrl-C shuts Chromium down with the daemon. `ELSEWHERED_TRACE_CDP=1` logs every CDP
+SIGTERM or Ctrl-C shuts Chromium down with the daemon. `OFFSITED_TRACE_CDP=1` logs every CDP
 command sent (with URLs: for debugging only).
 
 On the client:
 
 ```sh
-bin/elsewhere connect ssh:mini [--token-file PATH] [--downloads DIR]
-bin/elsewhere connect 127.0.0.1:7330          # same machine, no tunnel
-bin/elsewhere probe --addr 127.0.0.1:7330 [--out DIR] [--clicks N] [--scroll-secs N] https://example.com ...
+bin/offsite connect ssh:mini [--token-file PATH] [--downloads DIR]
+bin/offsite connect 127.0.0.1:7330          # same machine, no tunnel
+bin/offsite probe --addr 127.0.0.1:7330 [--out DIR] [--clicks N] [--scroll-secs N] https://example.com ...
 ```
 
-`--downloads DIR` saves downloads somewhere other than `~/Downloads`. Without an address, `connect` uses `$ELSEWHERE_ADDR`, else the first line of
-`~/.elsewhere/address`. `$ELSEWHERE_SSH` replaces the `ssh` program (a wrapper adding options). `ELSEWHERE_TRACE_EVENTS=1` logs the window's raw
+`--downloads DIR` saves downloads somewhere other than `~/Downloads`. Without an address, `connect` uses `$OFFSITE_ADDR`, else the first line of
+`~/.offsite/address`. `$OFFSITE_SSH` replaces the `ssh` program (a wrapper adding options). `OFFSITE_TRACE_EVENTS=1` logs the window's raw
 host events.
 
 Window shortcuts (Cmd on macOS, Ctrl on Linux):
@@ -360,7 +360,7 @@ missing menu bar.
 ### Security
 
 The daemon listens on loopback only; the network path is OpenSSH (over Tailscale), so
-authentication and encryption are OpenSSH's, and Elsewhere does no cryptography of its own. The
+authentication and encryption are OpenSSH's, and Offsite does no cryptography of its own. The
 token is a second, app-level check that keeps other local users out. Tokens are compared in
 constant time, connections that don't complete the handshake within 5 s are dropped, and oversized
 or malformed messages close the connection.
@@ -503,7 +503,7 @@ Text stays readable at quality 30.
 
 ### Native window (Linux, X11 on Xvfb, lavapipe CPU Vulkan)
 
-`elsewhere connect` opened a real X11 window. Driven with `xdotool` and checked by screenshot:
+`offsite connect` opened a real X11 window. Driven with `xdotool` and checked by screenshot:
 
 | Check | Result |
 |---|---|
@@ -559,7 +559,7 @@ instead of replacing it.
 - **Header sandbox:** C dependencies (`pkg/ui`) refuse headers outside system paths, including a
   clang resource directory under `$HOME`.
 - **Linux window host:** `pkg/ui` needs the desktop headers and wgpu-native listed under Build.
-  Without them `elsewhere connect` exits with "native window host unavailable", even for an
+  Without them `offsite connect` exits with "native window host unavailable", even for an
   offscreen (Headless) surface.
 - **Inline-asm clash:** Blood compiles all C with `-fno-gnu-inline-asm`, but once the desktop headers
   exist, `pkg/ui`'s Linux host records its link libraries with inline asm (`UI_LINUX_DEP_LIB`), so

@@ -1,0 +1,48 @@
+namespace offsited
+
+fn allowed(url: str) -> bool { url_denied(url, false) is .None }
+
+test "allows public web pages" {
+    assert allowed("https://example.com/")
+    assert allowed("http://example.com:8080/a?b=c#d")
+    assert allowed("https://User:pw@Example.COM./x")
+    assert allowed("https://93.184.216.34/")
+    assert allowed("https://[2606:2800:220:1:248:1893:25c8:1946]/")
+    assert allowed("about:blank")
+    assert allowed("data:text/html,hi")
+}
+
+test "denies schemes and hosts that reach the server or its networks" {
+    assert !allowed("file:///etc/passwd")
+    assert !allowed("chrome://settings")
+    assert !allowed("javascript:alert(1)")
+    assert !allowed("ftp://example.com/")
+    assert !allowed("http://localhost:7330/")
+    assert !allowed("http://app.localhost/")
+    assert !allowed("http://127.0.0.1/")
+    assert !allowed("http://127.8.9.10/")
+    assert !allowed("http://10.0.0.1/")
+    assert !allowed("http://172.16.0.1/")
+    assert !allowed("http://172.31.255.255/")
+    assert !allowed("http://192.168.1.1/")
+    assert !allowed("http://169.254.169.254/latest/meta-data/")
+    assert !allowed("http://100.101.102.103/")
+    assert !allowed("http://0.0.0.0/")
+    assert !allowed("http://[::1]:8080/")
+    assert !allowed("http://[::ffff:127.0.0.1]/")
+    assert !allowed("http://[fd7a:115c:a1e0::1]/")
+    assert !allowed("http://[fe80::1]/")
+    assert !allowed("http://mini.tailnet-abc.ts.net/")
+    assert !allowed("http://printer.local/")
+    assert !allowed("http://metadata.google.internal/")
+    assert !allowed("http://router/")
+    // The host is after the last '@', so userinfo cannot smuggle a public name in front.
+    assert !allowed("http://example.com@127.0.0.1/")
+    // 172.32 is public; the private block ends at 172.31.
+    assert allowed("http://172.32.0.1/")
+}
+
+test "lets local fixtures through when asked" {
+    assert url_denied("http://127.0.0.1:8099/a.html", true) is .None
+    assert url_denied("file:///etc/passwd", true) is .Some(_)
+}

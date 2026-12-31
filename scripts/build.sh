@@ -1,9 +1,9 @@
 #!/bin/sh
-# Builds bin/elsewhered and bin/elsewhere, then runs the unit tests.
+# Builds bin/offsited and bin/offsite, then runs the unit tests.
 #
 #   scripts/build.sh            build both, run tests
-#   scripts/build.sh daemon     build only elsewhered (the Mac mini needs nothing else)
-#   scripts/build.sh client     build only elsewhere
+#   scripts/build.sh daemon     build only offsited (the Mac mini needs nothing else)
+#   scripts/build.sh client     build only offsite
 #   scripts/build.sh test       run the unit tests only
 #
 # Needs Blood 0.0.19 on PATH and Clang 20+ in $BLOOD_CC (on macOS the Xcode clang works).
@@ -20,16 +20,16 @@ case $what in all|daemon|client|test) ;; *) echo "build.sh: unknown target $what
 mkdir -p bin
 
 case $what in
-    all|daemon) (cd elsewhered && blood build -o ../bin/elsewhered) ;;
+    all|daemon) (cd offsited && blood build -o ../bin/offsited) ;;
 esac
 case $what in
-    all|client) (cd elsewhere && blood build -o ../bin/elsewhere) ;;
+    all|client) (cd offsite && blood build -o ../bin/offsite) ;;
 esac
 if [ "$what" = all ] || [ "$what" = test ]; then
     # The native test engine fails to link on Blood 0.0.19 (see README); the VM engine works.
-    blood test --engine vm proto/lib_tests.blood elsewhered/input_tests.blood \
-        elsewhered/adapt_tests.blood elsewhered/tabs_tests.blood elsewhered/downloads_tests.blood elsewhered/policy_tests.blood elsewhered/engine_tests.blood elsewhered/cli_tests.blood \
-        elsewhere/keys_tests.blood elsewhere/strip_tests.blood elsewhere/omnibar_tests.blood
+    blood test --engine vm proto/lib_tests.blood offsited/input_tests.blood \
+        offsited/adapt_tests.blood offsited/tabs_tests.blood offsited/downloads_tests.blood offsited/policy_tests.blood offsited/engine_tests.blood offsited/cli_tests.blood \
+        offsite/keys_tests.blood offsite/strip_tests.blood offsite/omnibar_tests.blood
     # These touch real files, which the VM refuses; they link natively.
-    blood test elsewhered/store_tests.blood elsewhere/save_tests.blood
+    blood test offsited/store_tests.blood offsite/save_tests.blood
 fi

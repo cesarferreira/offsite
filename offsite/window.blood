@@ -1,0 +1,721 @@
+namespace offsite
+
+// The native client window: a toolbar (address / status) above the remote page's frames.
+// Input is taken raw from the host window and forwarded; pkg/ui only draws.
+//
+// Shortcuts (Cmd on macOS, Ctrl on Linux): L edit address, [ back, ] forward, R reload,
+// . stop loading, C copy the page selection to this machine's clipboard, V paste this machine's clipboard,
+// X copy then cut, D bookmark the page, T new tab, W close tab, 1-8 that tab, 9 the last tab, Ctrl+Tab and
+// Ctrl+Shift+Tab next and previous tab. Everything else goes to the page.
+
+pub const TOOLBAR_H: f32 = 36.0
+/// Everything above the page: the tab strip and the address bar.
+pub const CHROME_H: f32 = 66.0
+/// One omnibar suggestion row, shown under the address bar while editing.
+pub const SUGGEST_H: f32 = 26.0
+/// The bookmark star's width at the left of the address bar.
+const STAR_W: f32 = 30.0
+/// The reload / stop button, right of the star.
+const RELOAD_W: f32 = 26.0
+/// How often the client measures the round trip to the daemon.
+const PING_EVERY_NS: u64 = 2_000_000_000
+
+/// How long the window size must hold still before the page is resized to it.
+const RESIZE_SETTLE_NS: u64 = 150_000_000
+
+@derive(Copy, Eq)
+pub enum Msg { Noop }
+
+pub struct Viewer {
+    pub frame: ui.ImageId,
+    pub fw: f32,
+    pub fh: f32,
+    pub url: str,
+    pub title: str,
+    pub editing: bool,
+    pub draft: str,
+    pub status: str,
+    pub tabs: Vec<proto.TabInfo> = [],
+    pub active_tab: u32 = 0,
+    /// The window's width in points, which the tab strip divides between tabs.
+    pub win_w: f32 = 1280.0,
+    pub bookmarked: bool = false,
+    /// Omnibar suggestions for the current draft, and the highlighted one (-1 for none).
+    pub suggestions: Vec<proto.Suggestion> = [],
+    pub selected: i64 = -1,
+    /// The shown tab is loading: the toolbar offers stop instead of reload.
+    pub loading: bool = false,
+    /// Why there is no connection, drawn over the last frame ("" while connected). Page input is
+    /// dropped meanwhile, never queued for later.
+    pub offline: str = "",
+}
+
+impl ui.App<Msg> for Viewer {
+    fn draw(s: Viewer, mut v: ui.View<Msg>) {
+        let bar: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1f2023, 1.0)), pad: ui.Insets.xy(12.0, 9.0) })
+        let addr: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(if s.editing { 0xffffff } else { 0xc8c8c8 }, 1.0)) })
+        let stat: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x8a8a8a, 1.0)) })
+        let strip: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x111214, 1.0)) })
+        let tab_on: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1f2023, 1.0)), pad: ui.Insets.xy(10.0, 7.0) })
+        let tab_off: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x17181a, 1.0)), pad: ui.Insets.xy(10.0, 7.0) })
+        let label_on: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xe8e8e8, 1.0)) })
+        let label_off: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x8a8a8a, 1.0)) })
+        let tw: f32 = tab_width(s.win_w, s.tabs.len())
+        let star_on: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xf2c94c, 1.0)) })
+        let sug_off: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1a1b1e, 1.0)), pad: ui.Insets.xy(12.0, 5.0) })
+        let veil: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.72)) })
+        let card: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1f2023, 0.96)), pad: ui.Insets.xy(20.0, 16.0) })
+        let veil_hint: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xb0b0b0, 1.0)) })
+        let veil_text: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xffffff, 1.0)) })
+        let sug_on: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2d4a7a, 1.0)), pad: ui.Insets.xy(12.0, 5.0) })
+        v.col("root", ui.Box { gap: 0.0 }) { mut v =>
+            v.row("strip", ui.Box { w: .Fill, h: .Fixed(TABBAR_H), gap: 0.0, style: strip }) { mut v =>
+                for i in 0..s.tabs.len() {
+                    let t: proto.TabInfo = s.tabs[i].clone()
+                    let on: bool = t.id == s.active_tab
+                    v.row("tab${t.id}", ui.Box { w: .Fixed(tw), h: .Fixed(TABBAR_H), gap: 0.0, style: if on { tab_on } else { tab_off } }) { mut v =>
+                        v.row("label${t.id}", ui.Box { w: .Fixed(tw - CLOSE_W - 10.0), gap: 0.0 }) { mut v =>
+                            v.text("name${t.id}", tab_label(t, tw), if on { label_on } else { label_off })
+                        }
+                        v.text("close${t.id}", "×", label_off)
+                    }
+                }
+                v.row("new", ui.Box { w: .Fixed(NEW_TAB_W), h: .Fixed(TABBAR_H), gap: 0.0, style: tab_off }) { mut v =>
+                    v.text("plus", "+", label_off)
+                }
+            }
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed(TOOLBAR_H), gap: 12.0, style: bar }) { mut v =>
+                v.text("star", if s.bookmarked { "★" } else { "☆" }, if s.bookmarked { star_on } else { stat })
+                v.text("reload", if s.loading { "✕" } else { "↻" }, stat)
+                let shown: str = if s.editing { "Go to: ${s.draft}|" } else { s.url.clone() }
+                v.text("addr", shown, addr)
+                v.text("status", s.status.clone(), stat)
+            }
+            if s.editing {
+                let max_chars: u64 = (s.win_w / 7.5).to_u64()
+                for i in 0..s.suggestions.len() {
+                    let it: proto.Suggestion = s.suggestions[i].clone()
+                    let on: bool = i.to_i64() == s.selected
+                    v.row("sug$i", ui.Box { w: .Fill, h: .Fixed(SUGGEST_H), gap: 10.0, style: if on { sug_on } else { sug_off } }) { mut v =>
+                        v.text("sugk$i", if it.bookmark { "★" } else { "·" }, if it.bookmark { star_on } else { stat })
+                        v.text("sugt$i", cut_text(if it.title != "" { "${it.title} — ${it.url}" } else { it.url.clone() }, max_chars), addr)
+                    }
+                }
+            }
+            if s.offline != "" {
+                // The last frame stays, veiled, so it cannot pass for the live page.
+                v.stack("page", ui.Box { w: .Fixed(s.fw), h: .Fixed(s.fh) }) { mut v =>
+                    if !s.frame.is_none() { v.image("frame", ui.Size { w: s.fw, h: s.fh }, s.frame) }
+                    v.col("veil", ui.Box { w: .Fixed(s.fw), h: .Fixed(s.fh), gap: 0.0, justify: .Center, style: veil }) { mut v =>
+                        v.row("veilrow", ui.Box { w: .Fill, gap: 0.0, justify: .Center }) { mut v =>
+                            v.col("card", ui.Box { gap: 8.0, style: card }) { mut v =>
+                                v.text("offline", s.offline.clone(), veil_text)
+                                v.text("offline2", "Page input is paused, not queued. Cmd+R reconnects now; closing the window leaves the tabs running.", veil_hint)
+                            }
+                        }
+                    }
+                }
+            } else if !s.frame.is_none() {
+                v.image("frame", ui.Size { w: s.fw, h: s.fh }, s.frame)
+            }
+        }
+    }
+
+    fn on(mut s: Viewer, msg: Msg, mut cmds: ui.Cmds<Msg>) {}
+}
+
+pub struct WindowConfig {
+    pub addr: str = "127.0.0.1:7330",
+    /// An SSH host (alias or address) to tunnel through to the daemon's loopback port; "" to
+    /// connect to `addr` directly (only sensible on the same machine).
+    pub ssh: str = "",
+    pub remote_port: u64 = 7330,
+    pub token_file: str = "",
+    pub screenshot: str = "",
+    pub screenshot_after_frames: u64 = 120,
+    /// Where finished downloads are saved.
+    pub download_dir: str = "Downloads",
+}
+
+/// Everything the window keeps across connections.
+pub struct WinState {
+    pub app: Viewer,
+    pub mapper: Mapper = Mapper { top: CHROME_H },
+    pub scale: u8 = 1,
+    /// The viewport (points, below the toolbar) the daemon was last told about.
+    pub view_w: u32 = 1280,
+    pub view_h: u32 = 800,
+    /// A resize waiting for the window to settle: its size and when it last changed (0 = none).
+    pub resize_w: u32 = 0,
+    pub resize_h: u32 = 0,
+    pub resize_at: u64 = 0,
+    /// The daemon's view of the link, from STATS.
+    pub link: str = "",
+    /// A message shown in place of the timing line until `notice_until`.
+    pub notice: str = "",
+    pub notice_until: u64 = 0,
+    pub frames: u64 = 0,
+    /// fps and where client time goes, over the current one-second window (ns).
+    pub window_start: u64 = 0,
+    pub window_frames: u64 = 0,
+    /// Window redraws (non-idle steps) and steps that asked to keep the display link running, this second.
+    pub window_draws: u64 = 0,
+    pub window_wants: u64 = 0,
+    pub t_decode: u64 = 0,
+    pub t_upload: u64 = 0,
+    pub t_draw: u64 = 0,
+    pub trace: bool = false,
+    pub ev: Vec<ui.engine.HostEvent> = [],
+    pub outgoing: Vec<proto.ClientMsg> = [],
+    /// Why the last connection ended on purpose (BYE).
+    pub bye: str = "",
+    pub saves: Vec<Saving> = [],
+    /// A BOOKMARK was sent, so the next BOOKMARKED answers it (rather than reporting a new page).
+    pub bookmark_asked: bool = false,
+    /// The newest download kept on the server, which Shift+Cmd+S saves here (0 = none).
+    pub last_ready: u32 = 0,
+    /// The daemon's engine, as the status line names it ("" until ENGINE arrives).
+    pub engine: str = "",
+    pub download_dir: str = "",
+    /// Where the daemon is, as the status line names it (the ssh host, else the address).
+    pub host: str = "",
+    /// The last measured round trip (ns, 0 = none yet) and when the last PING went out.
+    pub rtt: u64 = 0,
+    pub ping_at: u64 = 0,
+}
+
+/// How one connection ended.
+pub enum Outcome {
+    /// The window was closed (or the screenshot taken).
+    Quit,
+    /// The connection could not be made or dropped; worth retrying.
+    Lost(str),
+    /// The daemon refused us or another client took over; retrying would not help.
+    Ended(str),
+}
+
+const RECONNECT_MIN_NS: u64 = 500_000_000
+const RECONNECT_MAX_NS: u64 = 5_000_000_000
+
+/// Opens the client window and runs until it is closed, reconnecting when the link drops.
+/// Returns the exit status.
+pub fn run_window(cfg: WindowConfig) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost }
+    fails { LinkError } {
+    let token: str = load_token(cfg.token_file) catch {
+        LinkError { why, fatal } => {
+            if cfg.ssh == "" { fail LinkError { why, fatal } }
+            // First run against this server: fetch the token over the authenticated SSH link.
+            std.sys.Stdio.eprintln("offsite: no token yet; fetching it from ${cfg.ssh} over ssh")
+            fetch_token(cfg.ssh, cfg.token_file)?
+        },
+    }
+    let width: f32 = 1280.0
+    let height: f32 = 800.0
+    // --screenshot renders offscreen, so the whole client pipeline is checkable without a display.
+    let mode: ui.SurfaceMode = if cfg.screenshot != "" { .Headless { scale: .Scale1x } } else { .Standard {} }
+    let sh: ui.Window = ui.Window.open(width, height + CHROME_H, "Offsite", .Dark, mode)
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    let w: ui.Scene<Msg> = ui.Scene.new<Msg>(width, height + CHROME_H)
+    let st: WinState = WinState {
+        app: Viewer { frame: ui.ImageId.none(), fw: width, fh: height, url: "", title: "", editing: false, draft: "", status: "connecting to ${cfg.addr}" },
+        view_w: width.to_u32(),
+        view_h: height.to_u32(),
+        window_start: std.sys.Clock.now(),
+        download_dir: cfg.download_dir.clone(),
+        host: if cfg.ssh != "" { cfg.ssh.clone() } else { cfg.addr.clone() },
+        trace: std.sys.Env.var("OFFSITE_TRACE_EVENTS") is .Some(_),
+    }
+    // Retina displays get frames at their full pixel density.
+    st.scale = if cfg.screenshot != "" { 1 } else {
+        let d: f32 = (sh.display_at_pointer() ?? ui.DisplayMetrics.zero()).scale
+        if d >= 1.5 { 2 } else { 1 }
+    }
+    for _ in 0u64..64 { st.ev.push(ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }) }
+    let backoff: u64 = RECONNECT_MIN_NS
+    // After `offsited token rotate` the saved token is refused; over ssh the new one is fetched
+    // once, as on first use.
+    let refetched: bool = false
+    loop {
+        let connected_at: u64 = std.sys.Clock.now()
+        let outcome: Outcome = if cfg.ssh == "" { serve(mut st, mut sh, mut w, cfg, token) } else { serve_tunnelled(mut st, mut sh, mut w, cfg, token) }
+        match outcome {
+            Outcome.Quit => return 0,
+            Outcome.Ended(why) => {
+                if why.ends_with("bad token") && cfg.ssh != "" && !refetched {
+                    refetched = true
+                    std.sys.Stdio.eprintln("offsite: the token was refused; fetching the current one from ${cfg.ssh} over ssh")
+                    token = fetch_token(cfg.ssh, cfg.token_file)?
+                    continue
+                }
+                std.sys.Stdio.eprintln("offsite: $why")
+                return 1
+            },
+            Outcome.Lost(why) => {
+                // Headless runs are tests: fail rather than wait.
+                if cfg.screenshot != "" { fail LinkError { why } }
+                // A connection that lasted a while starts the backoff over.
+                if std.sys.Clock.now() - connected_at > 3_000_000_000 { backoff = RECONNECT_MIN_NS }
+                std.sys.Stdio.eprintln("offsite: $why; reconnecting in ${backoff / 1_000_000} ms")
+                st.app.status = "$why; reconnecting..."
+                st.app.offline = "Disconnected from ${st.host}: $why"
+                match idle(mut st, mut sh, mut w, std.sys.Clock.now() + backoff) {
+                    Idle.Closed => return 0,
+                    Idle.Retry => backoff = RECONNECT_MIN_NS,
+                    Idle.Waited => backoff = std.num.min(backoff * 2, RECONNECT_MAX_NS),
+                }
+            },
+        }
+    }
+}
+
+/// How waiting without a connection ended.
+enum Idle { Waited, Closed, Retry }
+
+/// Keeps the window alive (drawing, tracking resizes) until `until` with no connection. Every
+/// other event is dropped: input meant for a page is never replayed into a later connection.
+/// Cmd+R ends the wait early, to reconnect now.
+fn idle(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, until: u64) -> Idle needs { std.sys.Clock, ui.WindowHost } {
+    w.invalidate()
+    loop {
+        if !sh.is_open() { return .Closed }
+        if std.sys.Clock.now() >= until { return .Waited }
+        let n: u64 = sh.poll(16, mut st.ev.items.slice_mut(0, 64))
+        for i in 0..n {
+            let e: ui.engine.HostEvent = st.ev[i]
+            if e.kind == ui.engine.EV_QUIT { return .Closed }
+            if e.kind == EV_RESIZE { note_resize(mut st, e) }
+            if e.kind == EV_KEY && e.a == 114 && (e.mods & MOD_CMD) != 0 { return .Retry }
+        }
+        let kind: ui.engine.FrameKind = w.step_host(st.app, mut sh)
+        let _ = sh.present(mut w, kind, w.wants_frame())
+    }
+}
+
+fn note_resize(mut st: WinState, e: ui.engine.HostEvent) needs { std.sys.Clock } {
+    st.resize_w = (e.a / 16).cast_unsigned()
+    st.resize_h = std.num.max(e.b / 16 - CHROME_H.to_i32(), 1).cast_unsigned()
+    st.resize_at = std.sys.Clock.now()
+}
+
+/// One connection through a fresh SSH tunnel, closed when the connection ends. A tunnel that
+/// dies drops the connection, which the caller retries like any other.
+fn serve_tunnelled(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowConfig, token: str) -> Outcome
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, ui.WindowHost } {
+    st.app.status = "opening ssh tunnel to ${cfg.ssh}"
+    w.invalidate()
+    let kind: ui.engine.FrameKind = w.step_host(st.app, mut sh)
+    let _ = sh.present(mut w, kind, true)
+    let t: Tunnel = Tunnel.open(cfg.ssh, cfg.remote_port) catch {
+        LinkError { why, fatal } => return if fatal { Outcome.Ended(why) } else { Outcome.Lost(why) },
+    }
+    defer t.close()
+    let through: WindowConfig = cfg.clone()
+    through.addr = t.addr.clone()
+    serve(mut st, mut sh, mut w, through, token)
+}
+
+/// One connection: connect, stream until it ends, say how.
+fn serve(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowConfig, token: str) -> Outcome
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, ui.WindowHost } {
+    let (l, welcome) = Link.connect(cfg.addr, token) catch {
+        LinkError { why, fatal } => return if fatal { Outcome.Ended(why) } else { Outcome.Lost(why) },
+    }
+    defer l.close()
+    std.sys.Stdio.eprintln("offsite: connected to ${cfg.addr}")
+    st.app.url = welcome.url
+    st.app.status = "connected"
+    st.app.offline = ""
+    st.rtt = 0
+    st.ping_at = 0
+    w.invalidate()
+    st.bye = ""
+    // Tell the daemon our viewport straight away: the current size, or the one a resize while
+    // offline left pending (a settle time of 1 ns ago has long passed).
+    if st.resize_at == 0 {
+        st.resize_w = st.view_w
+        st.resize_h = st.view_h
+    }
+    st.resize_at = 1
+    loop {
+        let r: u8 = try { tick(mut st, mut sh, mut w, mut l, cfg)? } catch {
+            LinkError { why, .. } => return Outcome.Lost(why),
+            std.sys.IoError { kind, .. } => return Outcome.Lost("connection error: ${std.text.show(kind)}"),
+            proto.TooLarge { len } => return Outcome.Lost("daemon sent an oversized message ($len bytes)"),
+        }
+        if r == 1 { return Outcome.Quit }
+        if r == 2 { return Outcome.Ended(st.bye.clone()) }
+    }
+}
+
+/// One turn of the window loop: 0 to continue, 1 when the window closed (or the screenshot is
+/// taken), 2 when the daemon said BYE.
+fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, cfg: WindowConfig) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, ui.WindowHost }
+    fails { std.sys.IoError, proto.TooLarge, LinkError } {
+    if !sh.is_open() { return 1 }
+    let dirty: bool = false
+    // 1. Host input -> daemon.
+    let n: u64 = sh.poll(1, mut st.ev.items.slice_mut(0, 64))
+    let quit: bool = false
+    st.outgoing.clear()
+    for i in 0..n {
+        let e: ui.engine.HostEvent = st.ev[i]
+        if st.trace { std.sys.Stdio.eprintln("offsite: event kind=${e.kind} mods=${e.mods} a=${e.a} b=${e.b}") }
+        if e.kind == ui.engine.EV_QUIT { quit = true }
+        if e.kind == EV_RESIZE {
+            note_resize(mut st, e)
+            continue
+        }
+        if e.kind == EV_DOWN {
+            let x: f32 = e.a.to_f32() / 16.0
+            let y: f32 = e.b.to_f32() / 16.0
+            if y < TABBAR_H {
+                match strip_hit(st.app.tabs, st.app.win_w, x) {
+                    StripHit.Select(id) => st.outgoing.push(proto.ClientMsg.TabSelect(id)),
+                    StripHit.Close(id) => st.outgoing.push(proto.ClientMsg.TabClose(id)),
+                    StripHit.New => {
+                        st.outgoing.push(proto.ClientMsg.TabNew(""))
+                        start_editing(mut st)
+                        dirty = true
+                    },
+                    StripHit.Nothing => {},
+                }
+                continue
+            }
+            if y < CHROME_H {
+                if x < STAR_W && !st.app.editing {
+                    st.outgoing.push(proto.ClientMsg.Bookmark)
+                    st.bookmark_asked = true
+                } else if x < STAR_W + RELOAD_W && !st.app.editing {
+                    st.outgoing.push(proto.ClientMsg.Nav { kind: if st.app.loading { .Stop } else { .Reload }, url: "" })
+                } else if !st.app.editing {
+                    // A click on the address bar edits it, as Cmd+L does.
+                    start_editing(mut st)
+                }
+                dirty = true
+                continue
+            }
+            if st.app.editing {
+                // A suggestion row opens it; anywhere else on the page stops editing.
+                let row: f32 = (y - CHROME_H) / SUGGEST_H
+                if row < st.app.suggestions.len().to_f64().to_f32() {
+                    let url: str = st.app.suggestions[row.to_u64()].url.clone()
+                    st.outgoing.push(proto.ClientMsg.Nav { kind: .Go, url })
+                }
+                stop_editing(mut st)
+                dirty = true
+                continue
+            }
+        }
+        if e.kind == EV_KEY && e.a == 9 && (e.mods & (MOD_CMD | MOD_CTRL)) != 0 {
+            if tab_cycle(st.app.tabs, st.app.active_tab, (e.mods & MOD_SHIFT) == 0) is .Some(id) {
+                st.outgoing.push(proto.ClientMsg.TabSelect(id))
+            }
+            continue
+        }
+        if st.app.editing {
+            let n: i64 = st.app.suggestions.len().to_i64()
+            if e.kind == EV_KEY && (e.a == 63232 || e.a == 63233) {
+                // Up and Down walk the suggestions; past either end is back to the typed text.
+                let next: i64 = if e.a == 63233 { st.app.selected + 1 } else { st.app.selected - 1 }
+                st.app.selected = if next >= n { -1 } else if next < -1 { n - 1 } else { next }
+                dirty = true
+                continue
+            }
+            if e.kind == EV_KEY && e.a == 13 && st.app.selected >= 0 && st.app.selected < n {
+                let url: str = st.app.suggestions[st.app.selected.to_u64()].url.clone()
+                st.outgoing.push(proto.ClientMsg.Nav { kind: .Go, url })
+                stop_editing(mut st)
+                dirty = true
+                continue
+            }
+            let before: str = st.app.draft.clone()
+            if edit_address(mut st.app, e) is .Some(text) { st.outgoing.push(omnibar_nav(text)) }
+            if !st.app.editing {
+                stop_editing(mut st)
+            } else if st.app.draft != before {
+                st.app.selected = -1
+                st.outgoing.push(proto.ClientMsg.Suggest(st.app.draft.clone()))
+            }
+            dirty = true
+            continue
+        }
+        if (e.mods & MOD_CMD) != 0 && e.kind == EV_KEY {
+            let handled: bool = match e.a {
+                // Like selecting the whole address in a browser: typing replaces it.
+                108 => { start_editing(mut st); dirty = true; true },
+                100 => {
+                    st.outgoing.push(proto.ClientMsg.Bookmark)
+                    st.bookmark_asked = true
+                    true
+                },
+                91 => { st.outgoing.push(proto.ClientMsg.Nav { kind: .Back, url: "" }); true },
+                93 => { st.outgoing.push(proto.ClientMsg.Nav { kind: .Forward, url: "" }); true },
+                114 => { st.outgoing.push(proto.ClientMsg.Nav { kind: .Reload, url: "" }); true },
+                46 => { st.outgoing.push(proto.ClientMsg.Nav { kind: .Stop, url: "" }); true },
+                99 => { st.outgoing.push(proto.ClientMsg.Copy); true },
+                118 => {
+                    let clip: str = sh.clipboard_read() ?? ""
+                    if clip != "" { st.outgoing.push(proto.ClientMsg.Text(clip)) }
+                    true
+                },
+                // Cut: grab the selection first, then let the page delete it.
+                120 => { st.outgoing.push(proto.ClientMsg.Copy); false },
+                // New tab, address bar ready for typing, as in browsers.
+                116 => {
+                    st.outgoing.push(proto.ClientMsg.TabNew(""))
+                    start_editing(mut st)
+                    dirty = true
+                    true
+                },
+                119 => {
+                    if st.app.active_tab != 0 { st.outgoing.push(proto.ClientMsg.TabClose(st.app.active_tab)) }
+                    true
+                },
+                // Shift+Cmd+S: save the newest download here (it stays on the server too).
+                k if (k == 115 || k == 83) && (e.mods & MOD_SHIFT) != 0 => {
+                    if st.last_ready != 0 {
+                        st.outgoing.push(proto.ClientMsg.Export(st.last_ready))
+                    } else {
+                        set_notice(mut st, "no download to save", 2_000_000_000)
+                        dirty = true
+                    }
+                    true
+                },
+                d if d >= 49 && d <= 57 => {
+                    if tab_for_digit(st.app.tabs, (d - 48).cast_unsigned().to_u64()) is .Some(id) { st.outgoing.push(proto.ClientMsg.TabSelect(id)) }
+                    true
+                },
+                _ => false,
+            }
+            if handled { continue }
+        }
+        st.mapper.event(e.kind, e.mods, e.a, e.b, e.t_ns, mut st.outgoing)
+    }
+    st.mapper.flush_pending(mut st.outgoing)
+    if st.resize_at > 0 && std.sys.Clock.now() - st.resize_at >= RESIZE_SETTLE_NS {
+        st.outgoing.push(proto.ClientMsg.Viewport { width: st.resize_w, height: st.resize_h, scale: st.scale })
+        st.view_w = st.resize_w
+        st.view_h = st.resize_h
+        st.app.win_w = st.resize_w.to_f32()
+        w.input(mut st.app, ui.Input.Resize { width: st.resize_w.to_f32(), height: st.resize_h.to_f32() + CHROME_H })
+        st.resize_at = 0
+        dirty = true
+    }
+    let now0: u64 = std.sys.Clock.now()
+    if now0 - st.ping_at >= PING_EVERY_NS {
+        st.outgoing.push(proto.ClientMsg.Ping(now0))
+        st.ping_at = now0
+    }
+    for m in move std.mem.take(mut st.outgoing) { l.send(m)? }
+    if quit { return 1 }
+    // 2. Daemon -> screen. Only the newest frame is worth decoding.
+    let latest: Vec<u8> = []
+    loop {
+        let .Some(m) = l.next(0)? else { break }
+        match m {
+            proto.ServerMsg.Frame(_, jpeg) => latest = jpeg,
+            proto.ServerMsg.Bye(why) => {
+                st.bye = "offsited closed this window's connection: $why"
+                return 2
+            },
+            other => if on_server(mut st, mut sh, move other) { dirty = true },
+        }
+    }
+    if !latest.is_empty() && show_frame(mut st, mut sh, latest) { dirty = true }
+    let now: u64 = std.sys.Clock.now()
+    if now - st.window_start >= 1_000_000_000 {
+        let per: u64 = if st.window_frames > 0 { st.window_frames } else { 1 }
+        let timing: str = "${st.window_frames} fps  ${st.link}  decode ${ms(st.t_decode / per)} ms  upload ${ms(st.t_upload / per)} ms  draw ${ms(st.t_draw / per)} ms"
+        st.app.status = if now < st.notice_until { st.notice.clone() } else { status_line(st, timing) }
+        if st.trace { std.sys.Stdio.eprintln("offsite: $timing  redraws ${st.window_draws}  wants ${st.window_wants}") }
+        st.window_draws = 0
+        st.window_wants = 0
+        st.t_decode = 0
+        st.t_upload = 0
+        st.t_draw = 0
+        st.window_start = now
+        st.window_frames = 0
+        dirty = true
+    }
+    // 3. Draw.
+    if dirty { w.invalidate() }
+    let td: u64 = std.sys.Clock.now()
+    let kind: ui.engine.FrameKind = w.step_host(st.app, mut sh)
+    if !(kind is ui.engine.FrameKind.Idle) { st.window_draws += 1 }
+    if w.wants_frame() { st.window_wants += 1 }
+    let _ = sh.present(mut w, kind, w.wants_frame())
+    if dirty { st.t_draw += std.sys.Clock.now() - td }
+    if cfg.screenshot != "" && st.frames >= cfg.screenshot_after_frames {
+        let _ = sh.screenshot(cfg.screenshot)
+        return 1
+    }
+    0
+}
+
+/// Applies one non-frame daemon message. Returns true when the window needs redrawing.
+fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bool needs { std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    match m {
+        proto.ServerMsg.Url(u) => { st.app.url = u; true },
+        proto.ServerMsg.Title(t) => {
+            st.app.title = t
+            true
+        },
+        proto.ServerMsg.Error(e) => {
+            set_notice(mut st, "error: $e", 5_000_000_000)
+            true
+        },
+        proto.ServerMsg.Engine { name, experimental, limits } => {
+            st.engine = if experimental { "$name (experimental)" } else { name.clone() }
+            if limits != "" { set_notice(mut st, "engine $name: $limits", 8_000_000_000) }
+            true
+        },
+        proto.ServerMsg.Clipboard(t) => {
+            let ok: bool = sh.clipboard_write(t)
+            set_notice(mut st, if ok { "copied ${t.len()} bytes" } else { "could not write the clipboard" }, 2_000_000_000)
+            true
+        },
+        proto.ServerMsg.Download { id, name, received, total, state } => {
+            let line: str = on_download(mut st.saves, id, name, received, total, state)
+            if state == .Ready { st.last_ready = id }
+            set_notice(mut st, line, 4_000_000_000)
+            true
+        },
+        proto.ServerMsg.File { id, offset, total, data } => {
+            let line: str = on_file(mut st.saves, st.download_dir, id, offset, total, data)
+            if line == "" { return false }
+            set_notice(mut st, line, if line.starts_with("receiving") { 2_000_000_000 } else { 6_000_000_000 })
+            true
+        },
+        proto.ServerMsg.Bookmarked { url, on } => {
+            if url != st.app.url && st.app.url != "" { return false }
+            if st.bookmark_asked {
+                st.bookmark_asked = false
+                set_notice(mut st, if on { "bookmarked" } else { "bookmark removed" }, 2_000_000_000)
+            }
+            st.app.bookmarked = on
+            true
+        },
+        proto.ServerMsg.Suggestions { query, items } => {
+            // An answer to text since replaced is stale.
+            if !st.app.editing || query != st.app.draft { return false }
+            st.app.suggestions = items
+            st.app.selected = -1
+            true
+        },
+        proto.ServerMsg.Tabs { active, tabs } => {
+            st.app.active_tab = active
+            st.app.loading = false
+            for t in tabs {
+                if t.id == active { st.app.loading = t.loading }
+            }
+            st.app.tabs = tabs
+            true
+        },
+        proto.ServerMsg.Pong(sent) => {
+            let now: u64 = std.sys.Clock.now()
+            if sent <= now { st.rtt = now - sent }
+            false
+        },
+        proto.ServerMsg.Stats { quality, kbit_s, .. } => {
+            st.link = "q$quality ${kbit_s / 1000} Mbit/s"
+            false
+        },
+        _ => false,
+    }
+}
+
+/// The app-owned status line: connection, host, engine, round trip, then the page title. The
+/// client's frame timings follow only with OFFSITE_TRACE_EVENTS.
+fn status_line(st: WinState, timing: str) -> str {
+    let parts: Vec<str> = ["connected", st.host.clone()]
+    if st.engine != "" { parts.push(st.engine.clone()) }
+    if st.rtt > 0 { parts.push("${ms(st.rtt)} ms RTT") }
+    if st.app.loading { parts.push("loading") }
+    if st.app.title != "" { parts.push(st.app.title.clone()) }
+    if st.trace { parts.push(timing.clone()) }
+    std.text.join(parts, "  ·  ")
+}
+
+/// Opens the address for typing (it starts empty, so typing replaces it) and asks for the
+/// suggestions an empty query gives: bookmarks and recent pages.
+fn start_editing(mut st: WinState) {
+    st.app.editing = true
+    st.app.draft = ""
+    st.app.selected = -1
+    st.app.suggestions = []
+    st.outgoing.push(proto.ClientMsg.Suggest(""))
+}
+
+fn stop_editing(mut st: WinState) {
+    st.app.editing = false
+    st.app.selected = -1
+    st.app.suggestions = []
+}
+
+/// `s` cut to `max` bytes (at a character boundary) with an ellipsis.
+fn cut_text(s: str, max: u64) -> str {
+    if s.len() <= max || max < 2 { return s.clone() }
+    let out: str = s[0..s.floor_char_boundary(max - 1)].clone()
+    out.push("…")
+    out
+}
+
+fn set_notice(mut st: WinState, text: str, for_ns: u64) needs { std.sys.Clock } {
+    st.notice = text.clone()
+    st.notice_until = std.sys.Clock.now() + for_ns
+    st.app.status = text.clone()
+}
+
+/// Decodes and uploads a frame. Returns true when it is now on screen.
+fn show_frame(mut st: WinState, mut sh: ui.Window, jpeg: Vec<u8>) -> bool needs { std.sys.Clock, ui.WindowHost } {
+    let t0: u64 = std.sys.Clock.now()
+    let decoded: Option<image.Image> = try { .Some(image.jpeg_decode(jpeg.view_of(), image.Caps.default(), 8)?) } catch {
+        e => {
+            st.app.status = "bad frame: ${std.text.show(e)}"
+            .None
+        },
+    }
+    let t1: u64 = std.sys.Clock.now()
+    st.t_decode += t1 - t0
+    let .Some(img) = decoded else { return false }
+    st.app.frame = sh.replace_image(st.app.frame, img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+    st.t_upload += std.sys.Clock.now() - t1
+    // Frames come in device pixels (2x for Retina, 1x when the daemon renders at 1x); draw them
+    // at the viewport's point size either way.
+    let vw: f32 = st.view_w.to_f32()
+    st.app.fw = vw
+    st.app.fh = img.h.to_f32() * vw / img.w.to_f32()
+    st.frames += 1
+    st.window_frames += 1
+    true
+}
+
+/// Address-bar editing: printable text appends, Backspace deletes, Enter navigates, Escape
+/// cancels. Returns the URL to open, if any.
+fn edit_address(mut app: Viewer, e: ui.engine.HostEvent) -> Option<str> {
+    if e.kind == EV_TEXT && e.b >= 32 && e.b != 127 && (e.mods & (MOD_CMD | MOD_CTRL)) == 0 {
+        if std.text.Char.check(e.b.cast_unsigned()) is .Some(c) { std.text.push_char(mut app.draft, c) }
+        return .None
+    }
+    if e.kind != EV_KEY { return .None }
+    match e.a {
+        13 => {
+            app.editing = false
+            if app.draft.trim() == "" { return .None }
+            .Some(app.draft.trim())
+        },
+        27 => { app.editing = false; .None },
+        32 => { app.draft.push(" "); .None },
+        127 => {
+            if app.draft.len() > 0 {
+                let cut: u64 = app.draft.floor_char_boundary(app.draft.len() - 1)
+                app.draft = app.draft[0..cut].clone()
+            }
+            .None
+        },
+        _ => .None,
+    }
+}

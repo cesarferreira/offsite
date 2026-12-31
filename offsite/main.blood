@@ -1,0 +1,96 @@
+namespace offsite
+
+const USAGE: str = "usage:\n  offsite connect [ssh:HOST | HOST:PORT] [--token-file PATH] [--downloads DIR] [--screenshot PNG]   open the browser window\n  offsite probe [--addr HOST:PORT] [--token-file PATH] [--out DIR] [--clicks N] [--scroll-secs N] [SITE...]   measure latency and fps\n\nssh:HOST tunnels through `ssh HOST` to the daemon on its loopback port 7330 (keys and the host key must already be set up);\nthe token is fetched over that ssh link on first use. HOST:PORT connects directly (same machine only).\nWithout an address, connect uses $$OFFSITE_ADDR, else the first line of ~/.offsite/address.\nThe token is $$OFFSITE_TOKEN, else the file (default ~/.offsite/token) copied from the daemon.\n"
+
+pub fn parse_window_args(args: Vec<str>, home: str) -> WindowConfig fails { LinkError } {
+    let c: WindowConfig = WindowConfig { addr: "", token_file: std.path.join(home, ".offsite/token"), download_dir: std.path.join(home, "Downloads") }
+    loop (i: u64 = 1) {
+        if i >= args.len() { break }
+        let a: str = args[i].clone()
+        if a == "--screenshot" || a == "--token-file" || a == "--downloads" {
+            if i + 1 >= args.len() { fail LinkError { why: "missing value for $a" } }
+            let v: str = args[i + 1].clone()
+            if a == "--screenshot" { c.screenshot = v } else if a == "--downloads" { c.download_dir = v } else { c.token_file = v }
+            continue(i + 2)
+        }
+        if a.starts_with("--") { fail LinkError { why: "unknown flag $a\n$USAGE" } }
+        c.addr = a
+        continue(i + 1)
+    }
+    c
+}
+
+pub fn parse_probe_args(args: Vec<str>, home: str) -> ProbeConfig fails { LinkError } {
+    let c: ProbeConfig = ProbeConfig { token_file: std.path.join(home, ".offsite/token") }
+    loop (i: u64 = 1) {
+        if i >= args.len() { break }
+        let a: str = args[i].clone()
+        if !a.starts_with("--") {
+            c.sites.push(a)
+            continue(i + 1)
+        }
+        if i + 1 >= args.len() { fail LinkError { why: "missing value for $a" } }
+        let v: str = args[i + 1].clone()
+        match a {
+            "--addr" => c.addr = v,
+            "--out" => c.out = v,
+            "--clicks" => c.clicks = std.num.parse_u64(v) catch { _ => fail LinkError { why: "bad --clicks" } },
+            "--token-file" => c.token_file = v,
+            "--scroll-secs" => c.scroll_secs = std.num.parse_u64(v) catch { _ => fail LinkError { why: "bad --scroll-secs" } },
+            _ => fail LinkError { why: "unknown flag $a\n$USAGE" },
+        }
+        continue(i + 2)
+    }
+    c
+}
+
+/// Where `connect` goes when not told: $OFFSITE_ADDR, else ~/.offsite/address (so a
+/// Finder-launched app, which gets no arguments, knows its daemon). "" when neither is set.
+fn default_addr(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("OFFSITE_ADDR") is .Some(a) {
+        if a.trim() != "" { return a.trim() }
+    }
+    let text: str = std.sys.Fs.read_text(std.path.join(home, ".offsite/address")) catch { _ => "" }
+    let first: str = text.lines().get_cloned(0) ?? ""
+    first.trim()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args: Vec<str> = std.os.args()
+        if args.is_empty() || (args[0] != "probe" && args[0] != "connect") {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let home: str = std.os.env("HOME") ?? "."
+        let msg: str = try {
+            if args[0] == "connect" {
+                let cfg: WindowConfig = parse_window_args(args, home)?
+                if cfg.addr == "" { cfg.addr = default_addr(home) }
+                if cfg.addr == "" {
+                    std.sys.Stdio.eprintln("offsite: no daemon address: pass ssh:HOST, set $$OFFSITE_ADDR, or write it to ~/.offsite/address\n$USAGE")
+                    return 2
+                }
+                if cfg.addr.starts_with("ssh:") {
+                    cfg.ssh = cfg.addr[4..cfg.addr.len()].trim()
+                    cfg.addr = ""
+                }
+                let status: u8 = run_window(cfg)?
+                if status != 0 { return status }
+            } else {
+                let report: str = probe(parse_probe_args(args, home)?)?
+                std.sys.Stdio.write_out(std.bytes.of_str(report).view_of())?
+            }
+            ""
+        } catch {
+            LinkError { why } => why,
+            std.sys.IoError { kind, path } => "io error: ${std.text.show(kind)} $path",
+            proto.TooLarge { len } => "daemon sent an oversized message ($len bytes)",
+        }
+        if msg != "" {
+            std.sys.Stdio.eprintln("offsite: $msg")
+            return 1
+        }
+    }
+    0
+}

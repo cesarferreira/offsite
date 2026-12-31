@@ -1,0 +1,32 @@
+namespace offsite
+
+fn kind_of(t: str) -> proto.Nav {
+    match omnibar_nav(t) {
+        proto.ClientMsg.Nav { kind, .. } => kind,
+        _ => .Reload,
+    }
+}
+
+test "addresses open and search terms search" {
+    assert kind_of("example.com") == .Go
+    assert kind_of("news.ycombinator.com/item?id=1") == .Go
+    assert kind_of("https://example.com") == .Go
+    assert kind_of("about:blank") == .Go
+    assert kind_of("localhost") == .Go
+    assert kind_of("LocalHost/x") == .Go
+    assert kind_of("localhost:3000") == .Go
+    assert kind_of("10.0.0.1") == .Go
+    assert kind_of("[::1]:8080") == .Go
+    assert kind_of("blood language") == .Search
+    assert kind_of("weather") == .Search
+    assert kind_of("define:word") == .Search
+    assert kind_of("what is example.com") == .Search
+    assert kind_of("node.js") == .Go
+    assert kind_of("?node.js") == .Search
+    assert kind_of("trailing.") == .Search
+}
+
+test "a forced search drops the question mark" {
+    assert omnibar_nav("  ?  node.js ") == proto.ClientMsg.Nav { kind: .Search, url: "node.js" }
+    assert omnibar_nav(" example.com ") == proto.ClientMsg.Nav { kind: .Go, url: "example.com" }
+}

@@ -1,0 +1,35 @@
+namespace offsited
+
+// The shared secret a client must present in HELLO. Offsite relies on the network (Tailscale)
+// for encryption; the token only keeps other machines on that network out.
+
+/// Reads the token at `path`, creating a fresh random one (mode 0600) when the file is missing.
+pub fn load_or_create_token(path: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, DaemonError } {
+    if std.sys.Fs.exists(path)? {
+        let t: str = std.sys.Fs.read_text(path)?.trim()
+        if t.len() < 32 { fail DaemonError { why: "the token in $path is shorter than 32 characters" } }
+        return t
+    }
+    let dir: str = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(dir)?
+    let t: str = std.enc.hex_str(std.sys.Random.bytes(32)?.view_of())
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$t\n").view_of()) catch {
+        e => {
+            std.sys.Fs.close(move fd) ?? ()
+            fail e
+        },
+    }
+    std.sys.Fs.close(move fd)?
+    std.sys.Stdio.eprintln("offsited: created a new token in $path; copy that file to the client's ~/.offsite/token")
+    t
+}
+
+/// The token now in `path`, if it can be read and is long enough.
+pub fn reload_token(path: str) -> Option<str> needs { std.sys.Fs } {
+    let t: str = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let trimmed: str = t.trim()
+    if trimmed.len() < 32 { .None } else { .Some(trimmed) }
+}
