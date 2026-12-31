@@ -1,6 +1,6 @@
 namespace proto
 
-// Elsewhere wire protocol, version 1. One TCP stream, client <-> elsewhered.
+// Elsewhere wire protocol, version 2. One TCP stream, client <-> elsewhered.
 //
 //   message = len: u32 LE (kind + body) | kind: u8 | body
 //
@@ -8,7 +8,8 @@ namespace proto
 // message must be HELLO; the daemon answers WELCOME (then streams) or REJECT (then closes).
 // Unknown kinds are skipped by both sides, so either can add messages without a version bump.
 
-pub const VERSION: u16 = 1
+/// 2: TABS carries each tab's loading state; NAV has Search.
+pub const VERSION: u16 = 2
 
 // Client -> daemon.
 pub const HELLO: u8 = 1
@@ -64,7 +65,8 @@ pub enum MouseAction { Move, Down, Up }
 pub enum Button { None, Left, Middle, Right }
 
 @derive(Copy, Eq, Show)
-pub enum Nav { Go, Back, Forward, Reload, Stop }
+/// `Search` carries the search terms in `url`; the daemon builds the search page's address.
+pub enum Nav { Go, Back, Forward, Reload, Stop, Search }
 
 @derive(Copy, Eq, Show)
 pub enum DownloadState {
@@ -120,6 +122,8 @@ pub struct TabInfo {
     pub id: u32,
     pub title: str,
     pub url: str,
+    /// Its main frame is loading.
+    pub loading: bool = false,
 }
 
 @derive(Eq, Show)
@@ -201,7 +205,7 @@ priv fn button_code(b: Button) -> u8 {
 }
 
 priv fn nav_code(n: Nav) -> u8 {
-    match n { Nav.Go => 0, Nav.Back => 1, Nav.Forward => 2, Nav.Reload => 3, Nav.Stop => 4 }
+    match n { Nav.Go => 0, Nav.Back => 1, Nav.Forward => 2, Nav.Reload => 3, Nav.Stop => 4, Nav.Search => 5 }
 }
 
 /// Appends one framed client message to `out`.
@@ -332,6 +336,7 @@ pub fn encode_server(m: ServerMsg, mut out: std.bytes.Bytes) {
                 out.push_u32_le(t.id)
                 put_str(mut out, t.title)
                 put_str(mut out, t.url)
+                out.push_byte(if t.loading { 1 } else { 0 })
             }
             finish(mut out, at)
         },
@@ -485,7 +490,7 @@ pub fn decode_client(m: Message) -> ClientMsg fails { Malformed } {
         },
         TEXT => ClientMsg.Text(r.str()?),
         NAV => {
-            let kind: Nav = match r.u8()? { 0 => .Go, 1 => .Back, 2 => .Forward, 3 => .Reload, 4 => .Stop, _ => fail Malformed { at: 0 } }
+            let kind: Nav = match r.u8()? { 0 => .Go, 1 => .Back, 2 => .Forward, 3 => .Reload, 4 => .Stop, 5 => .Search, _ => fail Malformed { at: 0 } }
             ClientMsg.Nav { kind, url: r.str()? }
         },
         VIEWPORT => ClientMsg.Viewport { width: r.u32()?, height: r.u32()?, scale: r.u8()? },
@@ -533,7 +538,9 @@ pub fn decode_server(m: Message) -> ServerMsg fails { Malformed } {
                     let tabs: Vec<TabInfo> = []
                     for _ in 0..n.to_u64() {
                         let id: u32 = r.u32()?
-                        tabs.push(TabInfo { id, title: r.str()?, url: r.str()? })
+                        let title: str = r.str()?
+                        let url: str = r.str()?
+                        tabs.push(TabInfo { id, title, url, loading: r.u8()? != 0 })
                     }
                     ServerMsg.Tabs { active, tabs }
                 },

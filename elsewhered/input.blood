@@ -158,6 +158,8 @@ pub fn nav_call(kind: proto.Nav, url: str) -> CdpCall {
         proto.Nav.Forward => eval("history.forward()"),
         proto.Nav.Reload => CdpCall { method: "Page.reload", params: "{}", is_input: false },
         proto.Nav.Stop => CdpCall { method: "Page.stopLoading", params: "{}", is_input: false },
+        // The daemon turns search terms into an address first (`search_url`); this is the fallback.
+        proto.Nav.Search => nav_call(.Go, search_url(DEFAULT_SEARCH, url)),
     }
 }
 
@@ -180,6 +182,26 @@ pub fn title_call() -> CdpCall {
 
 /// Adds a scheme to bare hosts so typing `example.com` in the omnibar works: `http://` for
 /// `localhost` and IPv4 literals (local dev servers rarely speak TLS), `https://` otherwise.
+/// The search page used when `--search` is not given. `%s` stands for the encoded terms.
+pub const DEFAULT_SEARCH: str = "https://duckduckgo.com/?q=%s"
+
+/// `template` with `%s` replaced by `terms`, percent-encoded (unreserved bytes stay as they are).
+pub fn search_url(template: str, terms: str) -> str {
+    let enc: str = ""
+    let hex: str = "0123456789ABCDEF"
+    let t: str = terms.trim()
+    for i in 0..t.len() {
+        let b: u8 = t.byte(i)
+        let plain: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+        if plain { enc.push(t[i..i + 1].clone()) } else {
+            enc.push("%")
+            enc.push(hex[(b >> 4).to_u64()..(b >> 4).to_u64() + 1].clone())
+            enc.push(hex[(b & 15).to_u64()..(b & 15).to_u64() + 1].clone())
+        }
+    }
+    template.replace("%s", enc)
+}
+
 pub fn normalize_url(raw: str) -> str {
     let u: str = raw.trim()
     if u.contains("://") || u.starts_with("about:") || u.starts_with("data:") {

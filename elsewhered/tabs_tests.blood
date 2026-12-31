@@ -40,3 +40,15 @@ test "picks the right neighbour, then the left, after a close" {
     let one: Vec<Tab> = [Tab { id: 1, target_id: "A", session: "s1" }]
     assert successor(one, 0) == .None
 }
+
+fn saved(url: str, active: bool) -> SavedTab { SavedTab { url: url.clone(), title: "", active } }
+
+test "the tab limit keeps the active tab and the first others" {
+    let five: Vec<SavedTab> = [saved("a", false), saved("b", false), saved("c", false), saved("d", false), saved("e", true)]
+    let kept: Vec<SavedTab> = within_limit(five, 3)
+    assert kept.len() == 3
+    assert kept[0].url == "a" && kept[1].url == "b" && kept[2].url == "e" && kept[2].active
+    assert within_limit(five, 5).len() == 5
+    let none_active: Vec<SavedTab> = [saved("a", false), saved("b", false), saved("c", false)]
+    assert within_limit(none_active, 2).len() == 2
+}

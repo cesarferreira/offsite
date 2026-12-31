@@ -4,7 +4,7 @@ namespace elsewhere
 // Input is taken raw from the host window and forwarded; pkg/ui only draws.
 //
 // Shortcuts (Cmd on macOS, Ctrl on Linux): L edit address, [ back, ] forward, R reload,
-// C copy the page selection to this machine's clipboard, V paste this machine's clipboard,
+// . stop loading, C copy the page selection to this machine's clipboard, V paste this machine's clipboard,
 // X copy then cut, D bookmark the page, T new tab, W close tab, 1-8 that tab, 9 the last tab, Ctrl+Tab and
 // Ctrl+Shift+Tab next and previous tab. Everything else goes to the page.
 
@@ -15,6 +15,10 @@ pub const CHROME_H: f32 = 66.0
 pub const SUGGEST_H: f32 = 26.0
 /// The bookmark star's width at the left of the address bar.
 const STAR_W: f32 = 30.0
+/// The reload / stop button, right of the star.
+const RELOAD_W: f32 = 26.0
+/// How often the client measures the round trip to the daemon.
+const PING_EVERY_NS: u64 = 2_000_000_000
 
 /// How long the window size must hold still before the page is resized to it.
 const RESIZE_SETTLE_NS: u64 = 150_000_000
@@ -39,6 +43,11 @@ pub struct Viewer {
     /// Omnibar suggestions for the current draft, and the highlighted one (-1 for none).
     pub suggestions: Vec<proto.Suggestion> = [],
     pub selected: i64 = -1,
+    /// The shown tab is loading: the toolbar offers stop instead of reload.
+    pub loading: bool = false,
+    /// Why there is no connection, drawn over the last frame ("" while connected). Page input is
+    /// dropped meanwhile, never queued for later.
+    pub offline: str = "",
 }
 
 impl ui.App<Msg> for Viewer {
@@ -54,6 +63,10 @@ impl ui.App<Msg> for Viewer {
         let tw: f32 = tab_width(s.win_w, s.tabs.len())
         let star_on: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xf2c94c, 1.0)) })
         let sug_off: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1a1b1e, 1.0)), pad: ui.Insets.xy(12.0, 5.0) })
+        let veil: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.72)) })
+        let card: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1f2023, 0.96)), pad: ui.Insets.xy(20.0, 16.0) })
+        let veil_hint: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xb0b0b0, 1.0)) })
+        let veil_text: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xffffff, 1.0)) })
         let sug_on: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2d4a7a, 1.0)), pad: ui.Insets.xy(12.0, 5.0) })
         v.col("root", ui.Box { gap: 0.0 }) { mut v =>
             v.row("strip", ui.Box { w: .Fill, h: .Fixed(TABBAR_H), gap: 0.0, style: strip }) { mut v =>
@@ -73,6 +86,7 @@ impl ui.App<Msg> for Viewer {
             }
             v.row("bar", ui.Box { w: .Fill, h: .Fixed(TOOLBAR_H), gap: 12.0, style: bar }) { mut v =>
                 v.text("star", if s.bookmarked { "★" } else { "☆" }, if s.bookmarked { star_on } else { stat })
+                v.text("reload", if s.loading { "✕" } else { "↻" }, stat)
                 let shown: str = if s.editing { "Go to: ${s.draft}|" } else { s.url.clone() }
                 v.text("addr", shown, addr)
                 v.text("status", s.status.clone(), stat)
@@ -88,7 +102,20 @@ impl ui.App<Msg> for Viewer {
                     }
                 }
             }
-            if !s.frame.is_none() {
+            if s.offline != "" {
+                // The last frame stays, veiled, so it cannot pass for the live page.
+                v.stack("page", ui.Box { w: .Fixed(s.fw), h: .Fixed(s.fh) }) { mut v =>
+                    if !s.frame.is_none() { v.image("frame", ui.Size { w: s.fw, h: s.fh }, s.frame) }
+                    v.col("veil", ui.Box { w: .Fixed(s.fw), h: .Fixed(s.fh), gap: 0.0, justify: .Center, style: veil }) { mut v =>
+                        v.row("veilrow", ui.Box { w: .Fill, gap: 0.0, justify: .Center }) { mut v =>
+                            v.col("card", ui.Box { gap: 8.0, style: card }) { mut v =>
+                                v.text("offline", s.offline.clone(), veil_text)
+                                v.text("offline2", "Page input is paused, not queued. Cmd+R reconnects now; closing the window leaves the tabs running.", veil_hint)
+                            }
+                        }
+                    }
+                }
+            } else if !s.frame.is_none() {
                 v.image("frame", ui.Size { w: s.fw, h: s.fh }, s.frame)
             }
         }
@@ -150,6 +177,11 @@ pub struct WinState {
     /// The daemon's engine, as the status line names it ("" until ENGINE arrives).
     pub engine: str = "",
     pub download_dir: str = "",
+    /// Where the daemon is, as the status line names it (the ssh host, else the address).
+    pub host: str = "",
+    /// The last measured round trip (ns, 0 = none yet) and when the last PING went out.
+    pub rtt: u64 = 0,
+    pub ping_at: u64 = 0,
 }
 
 /// How one connection ended.
@@ -192,6 +224,7 @@ pub fn run_window(cfg: WindowConfig) -> u8
         view_h: height.to_u32(),
         window_start: std.sys.Clock.now(),
         download_dir: cfg.download_dir.clone(),
+        host: if cfg.ssh != "" { cfg.ssh.clone() } else { cfg.addr.clone() },
         trace: std.sys.Env.var("ELSEWHERE_TRACE_EVENTS") is .Some(_),
     }
     // Retina displays get frames at their full pixel density.
@@ -217,25 +250,34 @@ pub fn run_window(cfg: WindowConfig) -> u8
                 if std.sys.Clock.now() - connected_at > 3_000_000_000 { backoff = RECONNECT_MIN_NS }
                 std.sys.Stdio.eprintln("elsewhere: $why; reconnecting in ${backoff / 1_000_000} ms")
                 st.app.status = "$why; reconnecting..."
-                if idle(mut st, mut sh, mut w, std.sys.Clock.now() + backoff) { return 0 }
-                backoff = std.num.min(backoff * 2, RECONNECT_MAX_NS)
+                st.app.offline = "Disconnected from ${st.host}: $why"
+                match idle(mut st, mut sh, mut w, std.sys.Clock.now() + backoff) {
+                    Idle.Closed => return 0,
+                    Idle.Retry => backoff = RECONNECT_MIN_NS,
+                    Idle.Waited => backoff = std.num.min(backoff * 2, RECONNECT_MAX_NS),
+                }
             },
         }
     }
 }
 
-/// Keeps the window alive (drawing, tracking resizes) until `until` with no connection.
-/// Returns true when the window was closed meanwhile.
-fn idle(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, until: u64) -> bool needs { std.sys.Clock, ui.WindowHost } {
+/// How waiting without a connection ended.
+enum Idle { Waited, Closed, Retry }
+
+/// Keeps the window alive (drawing, tracking resizes) until `until` with no connection. Every
+/// other event is dropped: input meant for a page is never replayed into a later connection.
+/// Cmd+R ends the wait early, to reconnect now.
+fn idle(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, until: u64) -> Idle needs { std.sys.Clock, ui.WindowHost } {
     w.invalidate()
     loop {
-        if !sh.is_open() { return true }
-        if std.sys.Clock.now() >= until { return false }
+        if !sh.is_open() { return .Closed }
+        if std.sys.Clock.now() >= until { return .Waited }
         let n: u64 = sh.poll(16, mut st.ev.items.slice_mut(0, 64))
         for i in 0..n {
             let e: ui.engine.HostEvent = st.ev[i]
-            if e.kind == ui.engine.EV_QUIT { return true }
+            if e.kind == ui.engine.EV_QUIT { return .Closed }
             if e.kind == EV_RESIZE { note_resize(mut st, e) }
+            if e.kind == EV_KEY && e.a == 114 && (e.mods & MOD_CMD) != 0 { return .Retry }
         }
         let kind: ui.engine.FrameKind = w.step_host(st.app, mut sh)
         let _ = sh.present(mut w, kind, w.wants_frame())
@@ -253,6 +295,7 @@ fn note_resize(mut st: WinState, e: ui.engine.HostEvent) needs { std.sys.Clock }
 fn serve_tunnelled(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowConfig, token: str) -> Outcome
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, ui.WindowHost } {
     st.app.status = "opening ssh tunnel to ${cfg.ssh}"
+    w.invalidate()
     let kind: ui.engine.FrameKind = w.step_host(st.app, mut sh)
     let _ = sh.present(mut w, kind, true)
     let t: Tunnel = Tunnel.open(cfg.ssh, cfg.remote_port) catch {
@@ -274,6 +317,10 @@ fn serve(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowC
     std.sys.Stdio.eprintln("elsewhere: connected to ${cfg.addr}")
     st.app.url = welcome.url
     st.app.status = "connected"
+    st.app.offline = ""
+    st.rtt = 0
+    st.ping_at = 0
+    w.invalidate()
     st.bye = ""
     // Tell the daemon our viewport straight away: the current size, or the one a resize while
     // offline left pending (a settle time of 1 ns ago has long passed).
@@ -332,6 +379,8 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
                 if x < STAR_W && !st.app.editing {
                     st.outgoing.push(proto.ClientMsg.Bookmark)
                     st.bookmark_asked = true
+                } else if x < STAR_W + RELOAD_W && !st.app.editing {
+                    st.outgoing.push(proto.ClientMsg.Nav { kind: if st.app.loading { .Stop } else { .Reload }, url: "" })
                 } else if !st.app.editing {
                     // A click on the address bar edits it, as Cmd+L does.
                     start_editing(mut st)
@@ -374,7 +423,7 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
                 continue
             }
             let before: str = st.app.draft.clone()
-            if edit_address(mut st.app, e) is .Some(url) { st.outgoing.push(proto.ClientMsg.Nav { kind: .Go, url }) }
+            if edit_address(mut st.app, e) is .Some(text) { st.outgoing.push(omnibar_nav(text)) }
             if !st.app.editing {
                 stop_editing(mut st)
             } else if st.app.draft != before {
@@ -396,6 +445,7 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
                 91 => { st.outgoing.push(proto.ClientMsg.Nav { kind: .Back, url: "" }); true },
                 93 => { st.outgoing.push(proto.ClientMsg.Nav { kind: .Forward, url: "" }); true },
                 114 => { st.outgoing.push(proto.ClientMsg.Nav { kind: .Reload, url: "" }); true },
+                46 => { st.outgoing.push(proto.ClientMsg.Nav { kind: .Stop, url: "" }); true },
                 99 => { st.outgoing.push(proto.ClientMsg.Copy); true },
                 118 => {
                     let clip: str = sh.clipboard_read() ?? ""
@@ -445,6 +495,11 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
         st.resize_at = 0
         dirty = true
     }
+    let now0: u64 = std.sys.Clock.now()
+    if now0 - st.ping_at >= PING_EVERY_NS {
+        st.outgoing.push(proto.ClientMsg.Ping(now0))
+        st.ping_at = now0
+    }
     for m in move std.mem.take(mut st.outgoing) { l.send(m)? }
     if quit { return 1 }
     // 2. Daemon -> screen. Only the newest frame is worth decoding.
@@ -465,8 +520,7 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
     if now - st.window_start >= 1_000_000_000 {
         let per: u64 = if st.window_frames > 0 { st.window_frames } else { 1 }
         let timing: str = "${st.window_frames} fps  ${st.link}  decode ${ms(st.t_decode / per)} ms  upload ${ms(st.t_upload / per)} ms  draw ${ms(st.t_draw / per)} ms"
-        let lead: str = if st.engine == "" { "" } else { "${st.engine}  ·  " }
-        st.app.status = if now < st.notice_until { st.notice.clone() } else if st.app.title != "" { "$lead${st.app.title}  ·  $timing" } else { "$lead$timing" }
+        st.app.status = if now < st.notice_until { st.notice.clone() } else { status_line(st, timing) }
         if st.trace { std.sys.Stdio.eprintln("elsewhere: $timing  redraws ${st.window_draws}  wants ${st.window_wants}") }
         st.window_draws = 0
         st.window_wants = 0
@@ -544,8 +598,17 @@ fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bo
         },
         proto.ServerMsg.Tabs { active, tabs } => {
             st.app.active_tab = active
+            st.app.loading = false
+            for t in tabs {
+                if t.id == active { st.app.loading = t.loading }
+            }
             st.app.tabs = tabs
             true
+        },
+        proto.ServerMsg.Pong(sent) => {
+            let now: u64 = std.sys.Clock.now()
+            if sent <= now { st.rtt = now - sent }
+            false
         },
         proto.ServerMsg.Stats { quality, kbit_s, .. } => {
             st.link = "q$quality ${kbit_s / 1000} Mbit/s"
@@ -553,6 +616,18 @@ fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bo
         },
         _ => false,
     }
+}
+
+/// The app-owned status line: connection, host, engine, round trip, then the page title. The
+/// client's frame timings follow only with ELSEWHERE_TRACE_EVENTS.
+fn status_line(st: WinState, timing: str) -> str {
+    let parts: Vec<str> = ["connected", st.host.clone()]
+    if st.engine != "" { parts.push(st.engine.clone()) }
+    if st.rtt > 0 { parts.push("${ms(st.rtt)} ms RTT") }
+    if st.app.loading { parts.push("loading") }
+    if st.app.title != "" { parts.push(st.app.title.clone()) }
+    if st.trace { parts.push(timing.clone()) }
+    std.text.join(parts, "  ·  ")
 }
 
 /// Opens the address for typing (it starts empty, so typing replaces it) and asks for the

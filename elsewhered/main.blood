@@ -45,9 +45,16 @@ pub struct Config {
     pub device_scale: u64 = 0,
     pub start_url: str = "about:blank",
     pub no_sandbox: bool = false,
+    /// The search page for omnibar search terms; `%s` is replaced by the encoded terms.
+    pub search: str = DEFAULT_SEARCH,
+    /// The most tabs open at once; new tabs and popups past it are refused.
+    pub max_tabs: u64 = 5,
+    /// Minutes with no client before the live pages are freed (0 = never). Their addresses are
+    /// kept and reopened when a client next connects.
+    pub idle_minutes: u64 = 120,
 }
 
-const USAGE: str = "usage: elsewhered [--engine blood|chromium] [--blood-browser PATH] [--engine-port N] [--engine-arg ARG]... [--frames screencast|screenshot] [--chrome PATH] [--listen HOST:PORT] [--allow-remote-listen] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--allow-private] [--allow-downloads] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--no-sandbox]\n"
+const USAGE: str = "usage: elsewhered [--engine blood|chromium] [--blood-browser PATH] [--engine-port N] [--engine-arg ARG]... [--frames screencast|screenshot] [--chrome PATH] [--listen HOST:PORT] [--allow-remote-listen] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--allow-private] [--allow-downloads] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--search URL-WITH-%s] [--max-tabs N] [--idle-timeout MINUTES] [--no-sandbox]\n"
 
 pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
     let c: Config = Config {
@@ -108,6 +115,17 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
             "--db" => c.db_file = v,
             "--downloads" => c.download_dir = v,
             "--url" => c.start_url = normalize_url(v),
+            "--search" => {
+                if !v.contains("%s") || !(v.starts_with("https://") || v.starts_with("http://")) {
+                    fail DaemonError { why: "--search takes an http(s) address with %s where the terms go" }
+                }
+                c.search = v
+            },
+            "--max-tabs" => {
+                c.max_tabs = std.num.parse_u64(v) catch { _ => fail DaemonError { why: "bad --max-tabs" } }
+                if c.max_tabs < 1 || c.max_tabs > 50 { fail DaemonError { why: "--max-tabs must be 1..50" } }
+            },
+            "--idle-timeout" => c.idle_minutes = std.num.parse_u64(v) catch { _ => fail DaemonError { why: "bad --idle-timeout (minutes, 0 for never)" } },
             "--quality" => {
                 c.quality = std.num.parse_u64(v) catch { _ => fail DaemonError { why: "bad --quality" } }
                 if c.quality < 1 || c.quality > 100 { fail DaemonError { why: "--quality must be 1..100" } }
@@ -223,6 +241,16 @@ pub struct Session {
     pub last_shot: Vec<u8> = [],
     /// Tabs closed by the client on an engine without target events, removed at the end of the step.
     pub closing: Vec<u64> = [],
+    pub search: str = DEFAULT_SEARCH,
+    pub max_tabs: u64 = 5,
+    /// Free the live pages after this long with no client (0 = never), and when a client was
+    /// last connected.
+    pub idle_ns: u64 = 0,
+    pub last_client_ns: u64 = 0,
+    /// The tabs freed after the idle timeout, reopened when a client connects ([] = none).
+    pub parked: Vec<SavedTab> = [],
+    /// The `Page.navigate` the client asked for last, answered with an error text when it failed.
+    pub nav_id: u64 = 0,
 }
 
 /// A tab we asked Chromium to open. Its `targetCreated` event and the command's response can
@@ -298,7 +326,7 @@ fn run(cfg: Config) needs { std.sys.Host }
     cdp.trace = std.sys.Env.var("ELSEWHERED_TRACE_CDP") is .Some(_)
     defer cdp.close()
 
-    let s: Session = Session { width: cfg.width, height: cfg.height, start_url: cfg.start_url.clone(), device_scale: cfg.device_scale, download_dir: cfg.download_dir.clone(), allow_private: cfg.allow_private, allow_downloads: cfg.allow_downloads, engine: cfg.engine }
+    let s: Session = Session { width: cfg.width, height: cfg.height, start_url: cfg.start_url.clone(), device_scale: cfg.device_scale, download_dir: cfg.download_dir.clone(), allow_private: cfg.allow_private, allow_downloads: cfg.allow_downloads, engine: cfg.engine, search: cfg.search.clone(), max_tabs: cfg.max_tabs, idle_ns: cfg.idle_minutes * 60_000_000_000, last_client_ns: std.sys.Clock.now() }
     s.input.mac = std.os.target() == .MacOs
     // What the engine actually does is probed here: a refused command turns its capability off.
     let existing: str = cdp.call("Target.getTargets", "{}", false) catch {
@@ -372,7 +400,7 @@ fn run(cfg: Config) needs { std.sys.Host }
         open_tab(mut cdp, mut s, cfg.start_url, true)?
     } else {
         log("restoring ${saved.len()} tabs")
-        for t in saved { open_tab(mut cdp, mut s, t.url, t.active)? }
+        for t in within_limit(saved, cfg.max_tabs) { open_tab(mut cdp, mut s, t.url, t.active)? }
     }
 
     let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 8 })?
@@ -518,6 +546,11 @@ fn step(
             flush(mut clients[i], mut cdp, mut adapt)?
         }
     }
+    if active(clients) is .Some(_) {
+        s.last_client_ns = now
+    } else if s.idle_ns > 0 && s.parked.is_empty() && now - s.last_client_ns >= s.idle_ns {
+        park(mut cdp, mut s)?
+    }
     for id in move std.mem.take(mut s.closing) {
         if tab_by_id(s.tabs, id) is .Some(t) { remove_tab(mut cdp, mut s, mut adapt, mut clients, t)? }
     }
@@ -615,6 +648,8 @@ fn promote(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clie
         }
     }
     log("client ${clients[i].id} authenticated")
+    s.last_client_ns = std.sys.Clock.now()
+    if !s.parked.is_empty() { unpark(mut cdp, mut s)? }
     let url: str = ""
     let title: str = ""
     if tab_by_id(s.tabs, s.active) is .Some(t) {
@@ -741,13 +776,16 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, 
         proto.ClientMsg.Key { down, key, code, vk, text, mods } => .Some(key_call(s.input, down, key, code, vk, text, mods)),
         proto.ClientMsg.Text(t) => .Some(text_call(t)),
         proto.ClientMsg.Nav { kind, url } => {
-            if kind == .Go {
-                if url_denied(normalize_url(url), s.allow_private) is .Some(why) {
+            // Search terms become the search page's address here, so the policy sees what loads.
+            let (k, target): (proto.Nav, str) = if kind == .Search { (proto.Nav.Go, search_url(s.search, url)) } else { (kind, url.clone()) }
+            if k == .Go {
+                if url_denied(normalize_url(target), s.allow_private) is .Some(why) {
                     proto.encode_server(proto.ServerMsg.Error("blocked: $why"), mut c.out)
                     return
                 }
+                if tab_by_id(s.tabs, s.active) is .Some(t) { s.tabs[t].opening = normalize_url(target) }
             }
-            .Some(nav_call(kind, url))
+            .Some(nav_call(k, target))
         },
         proto.ClientMsg.Ping(t) => {
             proto.encode_server(proto.ServerMsg.Pong(t), mut c.out)
@@ -760,6 +798,10 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, 
             .None
         },
         proto.ClientMsg.TabNew(u) => {
+            if s.tabs.len() + s.creates.len() >= s.max_tabs {
+                proto.encode_server(proto.ServerMsg.Error("tab limit reached (${s.max_tabs}): close a tab first"), mut c.out)
+                return
+            }
             let url: str = if u.trim() == "" { s.start_url.clone() } else { normalize_url(u) }
             if url_denied(url, s.allow_private) is .Some(why) {
                 proto.encode_server(proto.ServerMsg.Error("blocked: $why"), mut c.out)
@@ -837,7 +879,8 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, 
     if call is .Some(cc) {
         if cc.is_input && s.pending_input_ns == 0 { s.pending_input_ns = std.sys.Clock.now() }
         s.shot_interval = SHOT_FAST_NS
-        let _ = cdp.send(cc.method, cc.params, true)?
+        let id: u64 = cdp.send(cc.method, cc.params, true)?
+        if cc.method == "Page.navigate" { s.nav_id = id }
     }
 }
 
@@ -904,9 +947,53 @@ fn save_now(mut db: bsqlite.Database, mut s: Session) needs { std.sys.Fs, std.sy
         if t.session == "" || t.url == "" { continue }
         list.push(SavedTab { url: t.url.clone(), title: t.title.clone(), active: t.id == s.active })
     }
+    // While parked, the tabs to come back to are the parked ones, not the blank page holding on.
+    if !s.parked.is_empty() { list = s.parked.clone() }
     s.tabs_dirty = false
     s.saved_at = std.sys.Clock.now()
     save_tabs(mut db, list) catch { DaemonError { why } => log(why) }
+}
+
+/// No client for the idle timeout: frees every live page. Their addresses are kept (and saved)
+/// to reopen when a client connects; one tab stays, on about:blank, so the engine keeps a page.
+fn park(mut cdp: Cdp, mut s: Session)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    let list: Vec<SavedTab> = []
+    for t in s.tabs {
+        if t.session == "" || t.url == "" { continue }
+        list.push(SavedTab { url: t.url.clone(), title: t.title.clone(), active: t.id == s.active })
+    }
+    if list.is_empty() { return }
+    log("no client for the idle timeout: freeing ${list.len()} tabs until one connects")
+    s.parked = list
+    s.tabs_dirty = true
+    let keep: str = s.tabs[0].session.clone()
+    let _ = cdp.send_to("Page.navigate", "{\"url\":\"about:blank\"}", keep)?
+    for j in 1..s.tabs.len() {
+        let _ = cdp.send("Target.closeTarget", target_params(s.tabs[j].target_id), false)?
+        if !s.caps.target_events { s.closing.push(s.tabs[j].id) }
+    }
+    if s.active != s.tabs[0].id { s.select = s.tabs[0].id }
+}
+
+/// Reopens the tabs `park` freed: the kept tab goes back to the first address, the rest open anew.
+fn unpark(mut cdp: Cdp, mut s: Session)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    let list: Vec<SavedTab> = within_limit(std.mem.take(mut s.parked), s.max_tabs)
+    log("reopening ${list.len()} tabs freed while idle")
+    s.tabs_dirty = true
+    if s.tabs.is_empty() || s.tabs[0].session == "" {
+        for t in list { open_tab(mut cdp, mut s, t.url, t.active)? }
+        return
+    }
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_str("{\"url\":")
+    std.json.push_str(mut p, list[0].url)
+    p.push_str("}")
+    let _ = cdp.send_to("Page.navigate", p.to_str() ?? "{}", s.tabs[0].session)?
+    for j in 1..list.len() { open_tab(mut cdp, mut s, list[j].url, list[j].active)? }
 }
 
 /// Asks Chromium for a new tab. It is adopted when its `targetCreated` arrives, and shown then
@@ -995,8 +1082,12 @@ fn remove_tab(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<C
 }
 
 /// Records a tab's new URL and title, telling the client what changed.
-fn update_tab(mut s: Session, mut clients: Vec<Client>, t: u64, url: str, title: str) {
+fn update_tab(mut s: Session, mut clients: Vec<Client>, t: u64, raw_url: str, raw_title: str) {
     let shown: bool = s.tabs[t].id == s.active
+    // The engine's error page has an internal address: show (and save) the one that failed.
+    let failed: bool = raw_url.starts_with("chrome-error:")
+    let url: str = if failed { if s.tabs[t].opening != "" { s.tabs[t].opening.clone() } else { s.tabs[t].url.clone() } } else { raw_url.clone() }
+    let title: str = if failed && raw_title.starts_with("chrome-error:") { "" } else { raw_title.clone() }
     let changed: bool = false
     if url != "" && url != s.tabs[t].url {
         s.tabs[t].url = url.clone()
@@ -1011,7 +1102,8 @@ fn update_tab(mut s: Session, mut clients: Vec<Client>, t: u64, url: str, title:
         if shown { tell(mut clients, proto.ServerMsg.Title(title.clone())) }
         changed = true
     }
-    if changed { s.visits.push(SavedTab { url: s.tabs[t].url.clone(), title: s.tabs[t].title.clone(), active: false }) }
+    // A page that failed to load is not a visit.
+    if changed && !failed { s.visits.push(SavedTab { url: s.tabs[t].url.clone(), title: s.tabs[t].title.clone(), active: false }) }
     if changed && s.tabs[t].session != "" {
         s.tabs_dirty = true
         tell(mut clients, tabs_msg(s.tabs, s.active))
@@ -1027,8 +1119,14 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
     let .Some(method) = cur.opt_str("method")? else {
         let id: u64 = cur.opt_u64("id")? ?? 0
         if cur.opt_field("error")? is .Some(e) {
-            log("cdp error: ${e.opt_str("message")? ?? "?"}")
+            let message: str = e.opt_str("message")? ?? "?"
+            log("cdp error: $message")
             if id == s.shot_id { s.shot_id = 0 }
+            if id != 0 && id == s.nav_id {
+                s.nav_id = 0
+                tell(mut clients, proto.ServerMsg.Error("could not open the page: $message"))
+                if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
+            }
             return
         }
         if id != 0 && id == s.shot_id {
@@ -1056,6 +1154,17 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             s.frames += 1
             s.last_shot = jpeg
             flush(mut clients[i], mut cdp, mut adapt)?
+            return
+        }
+        if id != 0 && id == s.nav_id {
+            s.nav_id = 0
+            // A navigation that failed outright (no such host, refused, blocked) says why; an
+            // aborted one was replaced by another navigation or became a download.
+            let why: str = cur.field("result")?.opt_str("errorText")? ?? ""
+            if why != "" && why != "net::ERR_ABORTED" {
+                tell(mut clients, proto.ServerMsg.Error("could not open the page: $why"))
+                if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
+            }
             return
         }
         if create_by_cmd(s.creates, id) is .Some(k) {
@@ -1219,6 +1328,16 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
                 },
             }
         },
+        "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
+            let .Some(t) = tab_by_session(s.tabs, cur.opt_str("sessionId")? ?? "") else { return }
+            // Only the main frame (its id is the target's) counts; iframes load all the time.
+            if (params.opt_str("frameId")? ?? "") != s.tabs[t].target_id { return }
+            let loading: bool = method == "Page.frameStartedLoading"
+            if s.tabs[t].loading == loading { return }
+            s.tabs[t].loading = loading
+            tell(mut clients, tabs_msg(s.tabs, s.active))
+            if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
+        },
         "Target.targetCreated" => {
             let info: std.json.Cursor = params.field("targetInfo")?
             if (info.opt_str("type")? ?? "") != "page" { return }
@@ -1232,7 +1351,19 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
                     s.creates = without_create(s.creates, k)
                     sel
                 },
-                .None => true,
+                .None => {
+                    // A popup past the tab limit is closed rather than shown. Only adopted tabs
+                    // count: this may be our own tab whose createTarget answer is still to come,
+                    // and TAB_NEW already kept those within the limit.
+                    if s.tabs.len() >= s.max_tabs {
+                        let _ = cdp.send("Target.closeTarget", target_params(tid), false)?
+                        log("closed a popup: tab limit reached")
+                        tell(mut clients, proto.ServerMsg.Error("closed a popup: tab limit reached (${s.max_tabs})"))
+                        if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
+                        return
+                    }
+                    true
+                },
             }
             adopt_target(mut cdp, mut s, tid, info.opt_str("url")? ?? "", info.opt_str("title")? ?? "", select)?
         },

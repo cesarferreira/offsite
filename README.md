@@ -5,8 +5,8 @@ server (the Mac mini), under `elsewhered`: Context.dev's Blood Browser by defaul
 or Chromium when chosen with `--engine chromium`. The client (`elsewhere`) receives JPEG frames and sends
 mouse and keyboard input back. Both are written in [Blood](https://github.com/anomalyco/blood).
 
-Status: Phase 2 in progress: tabs and automatic reconnect work on top of the Phase 1 remote
-browser. Phase 0 (the feasibility spike) results are kept below.
+Status: the PRD's browser features are in: tabs, reconnect, search, loading and stop, honest
+errors, tab and idle limits, explicit downloads, a destination policy and an engine adapter. Phase 0 (the feasibility spike) results are kept below.
 
 ## Layout
 
@@ -55,8 +55,10 @@ newest authenticated client wins, so a laptop that lost its network can reconnec
 client it replaces gets BYE and exits instead of fighting back.
 
 The client reconnects on its own when the connection drops or the daemon restarts. It keeps the
-window and the last frame on screen, retries after 0.5 s, doubling up to 5 s, and sends its
-viewport again once it is back. A REJECT (bad token, wrong version) or a BYE ends the client
+window and the last frame on screen under a "Disconnected" panel, retries after 0.5 s, doubling up
+to 5 s (Cmd+R retries at once), and sends its viewport again once it is back. While disconnected,
+page input is dropped, not queued: nothing typed or clicked then reaches a page later, and nothing
+falls back to a local browser. A REJECT (bad token, wrong version) or a BYE ends the client
 with exit status 1, since retrying would not help. The
 profile directory (default `~/.elsewhere/profile`) keeps cookies and logins between daemon runs.
 
@@ -67,6 +69,12 @@ normal SQLite 3 database, readable with `sqlite3`. Titles of background tabs are
 polling one tab a second, since headless Chromium does not report them. The same file keeps
 history (each http(s) page shown, with its title) and bookmarks, which feed the omnibar's
 suggestions (SUGGEST / SUGGESTIONS) and the bookmark star (BOOKMARK / BOOKMARKED).
+
+At most `--max-tabs` tabs (default 5) are open at once: a new tab past that is refused with
+`tab limit reached`, and a popup past it is closed with a notice. After `--idle-timeout` minutes
+(default 120) with no client connected, the daemon frees the live pages (their JavaScript state and
+memory go) but keeps their addresses, saved like any tab list; the next client that connects gets
+them reopened. Pages keep running for as long as a client stays connected or until that timeout.
 
 ## Build
 
@@ -165,6 +173,9 @@ Daemon flags:
 | `--no-adapt` | off | Hold JPEG quality fixed (for measurements) |
 | `--device-scale 1\|2` | 2 on macOS, 1 elsewhere | Pixel density Chromium renders at |
 | `--url URL` | `about:blank` | Start page: the first tab when none are saved, and new tabs |
+| `--search URL` | `https://duckduckgo.com/?q=%s` | Search page for omnibar search terms; `%s` becomes the encoded terms |
+| `--max-tabs N` | `5` | Most tabs open at once (1–50) |
+| `--idle-timeout MIN` | `120` | Free live pages after this long with no client, reopening them on connect (0 = never) |
 | `--no-sandbox` | off | Containers only; never on the Mac |
 
 SIGTERM or Ctrl-C shuts Chromium down with the daemon. `ELSEWHERED_TRACE_CDP=1` logs every CDP
@@ -187,7 +198,8 @@ Window shortcuts (Cmd on macOS, Ctrl on Linux):
 | Keys | Action |
 |---|---|
 | L | Edit the address (Enter goes, Escape cancels) |
-| [ / ] / R | Back / forward / reload |
+| [ / ] / R | Back / forward / reload (while disconnected, R reconnects now) |
+| . | Stop loading |
 | C | Copy the page's selection to this machine's clipboard |
 | V | Paste this machine's clipboard into the page |
 | X | Copy the selection here, then cut it in the page |
@@ -198,10 +210,22 @@ Window shortcuts (Cmd on macOS, Ctrl on Linux):
 | 1–8 / 9 | Show that tab / the last tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 
+The address bar takes an address or search terms. Text with a scheme (`https://`, `about:`), or
+whose host part is `localhost`, an IP address, has a port, or has a dot between labels
+(`example.com`, `node.js`) opens as an address; anything else, including text with spaces, is
+searched for on the daemon's `--search` page. A leading `?` always searches. The client decides
+which and sends only the action (NAV Go or NAV Search); the daemon builds the search address and
+checks it against the destination policy like any other.
+
 While the address is being edited, matching bookmarks (★) and history appear under it; Up/Down
 pick one, Enter or a click opens it. An empty address lists bookmarks and recent pages.
 
 Clicking a tab shows it, its × closes it, + opens a new one, and clicking the address bar edits it.
+The button after the star reloads (↻), or stops (✕) while the page loads; a loading tab shows ◌
+before its name. The status line is drawn by the client, never by the page: `connected · host ·
+engine · round trip · title`, the round trip measured by PING every 2 s. A navigation that fails
+says why (`could not open the page: net::ERR_NAME_NOT_RESOLVED`), with the address that failed
+kept in the bar rather than the engine's internal error page.
 
 Every other key and chord goes to the page. Cmd is sent as the platform's shortcut key: Meta when
 Chromium runs on macOS, Ctrl elsewhere. On macOS the daemon also sends the editing command
@@ -305,6 +329,12 @@ own state):**
 | `--listen 0.0.0.0:7330` | Refused without `--allow-remote-listen` |
 | Daemon killed and restarted under a running client | Client retries (0.5 s → 5 s), reconnects, resends viewport |
 | SIGTERM | Daemon exits, no Chromium processes left |
+| Type `hello world` in the address bar | Daemon's `--search` page opened with `q=hello%20world` |
+| Open a page that takes 6 s, click ✕ after 2 s | ◌ on the tab and ✕ in the toolbar while loading; stop leaves the previous page |
+| Type `nothing-here.invalid` | `could not open the page: net::ERR_NAME_NOT_RESOLVED`; the bar shows that address |
+| `--max-tabs 2`: open a second tab, then a third | Second opens; third refused with `tab limit reached (2)` |
+| Daemon stopped under a running client | Last frame veiled with `Disconnected from …`; reconnects when it is back |
+| `--idle-timeout 1`, client closed for 70 s, then reconnected | `freeing 2 tabs`; on connect both reopened and the shown one shown |
 
 ## Phase 0 results
 

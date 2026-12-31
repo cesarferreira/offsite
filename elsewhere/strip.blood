@@ -41,7 +41,9 @@ pub fn strip_hit(tabs: Vec<proto.TabInfo>, win_w: f32, x: f32) -> StripHit {
 
 /// A tab's label, cut with an ellipsis to fit a tab `width` points wide.
 pub fn tab_label(t: proto.TabInfo, width: f32) -> str {
-    let full: str = if t.title != "" { t.title.clone() } else if t.url != "" && t.url != "about:blank" { t.url.clone() } else { "New Tab" }
+    let name: str = if t.title != "" { t.title.clone() } else if t.url != "" && t.url != "about:blank" { t.url.clone() } else { "New Tab" }
+    // A loading tab says so before its name, as browsers spin a favicon.
+    let full: str = if t.loading { "◌ $name" } else { name }
     let room: f32 = width - CLOSE_W - 14.0
     let max: u64 = if room <= CHAR_W { 1 } else { (room / CHAR_W).to_u64() }
     // Bytes stand in for characters: exact for ASCII, a little short for other scripts.

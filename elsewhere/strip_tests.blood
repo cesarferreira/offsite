@@ -45,3 +45,8 @@ test "picks tabs for Cmd+digit and Ctrl+Tab" {
     assert tab_cycle(tabs, 5, false) == .Some(9)
     assert tab_cycle(tabs, 7, true) == .Some(9)
 }
+
+test "a loading tab is marked" {
+    assert tab_label(proto.TabInfo { id: 1, title: "Alpha", url: "", loading: true }, 200.0) == "◌ Alpha"
+    assert tab_label(proto.TabInfo { id: 1, title: "Alpha", url: "" }, 200.0) == "Alpha"
+}

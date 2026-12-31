@@ -18,6 +18,18 @@ pub struct Tab {
     pub title_id: u64 = 0,
     /// Switch to this tab once it is attached (new tabs and popups, like a browser does).
     pub select: bool = true,
+    /// Its main frame is loading (between `Page.frameStartedLoading` and `frameStoppedLoading`).
+    pub loading: bool = false,
+    /// The address the client last sent this tab to, shown in place of an engine error page's.
+    pub opening: str = "",
+}
+
+pub fn tab_by_session(tabs: Vec<Tab>, session: str) -> Option<u64> {
+    if session == "" { return .None }
+    for i in 0..tabs.len() {
+        if tabs[i].session == session { return .Some(i) }
+    }
+    .None
 }
 
 pub fn tab_by_id(tabs: Vec<Tab>, id: u64) -> Option<u64> {
@@ -55,7 +67,7 @@ pub fn tabs_msg(tabs: Vec<Tab>, active: u64) -> proto.ServerMsg {
     let list: Vec<proto.TabInfo> = []
     for t in tabs {
         if t.session == "" { continue }
-        list.push(proto.TabInfo { id: t.id.to_u32(), title: t.title.clone(), url: t.url.clone() })
+        list.push(proto.TabInfo { id: t.id.to_u32(), title: t.title.clone(), url: t.url.clone(), loading: t.loading })
     }
     proto.ServerMsg.Tabs { active: active.to_u32(), tabs: list }
 }
@@ -77,4 +89,27 @@ pub fn successor(tabs: Vec<Tab>, i: u64) -> Option<u64> {
 /// A tab's display name for logs.
 pub fn tab_name(t: Tab) -> str {
     if t.title != "" { t.title.clone() } else if t.url != "" { t.url.clone() } else { "tab ${t.id}" }
+}
+
+/// At most `max` of `tabs`, in order: the active one, and the first others that fit beside it.
+pub fn within_limit(tabs: Vec<SavedTab>, max: u64) -> Vec<SavedTab> {
+    let has_active: bool = loop (i: u64 = 0) {
+        if i >= tabs.len() { break false }
+        if tabs[i].active { break true }
+        continue(i + 1)
+    }
+    let room: u64 = if has_active && max > 0 { max - 1 } else { max }
+    let out: Vec<SavedTab> = []
+    let others: u64 = 0
+    let kept_active: bool = false
+    for t in tabs {
+        if t.active && !kept_active {
+            kept_active = true
+            out.push(t.clone())
+        } else if others < room {
+            others += 1
+            out.push(SavedTab { url: t.url.clone(), title: t.title.clone(), active: false })
+        }
+    }
+    out
 }
