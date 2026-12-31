@@ -344,7 +344,50 @@ pub struct Session {
     pub token_file: str = "",
     /// The `Page.navigate` the client asked for last, answered with an error text when it failed.
     pub nav_id: u64 = 0,
+    /// The viewport revision: bumped whenever the page is resized. Frames carry the revision they
+    /// were rendered at, and the client's SEEN says which one its input was aimed at.
+    pub rev: u32 = 1,
+    pub rev_at: u64 = 0,
+    /// The revision of the newest frame sent.
+    pub frame_rev: u32 = 1,
+    /// Client requests (REQ) waiting on an engine command's answer.
+    pub reqs: Vec<PendingReq> = [],
+    /// A navigation that arrived while a tab the client opened was still being created: it was
+    /// typed into that new tab, so it waits to load there rather than in the tab shown now.
+    pub later_nav: Vec<LaterNav> = [],
 }
+
+/// A navigation held until the tab being opened is shown, and the REQ it answers (0 = none).
+pub struct LaterNav {
+    pub kind: proto.Nav,
+    pub target: str,
+    pub req: u32 = 0,
+}
+
+/// A REQ answered DONE or FAILED when the CDP command `cmd` is answered.
+@derive(Copy)
+pub struct PendingReq {
+    pub cmd: u64,
+    pub req: u32,
+}
+
+/// What became of one client message.
+enum Reply {
+    /// Carried out.
+    Now,
+    /// Carried out when the engine answers this CDP command.
+    Cmd(u64),
+    /// Refused, and why.
+    Refused(str),
+    /// Held until later (see `later_nav`), which answers it.
+    Later,
+    /// Nothing to report: input, pings, suggestions.
+    Quiet,
+}
+
+/// How long after a resize a frame of the old size still counts as the old revision. Past it every
+/// frame is taken as current, so a size the engine rounds differently cannot block input for good.
+const REV_GRACE_NS: u64 = 1_000_000_000
 
 /// A tab we asked Chromium to open. Its `targetCreated` event and the command's response can
 /// arrive in either order; whichever comes second applies `select`.
@@ -377,6 +420,14 @@ pub struct Client {
     pub armed: bool = false,
     pub dead: bool = false,
     pub why: str = "",
+    /// The frame the client last said it shows (SEEN); until then all input is taken.
+    pub seen: bool = false,
+    pub seen_tab: u32 = 0,
+    pub seen_rev: u32 = 0,
+    /// Input dropped because it was aimed at a frame of another tab or size, and whether that was
+    /// logged since the last SEEN.
+    pub dropped: u64 = 0,
+    pub drop_logged: bool = false,
 }
 
 const TOKEN_LISTENER: u64 = 1
@@ -759,6 +810,9 @@ fn promote(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clie
     }
     log("client ${clients[i].id} authenticated")
     s.last_client_ns = std.sys.Clock.now()
+    // Answers owed to the replaced client mean nothing to this one.
+    s.reqs.clear()
+    s.later_nav.clear()
     if !s.parked.is_empty() { unpark(mut cdp, mut s)? }
     let url: str = ""
     let title: str = ""
@@ -866,7 +920,24 @@ fn on_readable(mut c: Client, mut cdp: Cdp, mut s: Session, token: str, mut db: 
             became_authed = true
             continue
         }
-        on_client(mut c, mut cdp, mut s, msg, mut db)?
+        match msg {
+            proto.ClientMsg.Req { id, msg: inner } => {
+                match on_client(mut c, mut cdp, mut s, inner.view(), mut db)? {
+                    Reply.Cmd(cmd) => s.reqs.push(PendingReq { cmd, req: id }),
+                    Reply.Later => {
+                        let n: u64 = s.later_nav.len()
+                        if n > 0 { s.later_nav[n - 1].req = id }
+                    },
+                    Reply.Refused(why) => proto.encode_server(proto.ServerMsg.Failed { id, why }, mut c.out),
+                    _ => proto.encode_server(proto.ServerMsg.Done(id), mut c.out),
+                }
+            },
+            other => {
+                if on_client(mut c, mut cdp, mut s, other, mut db)? is Reply.Refused(why) {
+                    proto.encode_server(proto.ServerMsg.Error(why), mut c.out)
+                }
+            },
+        }
     }
     became_authed
 }
@@ -880,71 +951,92 @@ fn reject(mut c: Client, why: str) needs { std.sys.Net } {
     c.why = "rejected: $why"
 }
 
-fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, mut db: bsqlite.Database)
+fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, mut db: bsqlite.Database) -> Reply
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs }
     fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    let input: bool = match msg {
+        proto.ClientMsg.Mouse { .. } => true,
+        proto.ClientMsg.Wheel { .. } => true,
+        proto.ClientMsg.Key { .. } => true,
+        proto.ClientMsg.Text(_) => true,
+        _ => false,
+    }
+    // Input aimed at a frame of another tab, or of the page at another size, would land somewhere
+    // the user did not see: drop it. Releases always pass, so nothing stays held down.
+    if input && c.seen && !proto.is_release(msg) && (c.seen_tab.to_u64() != s.active || c.seen_rev != s.rev) {
+        c.dropped += 1
+        if !c.drop_logged {
+            log("dropping input aimed at an older frame (tab ${c.seen_tab} rev ${c.seen_rev}; showing tab ${s.active} rev ${s.rev})")
+            c.drop_logged = true
+        }
+        return .Quiet
+    }
     let call: Option<CdpCall> = match msg {
         proto.ClientMsg.Mouse { action, x, y, button, clicks, mods } => .Some(mouse_call(mut s.input, action, x, y, button, clicks, mods)),
         proto.ClientMsg.Wheel { x, y, dx, dy, mods } => .Some(wheel_call(s.input, x, y, dx, dy, mods)),
         proto.ClientMsg.Key { down, key, code, vk, text, mods } => .Some(key_call(s.input, down, key, code, vk, text, mods)),
         proto.ClientMsg.Text(t) => .Some(text_call(t)),
+        proto.ClientMsg.Seen { tab, rev } => {
+            c.seen = true
+            c.seen_tab = tab
+            c.seen_rev = rev
+            c.drop_logged = false
+            return .Quiet
+        },
         proto.ClientMsg.Nav { kind, url } => {
+            if cdp.session == "" { return .Refused("no page is open") }
             // Search terms become the search page's address here, so the policy sees what loads.
             let (k, target): (proto.Nav, str) = if kind == .Search { (proto.Nav.Go, search_url(s.search, url)) } else { (kind, url.clone()) }
             if k == .Go {
-                if url_denied(normalize_url(target), s.allow_private) is .Some(why) {
-                    proto.encode_server(proto.ServerMsg.Error("blocked: $why"), mut c.out)
-                    return
-                }
-                if tab_by_id(s.tabs, s.active) is .Some(t) { s.tabs[t].opening = normalize_url(target) }
+                if url_denied(normalize_url(target), s.allow_private) is .Some(why) { return .Refused("blocked: $why") }
             }
+            // Typed right after opening a tab: it belongs in that tab, once it is shown.
+            if k == .Go && opening_shown_tab(s.creates) {
+                if s.later_nav.len() > 0 && s.later_nav[0].req != 0 {
+                    proto.encode_server(proto.ServerMsg.Failed { id: s.later_nav[0].req, why: "replaced by a newer address" }, mut c.out)
+                }
+                s.later_nav = [LaterNav { kind: k, target }]
+                return .Later
+            }
+            if k == .Go && tab_by_id(s.tabs, s.active) is .Some(t) { s.tabs[t].opening = normalize_url(target) }
             .Some(nav_call(k, target))
         },
         proto.ClientMsg.Ping(t) => {
             proto.encode_server(proto.ServerMsg.Pong(t), mut c.out)
-            .None
+            return .Quiet
         },
         proto.ClientMsg.Copy => {
-            if cdp.session == "" { return }
+            if cdp.session == "" { return .Refused("no page is open") }
             let cc: CdpCall = copy_call()
             s.copy_id = cdp.send(cc.method, cc.params, true)?
-            .None
+            return .Cmd(s.copy_id)
         },
         proto.ClientMsg.TabNew(u) => {
-            if s.tabs.len() + s.creates.len() >= s.max_tabs {
-                proto.encode_server(proto.ServerMsg.Error("tab limit reached (${s.max_tabs}): close a tab first"), mut c.out)
-                return
-            }
+            if s.tabs.len() + s.creates.len() >= s.max_tabs { return .Refused("tab limit reached (${s.max_tabs}): close a tab first") }
             let url: str = if u.trim() == "" { s.start_url.clone() } else { normalize_url(u) }
-            if url_denied(url, s.allow_private) is .Some(why) {
-                proto.encode_server(proto.ServerMsg.Error("blocked: $why"), mut c.out)
-                return
-            }
+            if url_denied(url, s.allow_private) is .Some(why) { return .Refused("blocked: $why") }
             open_tab(mut cdp, mut s, url, true)?
-            .None
+            return .Cmd(s.creates[s.creates.len() - 1].cmd)
         },
         proto.ClientMsg.TabClose(id) => {
-            if tab_by_id(s.tabs, id.to_u64()) is .Some(t) {
-                let _ = cdp.send("Target.closeTarget", target_params(s.tabs[t].target_id), false)?
-                // No targetDestroyed will come: forget it now.
-                if !s.caps.target_events { s.closing.push(id.to_u64()) }
-            }
-            .None
+            let .Some(t) = tab_by_id(s.tabs, id.to_u64()) else { return .Refused("no tab $id") }
+            let cmd: u64 = cdp.send("Target.closeTarget", target_params(s.tabs[t].target_id), false)?
+            // No targetDestroyed will come: forget it now.
+            if !s.caps.target_events { s.closing.push(id.to_u64()) }
+            return .Cmd(cmd)
         },
         proto.ClientMsg.Bookmark => {
-            if tab_by_id(s.tabs, s.active) is .Some(t) {
-                let url: str = s.tabs[t].url.clone()
-                if worth_recording(url) {
-                    let on: bool = toggle_bookmark(mut db, url, s.tabs[t].title, std.time.wall_ns()) catch {
-                        DaemonError { why } => {
-                            log(why)
-                            false
-                        },
-                    }
-                    proto.encode_server(proto.ServerMsg.Bookmarked { url, on }, mut c.out)
-                }
+            let .Some(t) = tab_by_id(s.tabs, s.active) else { return .Refused("no page is open") }
+            let url: str = s.tabs[t].url.clone()
+            if !worth_recording(url) { return .Refused("only web pages can be bookmarked") }
+            let on: bool = toggle_bookmark(mut db, url, s.tabs[t].title, std.time.wall_ns()) catch {
+                DaemonError { why } => {
+                    log(why)
+                    return .Refused("could not save the bookmark")
+                },
             }
-            .None
+            proto.encode_server(proto.ServerMsg.Bookmarked { url, on }, mut c.out)
+            return .Now
         },
         proto.ClientMsg.Suggest(q) => {
             let items: Vec<proto.Suggestion> = suggest(mut db, q, 8) catch {
@@ -954,7 +1046,7 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, 
                 },
             }
             proto.encode_server(proto.ServerMsg.Suggestions { query: q.clone(), items }, mut c.out)
-            .None
+            return .Quiet
         },
         proto.ClientMsg.Export(id) => {
             match download_by_id(s.downloads, id.to_u64()) {
@@ -962,14 +1054,17 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, 
                     s.downloads[k].phase = .Sending
                     s.downloads[k].sent = 0
                     proto.encode_server(download_msg(s.downloads[k], .Fetched), mut c.out)
+                    return .Now
                 },
-                _ => proto.encode_server(proto.ServerMsg.Error("no finished download $id to save"), mut c.out),
+                _ => return .Refused("no finished download $id to save"),
             }
-            .None
         },
         proto.ClientMsg.TabSelect(id) => {
+            if tab_by_id(s.tabs, id.to_u64()) is .None { return .Refused("no tab $id") }
+            // Choosing a tab overrides an address held for a tab still opening.
+            drop_later_nav(mut c, mut s)
             s.select = id.to_u64()
-            .None
+            return .Now
         },
         proto.ClientMsg.Viewport { width, height, scale } => {
             let w: u64 = std.num.clamp(width.to_u64(), 100, 8192)
@@ -979,22 +1074,50 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, 
                 s.width = w
                 s.height = h
                 s.scale = sc
+                s.rev += 1
+                s.rev_at = std.sys.Clock.now()
                 if cdp.session != "" {
                     let _ = cdp.send("Emulation.setDeviceMetricsOverride", metrics_params(w, h, s.device_scale), true)?
                     s.restart = true
                 }
             }
-            .None
+            return .Quiet
         },
-        _ => .None,
+        _ => return .Quiet,
     }
-    if cdp.session == "" { return }
-    if call is .Some(cc) {
-        if cc.is_input && s.pending_input_ns == 0 { s.pending_input_ns = std.sys.Clock.now() }
-        s.shot_interval = SHOT_FAST_NS
-        let id: u64 = cdp.send(cc.method, cc.params, true)?
-        if cc.method == "Page.navigate" { s.nav_id = id }
+    if cdp.session == "" { return .Quiet }
+    let .Some(cc) = call else { return .Quiet }
+    if cc.is_input && s.pending_input_ns == 0 { s.pending_input_ns = std.sys.Clock.now() }
+    s.shot_interval = SHOT_FAST_NS
+    let id: u64 = cdp.send(cc.method, cc.params, true)?
+    if cc.method == "Page.navigate" { s.nav_id = id }
+    if cc.is_input { .Quiet } else { .Cmd(id) }
+}
+
+/// Whether a tab the client opened (and wants shown) is still being created.
+fn opening_shown_tab(creates: Vec<Create>) -> bool {
+    for c in creates {
+        if c.select { return true }
     }
+    false
+}
+
+fn drop_later_nav(mut c: Client, mut s: Session) {
+    for ln in s.later_nav {
+        if ln.req != 0 { proto.encode_server(proto.ServerMsg.Failed { id: ln.req, why: "another tab was chosen first" }, mut c.out) }
+    }
+    s.later_nav.clear()
+}
+
+/// Removes and returns the REQ waiting on CDP command `cmd` (0 when none).
+fn take_req(mut reqs: Vec<PendingReq>, cmd: u64) -> u32 {
+    let found: u32 = 0
+    let keep: Vec<PendingReq> = []
+    for p in reqs {
+        if p.cmd == cmd && found == 0 { found = p.req } else { keep.push(p) }
+    }
+    reqs = keep
+    found
 }
 
 /// Writes as much of the client's send queue as its socket takes, acking frames that are now
@@ -1158,6 +1281,16 @@ fn activate(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Cli
     // The viewport may have changed while this tab was in the background.
     let _ = cdp.send("Emulation.setDeviceMetricsOverride", metrics_params(s.width, s.height, s.device_scale), true)?
     let _ = cdp.send("Page.bringToFront", "{}", true)?
+    // An address typed while this tab was being opened loads here now.
+    if !s.later_nav.is_empty() {
+        let ln: LaterNav = s.later_nav[0].clone()
+        s.later_nav.clear()
+        s.tabs[t].opening = normalize_url(ln.target)
+        let cc: CdpCall = nav_call(ln.kind, ln.target)
+        let cmd: u64 = cdp.send(cc.method, cc.params, true)?
+        if cc.method == "Page.navigate" { s.nav_id = cmd }
+        if ln.req != 0 { s.reqs.push(PendingReq { cmd, req: ln.req }) }
+    }
     let .Some(i) = active(clients) else { return }
     proto.encode_server(proto.ServerMsg.Url(s.tabs[t].url.clone()), mut clients[i].out)
     proto.encode_server(proto.ServerMsg.Title(s.tabs[t].title.clone()), mut clients[i].out)
@@ -1234,16 +1367,25 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
     let target: Option<u64> = active(clients)
     let .Some(method) = cur.opt_str("method")? else {
         let id: u64 = cur.opt_u64("id")? ?? 0
+        // The client request this command carries out, if any (0 = none).
+        let req: u32 = if id != 0 { take_req(mut s.reqs, id) } else { 0 }
         if cur.opt_field("error")? is .Some(e) {
             let message: str = e.opt_str("message")? ?? "?"
             log("cdp error: $message")
             if id == s.shot_id { s.shot_id = 0 }
-            if id != 0 && id == s.nav_id {
-                s.nav_id = 0
-                tell(mut clients, proto.ServerMsg.Error("could not open the page: $message"))
-                if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
+            let why: str = if id != 0 && id == s.nav_id { "could not open the page: $message" } else { "the engine refused it: $message" }
+            if id != 0 && id == s.nav_id { s.nav_id = 0 }
+            if req != 0 {
+                tell(mut clients, proto.ServerMsg.Failed { id: req, why })
+            } else if why.starts_with("could not open") {
+                tell(mut clients, proto.ServerMsg.Error(why))
             }
+            if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
             return
+        }
+        if req != 0 && id != s.nav_id {
+            tell(mut clients, proto.ServerMsg.Done(req))
+            if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
         }
         if id != 0 && id == s.shot_id {
             s.shot_id = 0
@@ -1260,11 +1402,15 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             let now: u64 = std.sys.Clock.now()
             let input_ns: u64 = if s.pending_input_ns > 0 { now - s.pending_input_ns } else { 0 }
             s.pending_input_ns = 0
+            // A capture asked for before the last resize shows the old size.
+            if s.shot_at >= s.rev_at { s.frame_rev = s.rev }
             proto.encode_frame(proto.FrameHeader {
                 t_ns: now,
                 input_ns,
                 width: (s.width * s.scale).to_u32(),
                 height: (s.height * s.scale).to_u32(),
+                tab: s.active.to_u32(),
+                rev: s.frame_rev,
             }, jpeg.view_of(), mut clients[i].out)
             adapt.frame(jpeg.len())
             s.frames += 1
@@ -1277,10 +1423,13 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             // A navigation that failed outright (no such host, refused, blocked) says why; an
             // aborted one was replaced by another navigation or became a download.
             let why: str = cur.field("result")?.opt_str("errorText")? ?? ""
-            if why != "" && why != "net::ERR_ABORTED" {
+            let failed: bool = why != "" && why != "net::ERR_ABORTED"
+            if req != 0 {
+                tell(mut clients, if failed { proto.ServerMsg.Failed { id: req, why: "could not open the page: $why" } } else { proto.ServerMsg.Done(req) })
+            } else if failed {
                 tell(mut clients, proto.ServerMsg.Error("could not open the page: $why"))
-                if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
             }
+            if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
             return
         }
         if create_by_cmd(s.creates, id) is .Some(k) {
@@ -1354,11 +1503,18 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             let meta: std.json.Cursor = params.field("metadata")?
             let input_ns: u64 = if s.pending_input_ns > 0 { now - s.pending_input_ns } else { 0 }
             s.pending_input_ns = 0
+            let mw: f64 = meta.f64_or("deviceWidth", 0.0)?
+            let mh: f64 = meta.f64_or("deviceHeight", 0.0)?
+            // A frame still at the old size belongs to the old revision.
+            let current: bool = (mw + 0.5).to_u64() == s.width && (mh + 0.5).to_u64() == s.height
+            if current || now - s.rev_at > REV_GRACE_NS { s.frame_rev = s.rev }
             proto.encode_frame(proto.FrameHeader {
                 t_ns: now,
                 input_ns,
-                width: (meta.f64_or("deviceWidth", 0.0)? * s.scale.to_f64()).to_u64().to_u32(),
-                height: (meta.f64_or("deviceHeight", 0.0)? * s.scale.to_f64()).to_u64().to_u32(),
+                width: (mw * s.scale.to_f64()).to_u64().to_u32(),
+                height: (mh * s.scale.to_f64()).to_u64().to_u32(),
+                tab: s.active.to_u32(),
+                rev: s.frame_rev,
             }, jpeg.view_of(), mut clients[i].out)
             let end: u64 = clients[i].out.len()
             clients[i].acks.push(PendingAck { end, sid })

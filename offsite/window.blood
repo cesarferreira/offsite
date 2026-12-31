@@ -182,6 +182,57 @@ pub struct WinState {
     /// The last measured round trip (ns, 0 = none yet) and when the last PING went out.
     pub rtt: u64 = 0,
     pub ping_at: u64 = 0,
+    /// Actions sent as REQ and not yet answered DONE or FAILED. Cleared on reconnect: an action
+    /// is never sent again to a later connection.
+    pub pending: Vec<Pending> = [],
+    pub next_req: u32 = 1,
+    /// The tab and viewport revision of the frame on screen, and whether the daemon has yet to
+    /// hear them (SEEN goes out before the next input).
+    pub seen_tab: u32 = 0,
+    pub seen_rev: u32 = 0,
+    pub seen_dirty: bool = false,
+}
+
+/// An action waiting for the daemon's answer: what it was (for the status line) and when it went.
+pub struct Pending {
+    pub id: u32,
+    pub label: str,
+    pub at: u64,
+}
+
+/// How long an action may go unanswered before the status line says so.
+const ANSWER_DUE_NS: u64 = 10_000_000_000
+
+/// What an action is, in words, for "offsited has not answered: ...".
+fn request_label(m: proto.ClientMsg) -> str {
+    match m {
+        proto.ClientMsg.Nav { kind, .. } => match kind {
+            proto.Nav.Go => "open the page",
+            proto.Nav.Search => "search",
+            proto.Nav.Back => "go back",
+            proto.Nav.Forward => "go forward",
+            proto.Nav.Reload => "reload",
+            proto.Nav.Stop => "stop",
+        },
+        proto.ClientMsg.Copy => "copy",
+        proto.ClientMsg.TabNew(_) => "open a tab",
+        proto.ClientMsg.TabClose(_) => "close the tab",
+        proto.ClientMsg.TabSelect(_) => "switch tabs",
+        proto.ClientMsg.Bookmark => "bookmark",
+        proto.ClientMsg.Export(_) => "save the download",
+        _ => "request",
+    }
+}
+
+/// Removes the pending action `id`; whether it was there (answers to older connections are not).
+fn answered(mut pending: Vec<Pending>, id: u32) -> Option<str> {
+    let found: Option<str> = .None
+    let keep: Vec<Pending> = []
+    for p in pending {
+        if p.id == id { found = .Some(p.label.clone()) } else { keep.push(p.clone()) }
+    }
+    pending = keep
+    found
 }
 
 /// How one connection ended.
@@ -329,6 +380,12 @@ fn serve(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowC
     st.app.offline = ""
     st.rtt = 0
     st.ping_at = 0
+    // Unanswered actions belonged to the last connection; they are not resent.
+    st.pending.clear()
+    // The daemon has not heard which frame is shown: the first frame here says it.
+    st.seen_tab = 0
+    st.seen_rev = 0
+    st.seen_dirty = false
     w.invalidate()
     st.bye = ""
     // Tell the daemon our viewport straight away: the current size, or the one a resize while
@@ -360,6 +417,11 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
     let n: u64 = sh.poll(1, mut st.ev.items.slice_mut(0, 64))
     let quit: bool = false
     st.outgoing.clear()
+    // Input below was aimed at the frame now on screen: say which, first.
+    if st.seen_dirty {
+        st.outgoing.push(proto.ClientMsg.Seen { tab: st.seen_tab, rev: st.seen_rev })
+        st.seen_dirty = false
+    }
     for i in 0..n {
         let e: ui.engine.HostEvent = st.ev[i]
         if st.trace { std.sys.Stdio.eprintln("offsite: event kind=${e.kind} mods=${e.mods} a=${e.a} b=${e.b}") }
@@ -509,14 +571,27 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
         st.outgoing.push(proto.ClientMsg.Ping(now0))
         st.ping_at = now0
     }
-    for m in move std.mem.take(mut st.outgoing) { l.send(m)? }
+    for m in move std.mem.take(mut st.outgoing) {
+        if proto.is_request(m) {
+            let id: u32 = st.next_req
+            st.next_req = if st.next_req == std.u32.MAX { 1 } else { st.next_req + 1 }
+            st.pending.push(Pending { id, label: request_label(m), at: now0 })
+            l.send(proto.ClientMsg.Req { id, msg: Box.new(move m) })?
+        } else {
+            l.send(m)?
+        }
+    }
     if quit { return 1 }
     // 2. Daemon -> screen. Only the newest frame is worth decoding.
     let latest: Vec<u8> = []
+    let latest_h: proto.FrameHeader = proto.FrameHeader { t_ns: 0, input_ns: 0, width: 0, height: 0 }
     loop {
         let .Some(m) = l.next(0)? else { break }
         match m {
-            proto.ServerMsg.Frame(_, jpeg) => latest = jpeg,
+            proto.ServerMsg.Frame(h, jpeg) => {
+                latest = jpeg
+                latest_h = h
+            },
             proto.ServerMsg.Bye(why) => {
                 st.bye = "offsited closed this window's connection: $why"
                 return 2
@@ -524,11 +599,26 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
             other => if on_server(mut st, mut sh, move other) { dirty = true },
         }
     }
-    if !latest.is_empty() && show_frame(mut st, mut sh, latest) { dirty = true }
+    if !latest.is_empty() && show_frame(mut st, mut sh, latest) {
+        dirty = true
+        if latest_h.tab != st.seen_tab || latest_h.rev != st.seen_rev {
+            st.seen_tab = latest_h.tab
+            st.seen_rev = latest_h.rev
+            st.seen_dirty = true
+        }
+    }
     let now: u64 = std.sys.Clock.now()
     if now - st.window_start >= 1_000_000_000 {
         let per: u64 = if st.window_frames > 0 { st.window_frames } else { 1 }
         let timing: str = "${st.window_frames} fps  ${st.link}  decode ${ms(st.t_decode / per)} ms  upload ${ms(st.t_upload / per)} ms  draw ${ms(st.t_draw / per)} ms"
+        // An action the daemon never answered is said, not silently forgotten.
+        let late: Vec<str> = []
+        let keep: Vec<Pending> = []
+        for p in st.pending {
+            if now - p.at > ANSWER_DUE_NS { late.push(p.label.clone()) } else { keep.push(p.clone()) }
+        }
+        st.pending = keep
+        if !late.is_empty() { set_notice(mut st, "offsited has not answered: ${std.text.join(late, ", ")}", 6_000_000_000) }
         st.app.status = if now < st.notice_until { st.notice.clone() } else { status_line(st, timing) }
         if st.trace { std.sys.Stdio.eprintln("offsite: $timing  redraws ${st.window_draws}  wants ${st.window_wants}") }
         st.window_draws = 0
@@ -565,6 +655,16 @@ fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bo
         },
         proto.ServerMsg.Error(e) => {
             set_notice(mut st, "error: $e", 5_000_000_000)
+            true
+        },
+        proto.ServerMsg.Done(id) => {
+            let _ = answered(mut st.pending, id)
+            false
+        },
+        proto.ServerMsg.Failed { id, why } => {
+            let .Some(label) = answered(mut st.pending, id) else { return false }
+            if label == "bookmark" { st.bookmark_asked = false }
+            set_notice(mut st, "error: $why", 5_000_000_000)
             true
         },
         proto.ServerMsg.Engine { name, experimental, limits } => {

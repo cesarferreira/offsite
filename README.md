@@ -231,6 +231,10 @@ Shortcuts use Cmd on macOS, Ctrl on Linux:
 - **Status line:** drawn by the client, never by the page: `connected · host · engine · round
   trip · title`. A failed navigation says why (`could not open the page:
   net::ERR_NAME_NOT_RESOLVED`) and keeps the failed address in the bar.
+- **Answers:** every action (navigate, tab, bookmark, copy, save) is answered by the daemon. A
+  refusal shows why, and an action unanswered after 10 s is reported rather than forgotten. A
+  click or keypress that lands just as a tab switch or resize takes effect is dropped instead of
+  hitting a page you never saw.
 - **Disconnects:** the last frame stays under a "Disconnected" panel while the client retries (0.5 s
   doubling to 5 s; Cmd+R retries now). Input is dropped, not queued, and nothing falls back to a
   local browser. A bad token or BYE ends the client with exit status 1.
@@ -336,6 +340,8 @@ removes it (keeping `~/.offsite`). Toolchain quirks on Linux: [docs/toolchain.md
 - **Something on the server:** `offsited doctor`, `offsited status`, `offsited logs -f`.
 - **"offsited refused the connection: bad token":** after `offsited token rotate`, `ssh:HOST`
   clients fetch the new token on their own; otherwise copy `~/.offsite/token` again.
+- **"protocol version N, daemon speaks M":** the client and daemon are from different releases;
+  update both (`install.sh server` and `install.sh client`).
 - **"cannot reach offsited":** check that `ssh mini true` works without a prompt and the daemon is
   running.
 - **"native window host unavailable" on Linux:** the desktop headers or wgpu-native are missing

@@ -33,6 +33,9 @@ test "round-trips every client message through a byte-at-a-time stream" {
         ClientMsg.Bookmark,
         ClientMsg.Suggest("blo"),
         ClientMsg.Export(9),
+        ClientMsg.Req { id: 7, msg: Box.new(ClientMsg.Nav { kind: .Go, url: "https://example.com/" }) },
+        ClientMsg.Req { id: 4000000001, msg: Box.new(ClientMsg.TabClose(2)) },
+        ClientMsg.Seen { tab: 3, rev: 12 },
     ]
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for m in sent { encode_client(m, mut out) }
@@ -47,7 +50,9 @@ test "round-trips server messages, including a frame" {
     let sent: Vec<ServerMsg> = [
         ServerMsg.Welcome { version: VERSION, width: 1280, height: 800, scale: 2, url: "about:blank" },
         ServerMsg.Reject { why: "bad token" },
-        ServerMsg.Frame(FrameHeader { t_ns: 7, input_ns: 9, width: 2560, height: 1600 }, [0xffu8, 0xd8u8, 0xd9u8]),
+        ServerMsg.Frame(FrameHeader { t_ns: 7, input_ns: 9, width: 2560, height: 1600, tab: 4, rev: 2 }, [0xffu8, 0xd8u8, 0xd9u8]),
+        ServerMsg.Done(7),
+        ServerMsg.Failed { id: 8, why: "blocked: private address" },
         ServerMsg.Url("https://example.com/"),
         ServerMsg.Title("Example Domain"),
         ServerMsg.Error("page crashed"),
@@ -128,4 +133,33 @@ test "refuses a FILE chunk past its total" {
     let got: Vec<Message> = wire_messages(std.bytes.Bytes.into_vec(move out))?
     let bad: bool = try { let _ = decode_server(got[0])?; false } catch { Malformed { .. } => true }
     assert bad
+}
+
+test "a REQ never wraps another REQ or a HELLO" {
+    let inner: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_client(ClientMsg.Req { id: 1, msg: Box.new(ClientMsg.Copy) }, mut inner)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(1)
+    out.push_bytes(inner.view_of())
+    let nested: Message = Message { kind: REQ, payload: std.bytes.Bytes.into_vec(move out) }
+    let bad: bool = try { let _ = decode_client(nested)?; false } catch { std.Malformed { .. } => true }
+    assert bad
+    let hello: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_client(ClientMsg.Hello { version: VERSION, token: "t" }, mut hello)
+    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+    out2.push_u32_le(2)
+    out2.push_bytes(hello.view_of())
+    let bad2: bool = try { let _ = decode_client(Message { kind: REQ, payload: std.bytes.Bytes.into_vec(move out2) })?; false } catch { std.Malformed { .. } => true }
+    assert bad2
+}
+
+test "actions are requests; releases are never stale" {
+    assert is_request(ClientMsg.Nav { kind: .Reload, url: "" })
+    assert is_request(ClientMsg.TabNew(""))
+    assert !is_request(ClientMsg.Suggest("a"))
+    assert !is_request(ClientMsg.Ping(1))
+    assert is_release(ClientMsg.Mouse { action: .Up, x: 0, y: 0, button: .Left, clicks: 1, mods: 0 })
+    assert !is_release(ClientMsg.Mouse { action: .Down, x: 0, y: 0, button: .Left, clicks: 1, mods: 0 })
+    assert is_release(ClientMsg.Key { down: false, key: "a", code: "KeyA", vk: 65, text: "", mods: 0 })
+    assert !is_release(ClientMsg.Text("a"))
 }

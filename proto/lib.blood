@@ -1,6 +1,6 @@
 namespace proto
 
-// Offsite wire protocol, version 2. One TCP stream, client <-> offsited.
+// Offsite wire protocol, version 3. One TCP stream, client <-> offsited.
 //
 //   message = len: u32 LE (kind + body) | kind: u8 | body
 //
@@ -9,7 +9,8 @@ namespace proto
 // Unknown kinds are skipped by both sides, so either can add messages without a version bump.
 
 /// 2: TABS carries each tab's loading state; NAV has Search.
-pub const VERSION: u16 = 2
+/// 3: REQ / DONE / FAILED request ids; FRAME names its tab and viewport revision; SEEN.
+pub const VERSION: u16 = 3
 
 // Client -> daemon.
 pub const HELLO: u8 = 1
@@ -27,6 +28,8 @@ pub const TAB_SELECT: u8 = 12
 pub const BOOKMARK: u8 = 13
 pub const SUGGEST: u8 = 14
 pub const EXPORT: u8 = 15
+pub const REQ: u8 = 16
+pub const SEEN: u8 = 17
 
 // Daemon -> client.
 pub const WELCOME: u8 = 64
@@ -45,6 +48,8 @@ pub const FILE: u8 = 76
 pub const BOOKMARKED: u8 = 77
 pub const SUGGESTIONS: u8 = 78
 pub const ENGINE: u8 = 79
+pub const DONE: u8 = 80
+pub const FAILED: u8 = 81
 
 // Messages above this are refused, so a corrupt length cannot make a peer allocate gigabytes.
 pub const MAX_MESSAGE: u64 = 32 * 1024 * 1024
@@ -105,7 +110,40 @@ pub enum ClientMsg {
     Suggest(str),
     /// Send this finished download (state Ready) to the client in FILE chunks.
     Export(u32),
+    /// An action the client wants answered: the daemon replies DONE(id) once the engine has taken
+    /// it, or FAILED(id, why). Wraps NAV, COPY, TAB_*, BOOKMARK and EXPORT (see `is_request`);
+    /// never another REQ or a HELLO. Ids are the client's own; it does not resend them after a
+    /// reconnect.
+    Req { id: u32, msg: Box<ClientMsg> },
+    /// The frame the client now shows (its tab and viewport revision, from FRAME). Input sent
+    /// after this was aimed at that frame, and the daemon drops presses, moves and typing when it
+    /// no longer matches the page. Before the first SEEN all input is taken.
+    Seen { tab: u32, rev: u32 },
     Unknown(u8),
+}
+
+/// Whether the client sends `m` wrapped in REQ, to hear whether it worked.
+pub fn is_request(m: ClientMsg) -> bool {
+    match m {
+        ClientMsg.Nav { .. } => true,
+        ClientMsg.Copy => true,
+        ClientMsg.TabNew(_) => true,
+        ClientMsg.TabClose(_) => true,
+        ClientMsg.TabSelect(_) => true,
+        ClientMsg.Bookmark => true,
+        ClientMsg.Export(_) => true,
+        _ => false,
+    }
+}
+
+/// Input that ends something already begun (a mouse button or key going up). It is never dropped
+/// as stale, so a page cannot be left with a button or key held down.
+pub fn is_release(m: ClientMsg) -> bool {
+    match m {
+        ClientMsg.Mouse { action, .. } => action == .Up,
+        ClientMsg.Key { down, .. } => !down,
+        _ => false,
+    }
 }
 
 /// One omnibar suggestion.
@@ -155,17 +193,25 @@ pub enum ServerMsg {
     /// The engine rendering pages, sent after WELCOME: its name, whether it is experimental, and
     /// what it lacks ("" when nothing), so the client can label it honestly.
     Engine { name: str, experimental: bool, limits: str },
+    /// The REQ with this id was carried out.
+    Done(u32),
+    /// The REQ with this id was refused or failed, and why.
+    Failed { id: u32, why: str },
     Unknown(u8),
 }
 
 /// `t_ns`: daemon clock when the frame arrived. `input_ns`: time from the daemon dispatching the
 /// oldest input not yet answered to this frame (0 when none). Width and height are device pixels.
+/// `tab` is the id (as in TABS) of the tab shown, `rev` the daemon's viewport revision the frame
+/// was rendered at; the client echoes both in SEEN.
 @derive(Copy, Eq, Show)
 pub struct FrameHeader {
     pub t_ns: u64,
     pub input_ns: u64,
     pub width: u32,
     pub height: u32,
+    pub tab: u32 = 0,
+    pub rev: u32 = 0,
 }
 
 @derive(Copy)
@@ -294,6 +340,19 @@ pub fn encode_client(m: ClientMsg, mut out: std.bytes.Bytes) {
             out.push_u32_le(id)
             finish(mut out, at)
         },
+        ClientMsg.Req { id, msg } => {
+            let at: u64 = begin(mut out, REQ)
+            out.push_u32_le(id)
+            // The wrapped message, framed as it would be on its own.
+            encode_client(msg.view(), mut out)
+            finish(mut out, at)
+        },
+        ClientMsg.Seen { tab, rev } => {
+            let at: u64 = begin(mut out, SEEN)
+            out.push_u32_le(tab)
+            out.push_u32_le(rev)
+            finish(mut out, at)
+        },
         ClientMsg.Unknown(k) => {
             let at: u64 = begin(mut out, k)
             finish(mut out, at)
@@ -301,7 +360,7 @@ pub fn encode_client(m: ClientMsg, mut out: std.bytes.Bytes) {
     }
 }
 
-pub const FRAME_HEADER_LEN: u64 = 24
+pub const FRAME_HEADER_LEN: u64 = 32
 
 /// Appends one framed daemon message to `out`. Frames are written with `encode_frame` instead,
 /// which avoids copying the JPEG into a `ServerMsg` first.
@@ -381,6 +440,17 @@ pub fn encode_server(m: ServerMsg, mut out: std.bytes.Bytes) {
             }
             finish(mut out, at)
         },
+        ServerMsg.Done(id) => {
+            let at: u64 = begin(mut out, DONE)
+            out.push_u32_le(id)
+            finish(mut out, at)
+        },
+        ServerMsg.Failed { id, why } => {
+            let at: u64 = begin(mut out, FAILED)
+            out.push_u32_le(id)
+            put_str(mut out, why)
+            finish(mut out, at)
+        },
         ServerMsg.Unknown(k) => {
             let at: u64 = begin(mut out, k)
             finish(mut out, at)
@@ -411,6 +481,8 @@ pub fn encode_frame(h: FrameHeader, jpeg: [u8], mut out: std.bytes.Bytes) {
     out.push_u64_le(h.input_ns)
     out.push_u32_le(h.width)
     out.push_u32_le(h.height)
+    out.push_u32_le(h.tab)
+    out.push_u32_le(h.rev)
     out.push_bytes(jpeg)
 }
 
@@ -502,6 +574,16 @@ pub fn decode_client(m: Message) -> ClientMsg fails { Malformed } {
         BOOKMARK => ClientMsg.Bookmark,
         SUGGEST => ClientMsg.Suggest(r.str()?),
         EXPORT => ClientMsg.Export(r.u32()?),
+        REQ => {
+            let id: u32 = r.u32()?
+            let d: Decoder = Decoder.new()
+            d.push(r.rest().view_of())
+            let inner: Message = try { d.next()? } catch { TooLarge { .. } => .None } ?? fail Malformed { at: 4 }
+            // Only actions are wrapped: no nesting, so a crafted message cannot recurse.
+            if inner.kind == REQ || inner.kind == HELLO { fail Malformed { at: 4 } }
+            ClientMsg.Req { id, msg: Box.new(decode_client(inner)?) }
+        },
+        SEEN => ClientMsg.Seen { tab: r.u32()?, rev: r.u32()? },
         k => ClientMsg.Unknown(k),
     }
 }
@@ -572,6 +654,11 @@ pub fn decode_server(m: Message) -> ServerMsg fails { Malformed } {
                     ServerMsg.Download { id, name: safe_filename(r.str()?), received, total, state }
                 },
                 STATS => ServerMsg.Stats { quality: r.u8()?, kbit_s: r.u32()?, fps: r.u16()? },
+                DONE => ServerMsg.Done(r.u32()?),
+                FAILED => {
+                    let id: u32 = r.u32()?
+                    ServerMsg.Failed { id, why: r.str()? }
+                },
                 k => ServerMsg.Unknown(k),
             }
         },
@@ -594,6 +681,8 @@ pub fn frame_header(payload: [u8]) -> Option<FrameHeader> {
         input_ns: read_u64_le(payload, 8),
         width: read_u32_le(payload, 16),
         height: read_u32_le(payload, 20),
+        tab: read_u32_le(payload, 24),
+        rev: read_u32_le(payload, 28),
     })
 }
 

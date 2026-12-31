@@ -4,14 +4,14 @@
 
 | Path | What |
 |---|---|
-| `proto/` | Wire protocol (version 2) shared by both sides: typed client and daemon messages, framing, handshake |
+| `proto/` | Wire protocol (version 3) shared by both sides: typed client and daemon messages, framing, handshake |
 | `offsited/` | Daemon: launches Chromium, speaks CDP over WebSocket, keeps the tabs, screencasts the shown one to one authenticated client, translates input, adapts JPEG quality |
 | `offsite/` | Client: `connect` (native window via `pkg/ui`) and `probe` (headless measurement harness) |
 | `scripts/build.sh` | Builds both binaries into `bin/` and runs the unit tests |
 
 ```
-offsite (client)  --TCP: HELLO, MOUSE, KEY, NAV, VIEWPORT, TAB_*...-->  offsited  --CDP/WebSocket-->  Chromium (headless)
-                    <--WELCOME, FRAME, URL, TITLE, TABS, DOWNLOAD, FILE, CLIPBOARD, STATS, BYE--     <--screencastFrame--
+offsite (client)  --TCP: HELLO, MOUSE, KEY, REQ(NAV, TAB_*...), SEEN, VIEWPORT-->  offsited  --CDP/WebSocket-->  Chromium (headless)
+                    <--WELCOME, FRAME, DONE/FAILED, URL, TITLE, TABS, DOWNLOAD, FILE, BYE--     <--screencastFrame--
 ```
 
 ## Protocol
@@ -19,7 +19,32 @@ offsite (client)  --TCP: HELLO, MOUSE, KEY, NAV, VIEWPORT, TAB_*...-->  offsited
 Every message is `u32 length | u8 kind | body`, with little-endian fields and length-prefixed
 UTF-8 strings (`proto/lib.blood`). The client's first message must be HELLO with the protocol
 version and the token. The daemon answers WELCOME, or REJECT and closes. Unknown kinds are
-skipped, so either side can add messages.
+skipped, so either side can add messages. A version mismatch is refused with REJECT rather than
+half-understood; the current version is 3.
+
+### Requests
+
+Actions (NAV, COPY, TAB_NEW, TAB_CLOSE, TAB_SELECT, BOOKMARK, EXPORT) travel inside a REQ
+envelope carrying a client-chosen id. The daemon answers DONE(id) once the engine has answered the
+command it sent for it, or FAILED(id, why) when it refused it (blocked address, tab limit, no such
+tab) or the engine reported an error (for a navigation: `could not open the page: net::…`).
+Requests are never resent: the client forgets unanswered ones when the connection drops, and says
+so in the status line if one goes 10 s without an answer.
+
+An address typed right after opening a tab (Cmd+T, type, Enter) can reach the daemon before the
+new tab exists. It is held and loads in the new tab once that is shown, not in the tab that
+happened to be shown when it arrived.
+
+### Stale input
+
+Each FRAME names the tab it shows and the viewport revision it was rendered at. The daemon bumps
+the revision whenever the page is resized; a frame still at the old size keeps the old revision
+(for up to 1 s, so an engine that rounds sizes differently cannot block input). When the frame on
+screen changes, the client sends SEEN(tab, rev) before its next input. Presses, moves, wheel and
+typing aimed at a frame of another tab or revision are dropped: a click made as a tab switch or
+resize lands would otherwise hit something the user never saw. Releases (mouse and key up) always
+pass, so nothing is left held down. Before the first SEEN all input is taken, which keeps simple
+tools such as `offsite probe` working.
 
 ## Daemon loop
 
