@@ -149,8 +149,11 @@ fn installed_service(home: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-fn say(s: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out(std.bytes.of_str("$s\n").view_of()) ?? ()
+/// Prints a line, with paths under $HOME shortened to ~/.
+fn say(s: str) needs { std.sys.Stdio, std.sys.Env } {
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    let line: str = if home.len() > 1 { s.replace("$home/", "~/") } else { s.clone() }
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of()) ?? ()
 }
 
 /// `start`: runs `offsited run` with the same arguments in the background, its output going to
@@ -338,7 +341,7 @@ pub fn cmd_logs(cfg: Config, args: Vec<str>) -> u8 needs { std.sys.Host } {
 @derive(Copy, Eq)
 pub enum Verdict { Ok, Warn, Fail }
 
-fn report(mut fails: u64, v: Verdict, what: str) needs { std.sys.Stdio } {
+fn report(mut fails: u64, v: Verdict, what: str) needs { std.sys.Stdio, std.sys.Env } {
     let tag: str = match v { .Ok => "ok  ", .Warn => "warn", .Fail => "FAIL" }
     if v == .Fail { fails += 1 }
     say("$tag  $what")

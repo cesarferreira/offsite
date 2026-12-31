@@ -1,5 +1,7 @@
 # Offsite
 
+![offsited doctor, start and status in a terminal](docs/offsite.gif)
+
 A browser on one computer, viewed and driven from another. The browser engine runs on the
 server (the Mac mini), under `offsited`: Context.dev's Blood Browser by default (experimental),
 or Chromium when chosen with `--engine chromium`. The client (`offsite`) receives JPEG frames and sends
