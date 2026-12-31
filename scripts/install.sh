@@ -50,6 +50,9 @@ else
     git clone -q "$repo" "$dir"
 fi
 cd "$dir"
+# Blood's package dependencies (pkg/ui, pkg/bsqlite, ...) into its cache; a new machine has none.
+echo "fetching Blood packages"
+blood pkg fetch >/dev/null
 
 if [ "$role" = server ]; then
     scripts/build.sh daemon

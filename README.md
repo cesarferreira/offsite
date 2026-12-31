@@ -52,6 +52,7 @@ Or by hand:
 
 ```sh
 git clone https://github.com/cesarferreira/offsite && cd offsite
+blood pkg fetch    # once per machine: Blood's package dependencies
 make daemon        # server: bin/offsited
 make client        # client: bin/offsite
 ```
