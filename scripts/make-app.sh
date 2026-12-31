@@ -30,6 +30,8 @@ install -m 0755 "$here/bin/elsewhere" "$app/Contents/MacOS/elsewhere"
 cat > "$app/Contents/MacOS/Elsewhere" <<'EOF'
 #!/bin/sh
 # Finder starts apps with no arguments and no terminal: connect to the saved address and keep a log.
+# The client never logs what you browse (URLs, titles, file names), so the log holds only
+# connection errors.
 mkdir -p "$HOME/.elsewhere"
 exec "$(dirname "$0")/elsewhere" connect 2>>"$HOME/.elsewhere/client.log"
 EOF

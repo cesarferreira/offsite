@@ -141,6 +141,7 @@ Daemon flags:
 | `--db PATH` | `~/.elsewhere/elsewhere.db` | State database: open tabs, history, bookmarks |
 | `--downloads DIR` | `~/.elsewhere/downloads` | Where Chromium saves downloads; each is kept here after it is sent |
 | `--fresh` | off | Ignore the saved tabs and start with one tab at `--url` |
+| `--allow-private` | off | Let pages reach loopback, private, link-local and tailnet addresses (local test pages only) |
 | `--size WxH` | `1280x800` | Viewport until a client sends its own |
 | `--quality 1-100` | `70` | Starting and highest JPEG quality |
 | `--no-adapt` | off | Hold JPEG quality fixed (for measurements) |
@@ -149,7 +150,7 @@ Daemon flags:
 | `--no-sandbox` | off | Containers only; never on the Mac |
 
 SIGTERM or Ctrl-C shuts Chromium down with the daemon. `ELSEWHERED_TRACE_CDP=1` logs every CDP
-command sent.
+command sent (with URLs: for debugging only).
 
 On the client:
 
@@ -195,6 +196,41 @@ authentication and encryption are OpenSSH's, and Elsewhere does no cryptography 
 token is a second, app-level check that keeps other local users out. Tokens are compared in
 constant time, connections that don't complete the handshake within 5 s are dropped, and oversized
 or malformed messages close the connection.
+
+### Privacy: what the client machine knows
+
+Pages are fetched by the server. The client machine's network sees only the SSH connection to
+the server: no DNS lookups, no connections to sites, no cookies. The client receives screen frames
+and the current tab's URL and title (for the address bar and tab strip), and keeps them in memory
+only. It writes no history, cache or cookies: history, bookmarks and open tabs live in the
+server's database, and the client's log holds connection errors only. Neither side logs URLs or
+titles; the daemon logs tab and download numbers instead.
+
+Limits:
+- Whatever is on screen can be seen by anything that can see the screen or the client process:
+  screen recording, an MDM agent or device administrator, accessibility tools, swap or a memory
+  dump. Hiding activity from the machine's administrator is not a goal.
+- Clipboard copies and saved downloads land on the client, on purpose.
+
+### Destination policy
+
+The browser runs on the server, so a page could otherwise reach the server's own services, its
+LAN, the tailnet, or a cloud metadata endpoint. Every request, including redirects, subresources
+and `fetch()`, is paused by CDP `Fetch` interception and checked; typed URLs are checked before
+navigating. Refused:
+
+- schemes other than http(s) and ws(s) (`file:`, `chrome:`, `javascript:`, `ftp:`); `about:blank`,
+  `data:` and `blob:` are allowed
+- `localhost`, 127.0.0.0/8, `::1`, 0.0.0.0
+- 10/8, 172.16/12, 192.168/16, fc00::/7, IPv4-mapped forms of these
+- 169.254/16 (link-local and cloud metadata), fe80::/10
+- 100.64/10 and fd7a:115c:a1e0::/48 (Tailscale), `*.ts.net`
+- `*.local`, `*.internal`, `*.lan`, `*.home.arpa`, and single-label names like `router`
+
+A blocked page shows `blocked: …` in the status bar. `--allow-private` turns the address checks
+off, for local test fixtures. Hostnames are judged by name, not by the address they resolve to,
+so a public name that resolves to a private address (DNS rebinding) gets through. On a server
+that matters, also firewall private ranges for the daemon's user.
 
 ## Phase 1 results
 

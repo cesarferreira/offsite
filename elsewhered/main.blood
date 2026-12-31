@@ -21,6 +21,8 @@ pub struct Config {
     pub download_dir: str = "",
     /// Start with one tab at the start page instead of the tabs open at the last shutdown.
     pub fresh: bool = false,
+    /// Let pages reach loopback, private, link-local and tailnet addresses. For local test fixtures.
+    pub allow_private: bool = false,
     pub width: u64 = 1280,
     pub height: u64 = 800,
     pub quality: u64 = 70,
@@ -32,7 +34,7 @@ pub struct Config {
     pub no_sandbox: bool = false,
 }
 
-const USAGE: str = "usage: elsewhered [--listen HOST:PORT] [--allow-remote-listen] [--chrome PATH] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--no-sandbox]\n"
+const USAGE: str = "usage: elsewhered [--listen HOST:PORT] [--allow-remote-listen] [--chrome PATH] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--allow-private] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--no-sandbox]\n"
 
 pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
     let c: Config = Config {
@@ -58,6 +60,10 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
         }
         if a == "--fresh" {
             c.fresh = true
+            continue(i + 1)
+        }
+        if a == "--allow-private" {
+            c.allow_private = true
             continue(i + 1)
         }
         if i + 1 >= args.len() { fail DaemonError { why: "missing value for $a\n$USAGE" } }
@@ -139,6 +145,7 @@ pub struct Session {
     pub device_scale: u64 = 1,
     /// What a new tab opens when the client gives no URL, and when the last tab closes.
     pub start_url: str,
+    pub allow_private: bool = false,
     pub tabs: Vec<Tab> = [],
     /// The id of the tab being shown (0 while none is attached yet).
     pub active: u64 = 0,
@@ -222,6 +229,7 @@ fn run(cfg: Config) needs { std.sys.Host }
     if !cfg.listen.starts_with("127.") && !cfg.allow_remote_listen {
         fail DaemonError { why: "refusing to listen on ${cfg.listen}: clients reach elsewhered through an ssh tunnel to its loopback port, so it listens on 127.0.0.1 (pass --allow-remote-listen to override, at your own risk)" }
     }
+    if url_denied(cfg.start_url, cfg.allow_private) is .Some(why) { fail DaemonError { why: "--url: $why" } }
     let token: str = load_or_create_token(cfg.token_file)?
     let chrome: Chrome = Chrome.launch(LaunchOptions {
         binary: cfg.chrome.clone(),
@@ -237,7 +245,7 @@ fn run(cfg: Config) needs { std.sys.Host }
     cdp.trace = std.sys.Env.var("ELSEWHERED_TRACE_CDP") is .Some(_)
     defer cdp.close()
 
-    let s: Session = Session { width: cfg.width, height: cfg.height, start_url: cfg.start_url.clone(), device_scale: cfg.device_scale, download_dir: cfg.download_dir.clone() }
+    let s: Session = Session { width: cfg.width, height: cfg.height, start_url: cfg.start_url.clone(), device_scale: cfg.device_scale, download_dir: cfg.download_dir.clone(), allow_private: cfg.allow_private }
     s.input.mac = std.os.target() == .MacOs
     let existing: str = cdp.call("Target.getTargets", "{}", false)?
     let infos: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(existing).view_of()).field("targetInfos")?
@@ -248,6 +256,9 @@ fn run(cfg: Config) needs { std.sys.Host }
     // New tabs, popups, and title or URL changes (including same-document navigations) arrive as
     // Target events from here on.
     let _ = cdp.call("Target.setDiscoverTargets", "{\"discover\":true}", false)?
+    // Every request from every page, redirects included, pauses for the destination policy.
+    let _ = cdp.call("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\",\"requestStage\":\"Request\"}]}", false)?
+    if cfg.allow_private { log("--allow-private: pages may reach this machine and its private networks") }
     for t in s.foreign { let _ = cdp.send("Target.closeTarget", target_params(t), false)? }
     std.sys.Fs.make_dir_all(cfg.download_dir)?
     let dl: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -620,7 +631,15 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, 
         proto.ClientMsg.Wheel { x, y, dx, dy, mods } => .Some(wheel_call(s.input, x, y, dx, dy, mods)),
         proto.ClientMsg.Key { down, key, code, vk, text, mods } => .Some(key_call(s.input, down, key, code, vk, text, mods)),
         proto.ClientMsg.Text(t) => .Some(text_call(t)),
-        proto.ClientMsg.Nav { kind, url } => .Some(nav_call(kind, url)),
+        proto.ClientMsg.Nav { kind, url } => {
+            if kind == .Go {
+                if url_denied(normalize_url(url), s.allow_private) is .Some(why) {
+                    proto.encode_server(proto.ServerMsg.Error("blocked: $why"), mut c.out)
+                    return
+                }
+            }
+            .Some(nav_call(kind, url))
+        },
         proto.ClientMsg.Ping(t) => {
             proto.encode_server(proto.ServerMsg.Pong(t), mut c.out)
             .None
@@ -633,6 +652,10 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, 
         },
         proto.ClientMsg.TabNew(u) => {
             let url: str = if u.trim() == "" { s.start_url.clone() } else { normalize_url(u) }
+            if url_denied(url, s.allow_private) is .Some(why) {
+                proto.encode_server(proto.ServerMsg.Error("blocked: $why"), mut c.out)
+                return
+            }
             open_tab(mut cdp, mut s, url, true)?
             .None
         },
@@ -652,7 +675,6 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, 
                             false
                         },
                     }
-                    log(if on { "bookmarked $url" } else { "removed the bookmark for $url" })
                     proto.encode_server(proto.ServerMsg.Bookmarked { url, on }, mut c.out)
                 }
             }
@@ -806,7 +828,7 @@ fn activate(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Cli
     s.input.buttons = 0
     s.pending_input_ns = 0
     s.copy_id = 0
-    log("showing ${tab_name(s.tabs[t])}")
+    log("showing tab ${s.tabs[t].id}")
     // The viewport may have changed while this tab was in the background.
     let _ = cdp.send("Emulation.setDeviceMetricsOverride", metrics_params(s.width, s.height, s.device_scale), true)?
     let _ = cdp.send("Page.bringToFront", "{}", true)?
@@ -826,7 +848,7 @@ fn remove_tab(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<C
     fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
     let was_active: bool = s.tabs[t].id == s.active
     let next: Option<u64> = if was_active { successor(s.tabs, t) } else { .None }
-    log("closed ${tab_name(s.tabs[t])}")
+    log("closed tab ${s.tabs[t].id}")
     let kept: Vec<Tab> = []
     for j in 0..s.tabs.len() {
         if j != t { kept.push(s.tabs[j].clone()) }
@@ -902,7 +924,7 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             s.tabs[t].session = session.clone()
             let _ = cdp.send_to("Page.enable", "{}", session)?
             let _ = cdp.send_to("Emulation.setDeviceMetricsOverride", metrics_params(s.width, s.height, s.device_scale), session)?
-            log("opened ${tab_name(s.tabs[t])}")
+            log("opened tab ${s.tabs[t].id}")
             s.tabs_dirty = true
             if s.tabs[t].select || s.active == 0 {
                 s.tabs[t].select = false
@@ -970,7 +992,7 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
                 name: proto.safe_filename(params.opt_str("suggestedFilename")? ?? ""),
             }
             s.next_download += 1
-            log("downloading ${d.name} from ${params.opt_str("url")? ?? "?"}")
+            log("download ${d.id} started")
             tell(mut clients, download_msg(d, .Fetching))
             s.downloads.push(d)
             if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
@@ -988,10 +1010,10 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
                 s.downloads[k].total = size
                 s.downloads[k].received = size
                 s.downloads[k].phase = .Sending
-                log("downloaded ${s.downloads[k].name} ($size bytes)")
+                log("download ${s.downloads[k].id} finished ($size bytes)")
                 tell(mut clients, download_msg(s.downloads[k], .Fetched))
             } else if state == "canceled" {
-                log("download of ${s.downloads[k].name} failed")
+                log("download ${s.downloads[k].id} failed")
                 tell(mut clients, download_msg(s.downloads[k], .Failed))
                 s.downloads = without_download(s.downloads, k)
             } else if now - s.downloads[k].reported_ns >= 250_000_000 {
@@ -999,6 +1021,30 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
                 tell(mut clients, download_msg(s.downloads[k], .Fetching))
             }
             if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
+        },
+        "Fetch.requestPaused" => {
+            let from: str = cur.opt_str("sessionId")? ?? ""
+            let rid: str = params.opt_str("requestId")? ?? ""
+            let url: str = params.field("request")?.opt_str("url")? ?? ""
+            let p: std.bytes.Bytes = std.bytes.Bytes.new()
+            p.push_str("{\"requestId\":")
+            std.json.push_str(mut p, rid)
+            match url_denied(url, s.allow_private) {
+                .None => {
+                    p.push_str("}")
+                    let _ = cdp.send_to("Fetch.continueRequest", p.to_str()?, from)?
+                },
+                .Some(why) => {
+                    p.push_str(",\"errorReason\":\"BlockedByClient\"}")
+                    let _ = cdp.send_to("Fetch.failRequest", p.to_str()?, from)?
+                    let kind: str = params.opt_str("resourceType")? ?? ""
+                    log("blocked a request${if kind == "" { "" } else { " (${lower_ascii(kind)})" }}: $why")
+                    if kind == "Document" && target is .Some(i) {
+                        proto.encode_server(proto.ServerMsg.Error("blocked: $why"), mut clients[i].out)
+                        flush(mut clients[i], mut cdp, mut adapt)?
+                    }
+                },
+            }
         },
         "Target.targetCreated" => {
             let info: std.json.Cursor = params.field("targetInfo")?
@@ -1033,7 +1079,7 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
         },
         "Target.targetCrashed" => {
             let .Some(t) = tab_by_target(s.tabs, params.opt_str("targetId")? ?? "") else { return }
-            log("${tab_name(s.tabs[t])} crashed")
+            log("tab ${s.tabs[t].id} crashed")
             if s.tabs[t].id == s.active && target is .Some(i) {
                 proto.encode_server(proto.ServerMsg.Error("page crashed; reload to recover"), mut clients[i].out)
                 flush(mut clients[i], mut cdp, mut adapt)?
@@ -1086,7 +1132,7 @@ fn pump_downloads(mut s: Session, mut c: Client) -> bool needs { std.sys.Fs, std
         let data: Vec<u8> = if n == 0 { [] } else {
             read_chunk(path, s.downloads[k].sent, n) catch {
                 std.sys.IoError { kind, .. } => {
-                    log("cannot read ${s.downloads[k].name}: ${std.text.show(kind)}")
+                    log("cannot read download ${s.downloads[k].id}: ${std.text.show(kind)}")
                     proto.encode_server(download_msg(s.downloads[k], .Failed), mut c.out)
                     s.downloads = without_download(s.downloads, k)
                     queued = true
@@ -1100,7 +1146,7 @@ fn pump_downloads(mut s: Session, mut c: Client) -> bool needs { std.sys.Fs, std
         if s.downloads[k].sent >= s.downloads[k].total {
             let kept: str = unique_path(s.download_dir, s.downloads[k].name)
             std.sys.Fs.rename(path, kept) catch { _ => {} }
-            log("sent ${s.downloads[k].name} to the client")
+            log("sent download ${s.downloads[k].id} to the client")
             s.downloads = without_download(s.downloads, k)
         }
     }

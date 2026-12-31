@@ -131,6 +131,9 @@ pub struct WinState {
     /// fps and where client time goes, over the current one-second window (ns).
     pub window_start: u64 = 0,
     pub window_frames: u64 = 0,
+    /// Window redraws (non-idle steps) and steps that asked to keep the display link running, this second.
+    pub window_draws: u64 = 0,
+    pub window_wants: u64 = 0,
     pub t_decode: u64 = 0,
     pub t_upload: u64 = 0,
     pub t_draw: u64 = 0,
@@ -449,7 +452,9 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
         let per: u64 = if st.window_frames > 0 { st.window_frames } else { 1 }
         let timing: str = "${st.window_frames} fps  ${st.link}  decode ${ms(st.t_decode / per)} ms  upload ${ms(st.t_upload / per)} ms  draw ${ms(st.t_draw / per)} ms"
         st.app.status = if now < st.notice_until { st.notice.clone() } else if st.app.title != "" { "${st.app.title}  ·  $timing" } else { timing.clone() }
-        std.sys.Stdio.eprintln("elsewhere: $timing")
+        if st.trace { std.sys.Stdio.eprintln("elsewhere: $timing  redraws ${st.window_draws}  wants ${st.window_wants}") }
+        st.window_draws = 0
+        st.window_wants = 0
         st.t_decode = 0
         st.t_upload = 0
         st.t_draw = 0
@@ -461,6 +466,8 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
     if dirty { w.invalidate() }
     let td: u64 = std.sys.Clock.now()
     let kind: ui.engine.FrameKind = w.step_host(st.app, mut sh)
+    if !(kind is ui.engine.FrameKind.Idle) { st.window_draws += 1 }
+    if w.wants_frame() { st.window_wants += 1 }
     let _ = sh.present(mut w, kind, w.wants_frame())
     if dirty { st.t_draw += std.sys.Clock.now() - td }
     if cfg.screenshot != "" && st.frames >= cfg.screenshot_after_frames {
@@ -471,11 +478,10 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
 }
 
 /// Applies one non-frame daemon message. Returns true when the window needs redrawing.
-fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, ui.WindowHost } {
+fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bool needs { std.sys.Clock, std.sys.Fs, ui.WindowHost } {
     match m {
         proto.ServerMsg.Url(u) => { st.app.url = u; true },
         proto.ServerMsg.Title(t) => {
-            std.sys.Stdio.eprintln("elsewhere: title $t")
             st.app.title = t
             true
         },
@@ -490,14 +496,12 @@ fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bo
         },
         proto.ServerMsg.Download { id, name, received, total, state } => {
             let line: str = on_download(mut st.saves, id, name, received, total, state)
-            if state != .Fetching { std.sys.Stdio.eprintln("elsewhere: $line") }
             set_notice(mut st, line, 4_000_000_000)
             true
         },
         proto.ServerMsg.File { id, offset, total, data } => {
             let line: str = on_file(mut st.saves, st.download_dir, id, offset, total, data)
             if line == "" { return false }
-            if !line.starts_with("receiving") { std.sys.Stdio.eprintln("elsewhere: $line") }
             set_notice(mut st, line, if line.starts_with("receiving") { 2_000_000_000 } else { 6_000_000_000 })
             true
         },
