@@ -1,0 +1,90 @@
+# How Offsite works
+
+## Layout
+
+| Path | What |
+|---|---|
+| `proto/` | Wire protocol (version 2) shared by both sides: typed client and daemon messages, framing, handshake |
+| `offsited/` | Daemon: launches Chromium, speaks CDP over WebSocket, keeps the tabs, screencasts the shown one to one authenticated client, translates input, adapts JPEG quality |
+| `offsite/` | Client: `connect` (native window via `pkg/ui`) and `probe` (headless measurement harness) |
+| `scripts/build.sh` | Builds both binaries into `bin/` and runs the unit tests |
+
+```
+offsite (client)  --TCP: HELLO, MOUSE, KEY, NAV, VIEWPORT, TAB_*...-->  offsited  --CDP/WebSocket-->  Chromium (headless)
+                    <--WELCOME, FRAME, URL, TITLE, TABS, DOWNLOAD, FILE, CLIPBOARD, STATS, BYE--     <--screencastFrame--
+```
+
+## Protocol
+
+Every message is `u32 length | u8 kind | body`, with little-endian fields and length-prefixed
+UTF-8 strings (`proto/lib.blood`). The client's first message must be HELLO with the protocol
+version and the token. The daemon answers WELCOME, or REJECT and closes. Unknown kinds are
+skipped, so either side can add messages.
+
+## Daemon loop
+
+The daemon is one thread with one poll loop over the listener, the DevTools socket, signals and
+every client socket. Client sockets are non-blocking with a send queue. A screencast frame is
+acked to Chromium only once the queue has handed it to the kernel, so a slow link slows Chromium
+down instead of piling up frames, and input is still read while a frame is on the wire.
+
+## Tabs
+
+Each tab is a Chromium page target with its own CDP session on the one DevTools socket; only the
+shown tab is screencast. Tabs the client opens (TAB_NEW) and popups (`target=_blank`,
+`window.open`) both arrive as `Target.targetCreated`, are attached, and are shown, as a browser
+does. Closing the shown tab shows its right-hand neighbour (else the left); closing the last tab,
+from the client or by `window.close()`, opens the start page. TABS lists every tab after each
+change.
+
+## Downloads
+
+Downloads are off unless the daemon runs with `--allow-downloads` (Chromium is told to deny
+them, and the client sees an error). When on, Chromium saves each file into the daemon's download
+directory under a GUID (`Browser.setDownloadBehavior`), and the finished file is renamed to its
+real name and **stays on the server**. The client hears DOWNLOAD progress and then a `Ready`
+state; nothing reaches the client machine until you press Shift+Cmd+S (EXPORT). The daemon then
+streams the file in 256 KiB FILE chunks, never queueing more than 2 MiB ahead so frames keep
+flowing. The client writes `~/Downloads/<name>.part` and renames it when the last chunk arrives,
+numbering the name (`report (1).pdf`) if it is taken. Both sides reduce the page's suggested
+name to a plain file name (no directories, hidden names or control characters). A client that
+reconnects mid-transfer hears the download as `Ready` again and can re-export it.
+
+## Reconnects
+
+Chromium outlives client connections, so a reconnecting client finds the page as it left it. The
+newest authenticated client wins, so a laptop that lost its network can reconnect at once; the
+client it replaces gets BYE and exits instead of fighting back.
+
+The client reconnects on its own when the connection drops or the daemon restarts. It keeps the
+window and the last frame on screen under a "Disconnected" panel, retries after 0.5 s, doubling up
+to 5 s (Cmd+R retries at once), and sends its viewport again once it is back. While disconnected,
+page input is dropped, not queued: nothing typed or clicked then reaches a page later, and nothing
+falls back to a local browser. A REJECT (bad token, wrong version) or a BYE ends the client
+with exit status 1, since retrying would not help. The
+profile directory (default `~/.offsite/profile`) keeps cookies and logins between daemon runs.
+
+## Saved state
+
+The open tabs (URL, title, which one is shown) are saved to a SQLite file (`--db`, default
+`~/.offsite/offsite.db`) at most once a second after a change, and at shutdown. The next
+start reopens them in order and shows the same tab. The file is written by `pkg/bsqlite` and is a
+normal SQLite 3 database, readable with `sqlite3`. Titles of background tabs are refreshed by
+polling one tab a second, since headless Chromium does not report them. The same file keeps
+history (each http(s) page shown, with its title) and bookmarks, which feed the omnibar's
+suggestions (SUGGEST / SUGGESTIONS) and the bookmark star (BOOKMARK / BOOKMARKED).
+
+## Limits
+
+At most `--max-tabs` tabs (default 5) are open at once: a new tab past that is refused with
+`tab limit reached`, and a popup past it is closed with a notice. After `--idle-timeout` minutes
+(default 120) with no client connected, the daemon frees the live pages (their JavaScript state and
+memory go) but keeps their addresses, saved like any tab list; the next client that connects gets
+them reopened. Pages keep running for as long as a client stays connected or until that timeout.
+
+## Keys
+
+Every other key and chord goes to the page. Cmd is sent as the platform's shortcut key: Meta when
+Chromium runs on macOS, Ctrl elsewhere. On macOS the daemon also sends the editing command
+(select all, undo, word and line movement) that headless Chromium would otherwise take from the
+missing menu bar.

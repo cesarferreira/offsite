@@ -1,279 +1,149 @@
-# Offsite
+<div align="center">
+  <h1>offsite</h1>
+  <p>
+    A browser that runs on another computer: yours only sees the pixels
+  </p>
 
-![offsited doctor, start and status in a terminal](docs/offsite.gif)
+  <p>
+    <img alt="Blood" src="https://img.shields.io/badge/Blood-0.0.19-8b0000">
+    <img alt="macOS" src="https://img.shields.io/badge/macOS-arm64-000000?logo=apple">
+    <img alt="Linux" src="https://img.shields.io/badge/Linux-x86--64-333333?logo=linux&logoColor=white">
+    <img alt="Chromium" src="https://img.shields.io/badge/engine-Chromium%20%7C%20Blood%20Browser-4285F4?logo=googlechrome&logoColor=white">
+    <img alt="SSH" src="https://img.shields.io/badge/transport-SSH%20%2F%20Tailscale-242424?logo=tailscale&logoColor=white">
+    <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
+  </p>
 
-A browser on one computer, viewed and driven from another. The browser engine runs on the
-server (the Mac mini), under `offsited`: Context.dev's Blood Browser by default (experimental),
-or Chromium when chosen with `--engine chromium`. The client (`offsite`) receives JPEG frames and sends
-mouse and keyboard input back. Both are written in [Blood](https://github.com/anomalyco/blood).
+  <img src="public/demo.gif" width="900" alt="offsite client browsing Wikipedia and OpenStreetMap on a mac-mini">
+</div>
 
-Status: the PRD's browser features are in: tabs, reconnect, search, loading and stop, honest
-errors, tab and idle limits, explicit downloads, a destination policy and an engine adapter. Phase 0 (the feasibility spike) results are kept below.
+The browser engine runs on a server (say a Mac mini at home) under `offsited`. The client,
+`offsite`, shows its frames in a native window and sends your mouse and keyboard back. Pages are
+fetched by the server, so the machine you sit at never contacts the sites you visit. Both sides
+are written in [Blood](https://github.com/anomalyco/blood).
 
-## Quick start
+Engines: Chromium (`--engine chromium`, tested) or Context.dev's Blood Browser (the default,
+experimental). The engine is never switched or substituted silently.
 
-Two machines: the **server** runs the browser engine (for example a Mac mini at home), the
-**client** shows it (your MacBook). They talk over SSH, so the client needs key-based SSH access to
-the server, for example over Tailscale. Both need Blood 0.0.19 and Clang 20+ to build (see
-[Build](#build); on macOS the Xcode clang works).
+## Install
 
-### 1. Install on the server
+Both machines build from source and need [Blood 0.0.19](https://github.com/anomalyco/blood) and
+Clang 20+ (on macOS the Xcode clang works). The client needs key-based SSH access to the server,
+for example over Tailscale.
 
-With the installer (it clones into `~/.local/src/offsite`, builds, and installs the service):
+On the server (clones into `~/.local/src/offsite`, builds, installs a login service):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- server --chrome PATH
 ```
 
-Or by hand:
-
-```sh
-git clone https://github.com/cesarferreira/offsite && cd offsite
-make daemon                                   # builds bin/offsited
-```
-
-Get an engine. Chromium is the tested one: download `chrome-headless-shell` for your platform from
-[Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) and unzip it.
-Blood Browser (`blood-browser`) also works, as an experimental engine for controlled test pages.
-
-Install the daemon as a login service, naming the engine:
-
-```sh
-make install-daemon ARGS="--chrome $HOME/chrome-headless-shell-mac-arm64/chrome-headless-shell"
-# or: make install-daemon ARGS="--blood-browser $HOME/bin/blood-browser"
-```
-
-This copies `offsited` to `~/.local/bin`, starts it now and at every login, and restarts it if
-it exits. It listens on 127.0.0.1:7330 only. Then:
-
-- turn on **Remote Login** for your account (System Settings → General → Sharing → Remote Login),
-  and allow only your own keys and devices (SSH keys, tailnet ACLs);
-- check the setup: `~/.local/bin/offsited doctor`, then `~/.local/bin/offsited status`.
-
-To try it without installing a service, `bin/offsited start --engine chromium --chrome PATH`
-runs it in the background (`bin/offsited stop` stops it), or `bin/offsited run ...` in the
-foreground.
-
-### 2. Connect from the client
-
-With the installer (builds `~/.local/bin/offsite`; on macOS also `~/Applications/Offsite.app`):
+On the client (builds `~/.local/bin/offsite`; on macOS also `~/Applications/Offsite.app`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- client --host mini
 ```
 
+> [!NOTE]
+> While the repository is private, `raw.githubusercontent.com` needs credentials. Fetch the
+> script with `gh api repos/cesarferreira/offsite/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh -s -- client --host mini`
+> instead (git then clones with your GitHub credentials).
+
 Or by hand:
 
 ```sh
-ssh mini true                                 # once: accept the host key and check that keys work
 git clone https://github.com/cesarferreira/offsite && cd offsite
-make client                                   # builds bin/offsite
+make daemon        # server: bin/offsited
+make client        # client: bin/offsite
+```
+
+Verify:
+
+```sh
+offsited doctor    # server: checks the setup, changes nothing
+offsite --help     # client
+```
+
+<a id="quickstart"></a>
+## Quick start
+
+### 1. Server
+
+Get an engine. Chromium is the tested one: download `chrome-headless-shell` for your platform from
+[Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) and unzip it.
+
+Install the daemon as a login service, naming the engine:
+
+```sh
+make install-daemon ARGS="--chrome $HOME/chrome-headless-shell-mac-arm64/chrome-headless-shell"
+# or, experimental:
+make install-daemon ARGS="--blood-browser $HOME/bin/blood-browser"
+```
+
+This copies `offsited` to `~/.local/bin`, starts it now and at every login, and restarts it if it
+exits. It listens on `127.0.0.1:7330` only. Then turn on **Remote Login** for your account (System
+Settings → General → Sharing → Remote Login), allow only your own keys and devices, and check:
+
+```sh
+~/.local/bin/offsited doctor
+~/.local/bin/offsited status
+```
+
+To try it without a service:
+
+```sh
+bin/offsited start --engine chromium --chrome PATH    # background; `bin/offsited stop` stops it
+bin/offsited run --engine chromium --chrome PATH      # foreground
+```
+
+### 2. Client
+
+```sh
+ssh mini true                     # once: accept the host key, check that keys work
 bin/offsite connect ssh:mini
 ```
 
-The installer builds from source, so Blood 0.0.19 and Clang 20+ must already be installed. While
-the repository is private, `raw.githubusercontent.com` needs credentials: fetch the script with
-`gh api repos/cesarferreira/offsite/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh -s -- client --host mini`
-instead (git then clones with your GitHub credentials).
-
 `mini` is whatever `ssh` reaches without a password prompt: an alias in `~/.ssh/config`, a
 MagicDNS name or a Tailscale IP. On first connect the client fetches the daemon's token over SSH
-(`~/.offsite/token`, mode 0600), opens a tunnel to the daemon's loopback port, and shows the
-browser window. It reconnects by itself if the link drops.
+(saved to `~/.offsite/token`, mode 0600), opens a tunnel to the daemon's loopback port and shows
+the browser. It reconnects by itself if the link drops.
 
 On macOS, make it an app you can open from the Dock:
 
 ```sh
-make app ARGS="--addr ssh:mini"               # writes dist/Offsite.app and ~/.offsite/address
+make app ARGS="--addr ssh:mini"   # writes dist/Offsite.app and ~/.offsite/address
 cp -R dist/Offsite.app /Applications/
 ```
 
-### 3. If something is wrong
+## Commands
 
-- On the server: `offsited doctor` (setup), `offsited status`, `offsited logs -f`.
-- "offsited refused the connection: bad token": after `offsited token rotate`, clients using
-  `ssh:HOST` fetch the new token on their own; otherwise copy `~/.offsite/token` again.
-- "cannot reach offsited": check `ssh mini true` works without a prompt and the daemon is running.
-- Page addresses on your local network are blocked by design (see [Destination policy](#destination-policy)).
-
-## Layout
-
-| Path | What |
-|---|---|
-| `proto/` | Wire protocol v1 shared by both sides: typed client and daemon messages, framing, handshake |
-| `offsited/` | Daemon: launches Chromium, speaks CDP over WebSocket, keeps the tabs, screencasts the shown one to one authenticated client, translates input, adapts JPEG quality |
-| `offsite/` | Client: `connect` (native window via `pkg/ui`) and `probe` (headless measurement harness) |
-| `scripts/build.sh` | Builds both binaries into `bin/` and runs the unit tests |
-
-```
-offsite (client)  --TCP: HELLO, MOUSE, KEY, NAV, VIEWPORT, TAB_*...-->  offsited  --CDP/WebSocket-->  Chromium (headless)
-                    <--WELCOME, FRAME, URL, TITLE, TABS, DOWNLOAD, FILE, CLIPBOARD, STATS, BYE--     <--screencastFrame--
-```
-
-Every message is `u32 length | u8 kind | body`, with little-endian fields and length-prefixed
-UTF-8 strings (`proto/lib.blood`). The client's first message must be HELLO with the protocol
-version and the token. The daemon answers WELCOME, or REJECT and closes. Unknown kinds are
-skipped, so either side can add messages.
-
-The daemon is one thread with one poll loop over the listener, the DevTools socket, signals and
-every client socket. Client sockets are non-blocking with a send queue. A screencast frame is
-acked to Chromium only once the queue has handed it to the kernel, so a slow link slows Chromium
-down instead of piling up frames, and input is still read while a frame is on the wire.
-
-Each tab is a Chromium page target with its own CDP session on the one DevTools socket; only the
-shown tab is screencast. Tabs the client opens (TAB_NEW) and popups (`target=_blank`,
-`window.open`) both arrive as `Target.targetCreated`, are attached, and are shown, as a browser
-does. Closing the shown tab shows its right-hand neighbour (else the left); closing the last tab,
-from the client or by `window.close()`, opens the start page. TABS lists every tab after each
-change.
-
-Downloads are off unless the daemon runs with `--allow-downloads` (Chromium is told to deny
-them, and the client sees an error). When on, Chromium saves each file into the daemon's download
-directory under a GUID (`Browser.setDownloadBehavior`), and the finished file is renamed to its
-real name and **stays on the server**. The client hears DOWNLOAD progress and then a `Ready`
-state; nothing reaches the client machine until you press Shift+Cmd+S (EXPORT). The daemon then
-streams the file in 256 KiB FILE chunks, never queueing more than 2 MiB ahead so frames keep
-flowing. The client writes `~/Downloads/<name>.part` and renames it when the last chunk arrives,
-numbering the name (`report (1).pdf`) if it is taken. Both sides reduce the page's suggested
-name to a plain file name (no directories, hidden names or control characters). A client that
-reconnects mid-transfer hears the download as `Ready` again and can re-export it.
-
-Chromium outlives client connections, so a reconnecting client finds the page as it left it. The
-newest authenticated client wins, so a laptop that lost its network can reconnect at once; the
-client it replaces gets BYE and exits instead of fighting back.
-
-The client reconnects on its own when the connection drops or the daemon restarts. It keeps the
-window and the last frame on screen under a "Disconnected" panel, retries after 0.5 s, doubling up
-to 5 s (Cmd+R retries at once), and sends its viewport again once it is back. While disconnected,
-page input is dropped, not queued: nothing typed or clicked then reaches a page later, and nothing
-falls back to a local browser. A REJECT (bad token, wrong version) or a BYE ends the client
-with exit status 1, since retrying would not help. The
-profile directory (default `~/.offsite/profile`) keeps cookies and logins between daemon runs.
-
-The open tabs (URL, title, which one is shown) are saved to a SQLite file (`--db`, default
-`~/.offsite/offsite.db`) at most once a second after a change, and at shutdown. The next
-start reopens them in order and shows the same tab. The file is written by `pkg/bsqlite` and is a
-normal SQLite 3 database, readable with `sqlite3`. Titles of background tabs are refreshed by
-polling one tab a second, since headless Chromium does not report them. The same file keeps
-history (each http(s) page shown, with its title) and bookmarks, which feed the omnibar's
-suggestions (SUGGEST / SUGGESTIONS) and the bookmark star (BOOKMARK / BOOKMARKED).
-
-At most `--max-tabs` tabs (default 5) are open at once: a new tab past that is refused with
-`tab limit reached`, and a popup past it is closed with a notice. After `--idle-timeout` minutes
-(default 120) with no client connected, the daemon frees the live pages (their JavaScript state and
-memory go) but keeps their addresses, saved like any tab list; the next client that connects gets
-them reopened. Pages keep running for as long as a client stays connected or until that timeout.
-
-## Build
-
-You need Blood 0.0.19 and Clang 20 or newer. Clang 17 fails: Blood's IR uses intrinsics without
-declaring them.
-
-```sh
-export BLOOD_CC=/path/to/clang-20   # on macOS, build.sh defaults to the Xcode clang
-scripts/build.sh                    # both binaries + the unit tests
-scripts/build.sh daemon             # only bin/offsited (all the Mac mini needs)
-scripts/build.sh client             # only bin/offsite
-```
-
-Or through `make` (`make help` lists the targets): `make all`, `make daemon`, `make client`,
-`make test`, `make check`, `make lint`, `make app ARGS="--addr ssh:mini"`,
-`make install-daemon ARGS="--blood-browser PATH"`, `make uninstall-daemon`, `make clean`.
-
-On Linux the window client also needs desktop headers and wgpu-native v29, plus one compiler
-workaround (see Toolchain notes):
-
-```sh
-sudo apt install libxkbcommon-dev libwayland-dev libxcb-randr0-dev libfontconfig-dev \
-                 libfreetype-dev libharfbuzz-dev libvulkan-dev mesa-vulkan-drivers
-# wgpu-native v29.0.1.1 (github.com/gfx-rs/wgpu-native): headers into /usr/local/include/webgpu,
-# libwgpu_native.so into /usr/local/lib, then `sudo ldconfig`.
-```
-
-## Install
-
-On the Mac mini, after `scripts/build.sh daemon`:
-
-```sh
-scripts/install-daemon.sh --blood-browser ~/bin/blood-browser          # experimental engine
-scripts/install-daemon.sh --chrome ~/chrome/chrome-headless-shell-mac-arm64/chrome-headless-shell
-```
-
-This copies `offsited` to `~/.local/bin` and installs a launchd agent
-(`~/Library/LaunchAgents/dev.offsite.offsited.plist`) that starts it at login and restarts it
-if it exits, listening on 127.0.0.1:7330 only (`--port` changes the port). Turn on Remote Login
-(System Settings → General → Sharing) for the account, and limit who can reach it with your
-tailnet ACLs and SSH keys. Logs go to `~/.offsite/offsited.log`. On Linux the same script
-installs a systemd user unit instead. `--print` shows the service file without installing;
-`--uninstall` removes it (keeping `~/.offsite`).
-
-On the MacBook, after `scripts/build.sh client`:
-
-```sh
-ssh mini true                               # once, from a terminal: accept the host key, check keys
-scripts/make-app.sh --addr ssh:mini         # writes dist/Offsite.app and ~/.offsite/address
-cp -R dist/Offsite.app /Applications/
-```
-
-`mini` is any host your `ssh` reaches without a prompt: an alias in `~/.ssh/config`, a MagicDNS
-name or a Tailscale IP. The client runs `ssh -N -L 127.0.0.1:<free port>:127.0.0.1:7330 mini`
-(BatchMode, ExitOnForwardFailure, keep-alives), connects through it, and opens a new tunnel when
-the old one dies. On first connect it fetches the daemon's token with `ssh mini cat
-~/.offsite/token` and saves it to `~/.offsite/token` (mode 0600). The app runs `offsite
-connect` with no address, which reads `~/.offsite/address`.
-
-## Run
-
-On the server:
-
-```sh
-bin/offsited --blood-browser ~/bin/blood-browser      # experimental, test pages only
-bin/offsited --engine chromium --chrome ~/chrome/chrome-headless-shell-mac-arm64/chrome-headless-shell
-```
-
-The engine is chosen by name and never switched or substituted: `--chrome` without
-`--engine chromium` is an error. What each engine supports, how the daemon probes it at startup,
-and what is still unverified for Blood Browser is in
-[docs/engine-capabilities.md](docs/engine-capabilities.md). The client's status line names the
-engine (`blood (experimental)`), and its limits appear as a notice on connect.
-
-It listens on 127.0.0.1:7330 and refuses a non-loopback `--listen` unless also given
-`--allow-remote-listen`. On first run it writes a random token to `~/.offsite/token` (mode
-0600); the client fetches it over SSH, or you can copy it, or set `$OFFSITE_TOKEN` on the client.
-
-Commands (`offsited help` lists them; with none, or with only flags, it runs in the foreground,
-which is how the installed service starts it):
+`offsited help` lists them. With no command, or only flags, the daemon runs in the foreground
+(this is how the installed service starts it).
 
 | Command | What |
 |---|---|
 | `offsited run [FLAGS]` | Run in the foreground |
-| `offsited start [FLAGS]` | Run in the background (detached, own session), output appended to `~/.offsite/offsited.log`; returns once it accepts connections |
-| `offsited stop` | SIGTERM the running daemon and wait for it (it shuts its engine down) |
-| `offsited status` | Running or not (exit 0 / 3), listen address, engine binary, config, log, installed service |
-| `offsited doctor` | Check the setup without changing anything: listen address, engine binary, token and profile permissions, state database, port conflicts; exit 1 on a failure |
-| `offsited token rotate` | Write a new token (mode 0600). New connections need it at once; clients using `ssh:HOST` fetch it on their next connection |
+| `offsited start [FLAGS]` | Run in the background, output appended to `~/.offsite/offsited.log`; returns once it accepts connections |
+| `offsited stop` | SIGTERM the running daemon and wait (it shuts its engine down) |
+| `offsited status` | Running or not (exit 0 / 3), listen address, engine, config, log, installed service |
+| `offsited doctor` | Check listen address, engine binary, token and profile permissions, state database, port conflicts; exit 1 on a failure |
+| `offsited token rotate` | Write a new token (mode 0600); `ssh:HOST` clients fetch it on their next connection |
 | `offsited logs [-n N] [-f]` | The end of the log; `-f` follows it |
 
-The running daemon's pid is in `~/.offsite/offsited.pid` (`--pid-file`); a second `run` refuses
-to start while it is alive. When the engine exits under it, the daemon starts it again after 1 s
-(doubling up to 30 s), reopens the saved tabs and tells the next client why; after 5 exits in 10
-minutes it gives up and exits (the service manager may then restart the whole daemon).
+The client:
 
-Settings can live in a config file, `~/.offsite/config.json` or `--config PATH`: one JSON object
-whose keys are the flag names without dashes. Switches take `true`/`false`, `engine-arg` a list.
-Flags given on the command line override it; an unknown key or wrong type is refused.
-
-```json
-{
-  "engine": "chromium",
-  "chrome": "/Applications/chrome-headless-shell/chrome-headless-shell",
-  "max-tabs": 5,
-  "idle-timeout": 120,
-  "allow-downloads": false
-}
+```sh
+offsite connect ssh:mini [--token-file PATH] [--downloads DIR] [--screenshot PNG]
+offsite connect 127.0.0.1:7330    # same machine, no tunnel
+offsite probe --addr 127.0.0.1:7330 [--out DIR] [--clicks N] [--scroll-secs N] https://example.com ...
 ```
 
-Daemon flags:
+Without an address, `connect` uses `$OFFSITE_ADDR`, else the first line of `~/.offsite/address`.
+
+The daemon's pid is in `~/.offsite/offsited.pid`, and a second `run` refuses to start while it is
+alive. When the engine exits, the daemon starts it again after 1 s (doubling up to 30 s), reopens
+the saved tabs and tells the next client why. After 5 exits in 10 minutes it gives up (the service
+manager may then restart the whole daemon). SIGTERM or Ctrl-C shuts the engine down with it.
+
+## Options
 
 | Flag | Default | What |
 |---|---|---|
@@ -285,7 +155,7 @@ Daemon flags:
 | `--engine-arg ARG` | none | Extra argument for `blood-browser serve --cdp` (repeatable) |
 | `--frames screencast\|screenshot` | per engine | How frames are captured (Blood: screenshot until screencast is verified) |
 | `--chrome PATH` | `chrome-headless-shell` on `PATH` | Chromium binary (needs `--engine chromium`) |
-| `--profile DIR` | `~/.offsite/profile` | Chromium profile (cookies, logins) |
+| `--profile DIR` | `~/.offsite/profile` | Engine profile (cookies, logins) |
 | `--token-file PATH` | `~/.offsite/token` | Shared secret; created when missing |
 | `--db PATH` | `~/.offsite/offsite.db` | State database: open tabs, history, bookmarks |
 | `--allow-downloads` | off | Let pages download files; they stay on the server until the client exports one |
@@ -295,9 +165,9 @@ Daemon flags:
 | `--size WxH` | `1280x800` | Viewport until a client sends its own |
 | `--quality 1-100` | `70` | Starting and highest JPEG quality |
 | `--no-adapt` | off | Hold JPEG quality fixed (for measurements) |
-| `--device-scale 1\|2` | 2 on macOS, 1 elsewhere | Pixel density Chromium renders at |
+| `--device-scale 1\|2` | 2 on macOS, 1 elsewhere | Pixel density the engine renders at |
 | `--url URL` | `about:blank` | Start page: the first tab when none are saved, and new tabs |
-| `--search URL` | `https://duckduckgo.com/?q=%s` | Search page for omnibar search terms; `%s` becomes the encoded terms |
+| `--search URL` | `https://duckduckgo.com/?q=%s` | Search page for address-bar search terms; `%s` becomes the encoded terms |
 | `--max-tabs N` | `5` | Most tabs open at once (1–50) |
 | `--idle-timeout MIN` | `120` | Free live pages after this long with no client, reopening them on connect (0 = never) |
 | `--no-sandbox` | off | Containers only; never on the Mac |
@@ -305,22 +175,35 @@ Daemon flags:
 | `--log PATH` | `~/.offsite/offsited.log` | Where `start` writes output and `logs` reads |
 | `--pid-file PATH` | `~/.offsite/offsited.pid` | The running daemon's pid, for `stop` and `status` |
 
-SIGTERM or Ctrl-C shuts Chromium down with the daemon. `OFFSITED_TRACE_CDP=1` logs every CDP
-command sent (with URLs: for debugging only).
+Environment:
 
-On the client:
+| Variable | Side | What |
+|---|---|---|
+| `OFFSITE_TOKEN` | client | Token to use instead of `~/.offsite/token` |
+| `OFFSITE_ADDR` | client | Default address for `connect` |
+| `OFFSITE_SSH` | client | Replaces the `ssh` program (a wrapper adding options) |
+| `OFFSITE_TRACE_EVENTS=1` | client | Log the window's raw host events |
+| `OFFSITED_TRACE_CDP=1` | daemon | Log every CDP command sent (includes URLs: debugging only) |
 
-```sh
-bin/offsite connect ssh:mini [--token-file PATH] [--downloads DIR]
-bin/offsite connect 127.0.0.1:7330          # same machine, no tunnel
-bin/offsite probe --addr 127.0.0.1:7330 [--out DIR] [--clicks N] [--scroll-secs N] https://example.com ...
+## Configuration
+
+Settings can live in `~/.offsite/config.json` (or `--config PATH`): one JSON object whose keys are
+the flag names without dashes. Switches take `true`/`false`, `engine-arg` takes a list. Command-line
+flags override it; an unknown key or wrong type is refused.
+
+```json
+{
+  "engine": "chromium",
+  "chrome": "/Applications/chrome-headless-shell/chrome-headless-shell",
+  "max-tabs": 5,
+  "idle-timeout": 120,
+  "allow-downloads": false
+}
 ```
 
-`--downloads DIR` saves downloads somewhere other than `~/Downloads`. Without an address, `connect` uses `$OFFSITE_ADDR`, else the first line of
-`~/.offsite/address`. `$OFFSITE_SSH` replaces the `ssh` program (a wrapper adding options). `OFFSITE_TRACE_EVENTS=1` logs the window's raw
-host events.
+## Using the window
 
-Window shortcuts (Cmd on macOS, Ctrl on Linux):
+Shortcuts use Cmd on macOS, Ctrl on Linux:
 
 | Keys | Action |
 |---|---|
@@ -331,242 +214,150 @@ Window shortcuts (Cmd on macOS, Ctrl on Linux):
 | V | Paste this machine's clipboard into the page |
 | X | Copy the selection here, then cut it in the page |
 | Shift+S | Save the newest download to this machine (it stays on the server too) |
-| D | Bookmark the page, or remove its bookmark (the ☆/★ before the address; clicking it does the same) |
+| D | Bookmark the page or remove its bookmark (same as clicking ☆/★) |
 | T | New tab, with the address ready to type |
 | W | Close the tab |
 | 1–8 / 9 | Show that tab / the last tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 
-The address bar takes an address or search terms. Text with a scheme (`https://`, `about:`), or
-whose host part is `localhost`, an IP address, has a port, or has a dot between labels
-(`example.com`, `node.js`) opens as an address; anything else, including text with spaces, is
-searched for on the daemon's `--search` page. A leading `?` always searches. The client decides
-which and sends only the action (NAV Go or NAV Search); the daemon builds the search address and
-checks it against the destination policy like any other.
+- **Address bar:** takes an address or search terms. Text with a scheme (`https://`, `about:`), or
+  whose host is `localhost`, an IP address, has a port, or has a dot between labels (`example.com`,
+  `node.js`) opens as an address. Anything else, including text with spaces, is searched on the
+  daemon's `--search` page. A leading `?` always searches.
+- **Suggestions:** while editing, matching bookmarks (★) and history appear below; Up/Down pick,
+  Enter or a click opens. An empty address lists bookmarks and recent pages.
+- **Tabs and toolbar:** click a tab to show it, × closes it, + opens one. The button after the
+  star reloads (↻), or stops (✕) while loading; a loading tab shows ◌.
+- **Status line:** drawn by the client, never by the page: `connected · host · engine · round
+  trip · title`. A failed navigation says why (`could not open the page:
+  net::ERR_NAME_NOT_RESOLVED`) and keeps the failed address in the bar.
+- **Disconnects:** the last frame stays under a "Disconnected" panel while the client retries (0.5 s
+  doubling to 5 s; Cmd+R retries now). Input is dropped, not queued, and nothing falls back to a
+  local browser. A bad token or BYE ends the client with exit status 1.
 
-While the address is being edited, matching bookmarks (★) and history appear under it; Up/Down
-pick one, Enter or a click opens it. An empty address lists bookmarks and recent pages.
+Every other key and chord goes to the page.
 
-Clicking a tab shows it, its × closes it, + opens a new one, and clicking the address bar edits it.
-The button after the star reloads (↻), or stops (✕) while the page loads; a loading tab shows ◌
-before its name. The status line is drawn by the client, never by the page: `connected · host ·
-engine · round trip · title`, the round trip measured by PING every 2 s. A navigation that fails
-says why (`could not open the page: net::ERR_NAME_NOT_RESOLVED`), with the address that failed
-kept in the bar rather than the engine's internal error page.
+## Tabs, sessions and downloads
 
-Every other key and chord goes to the page. Cmd is sent as the platform's shortcut key: Meta when
-Chromium runs on macOS, Ctrl elsewhere. On macOS the daemon also sends the editing command
-(select all, undo, word and line movement) that headless Chromium would otherwise take from the
-missing menu bar.
+- **Sessions:** the engine outlives client connections, so a reconnecting client finds the page as
+  it left it. The newest client wins; the one it replaces gets BYE and exits.
+- **Saved tabs:** open tabs are saved to a SQLite file (`--db`) and reopened in order on the next
+  start. The same file keeps history and bookmarks. The profile keeps cookies and logins.
+- **Limits:** at most `--max-tabs` tabs; extra tabs are refused and extra popups closed with a
+  notice. After `--idle-timeout` minutes with no client, live pages are freed (their addresses are
+  kept) and reopened on the next connect.
+- **Downloads:** off unless `--allow-downloads`. When on, files land and **stay on the server**;
+  nothing reaches the client until you press Shift+Cmd+S, which streams the newest one into
+  `~/Downloads` (or the client's `--downloads DIR`).
 
-### Security
+How the protocol, the daemon loop, tabs and downloads work in detail:
+[docs/architecture.md](docs/architecture.md). What each engine supports:
+[docs/engine-capabilities.md](docs/engine-capabilities.md).
 
-The daemon listens on loopback only; the network path is OpenSSH (over Tailscale), so
-authentication and encryption are OpenSSH's, and Offsite does no cryptography of its own. The
-token is a second, app-level check that keeps other local users out. Tokens are compared in
-constant time, connections that don't complete the handshake within 5 s are dropped, and oversized
-or malformed messages close the connection.
+## Privacy
 
-### Privacy: what the client machine knows
-
-Pages are fetched by the server. The client machine's network sees only the SSH connection to
-the server: no DNS lookups, no connections to sites, no cookies. The client receives screen frames
-and the current tab's URL and title (for the address bar and tab strip), and keeps them in memory
-only. It writes no history, cache or cookies: history, bookmarks and open tabs live in the
-server's database, and the client's log holds connection errors only. Neither side logs URLs or
-titles; the daemon logs tab and download numbers instead.
+Pages are fetched by the server. The client machine's network sees only the SSH connection: no DNS
+lookups, no connections to sites, no cookies. The client receives frames plus the current tab's URL
+and title, keeps them in memory only, and writes no history, cache or cookies. History, bookmarks
+and tabs live in the server's database. Neither side logs URLs or titles.
 
 Limits:
-- Whatever is on screen can be seen by anything that can see the screen or the client process:
-  screen recording, an MDM agent or device administrator, accessibility tools, swap or a memory
-  dump. Hiding activity from the machine's administrator is not a goal.
-- Clipboard copies, and downloads you explicitly save (Shift+Cmd+S), land on the client.
 
-### Destination policy
+- Anything that can see the screen or the client process can see the page: screen recording, an
+  MDM agent or device administrator, accessibility tools, swap or a memory dump. Hiding activity
+  from the machine's administrator is not a goal.
+- Clipboard copies, and downloads you explicitly save, land on the client.
 
-The browser runs on the server, so a page could otherwise reach the server's own services, its
-LAN, the tailnet, or a cloud metadata endpoint. Every request, including redirects, subresources
-and `fetch()`, is paused by CDP `Fetch` interception and checked; typed URLs are checked before
+## Security
+
+The daemon listens on loopback only; the network path is OpenSSH (over Tailscale), so
+authentication and encryption are OpenSSH's and Offsite does no cryptography of its own. The token
+is a second, app-level check that keeps other local users out. Tokens are compared in constant
+time, connections that don't finish the handshake within 5 s are dropped, and oversized or
+malformed messages close the connection. A non-loopback `--listen` is refused without
+`--allow-remote-listen`.
+
+## Destination policy
+
+The browser runs on the server, so a page could otherwise reach the server's own services, its LAN,
+the tailnet or a cloud metadata endpoint. Every request (redirects, subresources and `fetch()`
+included) is paused by CDP `Fetch` interception and checked; typed URLs are checked before
 navigating. Refused:
 
 - schemes other than http(s) and ws(s) (`file:`, `chrome:`, `javascript:`, `ftp:`); `about:blank`,
   `data:` and `blob:` are allowed
 - `localhost`, 127.0.0.0/8, `::1`, 0.0.0.0
-- 10/8, 172.16/12, 192.168/16, fc00::/7, IPv4-mapped forms of these
+- 10/8, 172.16/12, 192.168/16, fc00::/7, and IPv4-mapped forms of these
 - 169.254/16 (link-local and cloud metadata), fe80::/10
 - 100.64/10 and fd7a:115c:a1e0::/48 (Tailscale), `*.ts.net`
 - `*.local`, `*.internal`, `*.lan`, `*.home.arpa`, and single-label names like `router`
 
-A blocked page shows `blocked: …` in the status bar. `--allow-private` turns the address checks
-off, for local test fixtures. Hostnames are judged by name, not by the address they resolve to,
-so a public name that resolves to a private address (DNS rebinding) gets through. On a server
-that matters, also firewall private ranges for the daemon's user.
+A blocked page shows `blocked: …` in the status line. `--allow-private` turns the address checks off
+for local test pages.
 
-## Phase 1 results
+> [!NOTE]
+> Hostnames are judged by name, not by the address they resolve to, so a public name that resolves
+> to a private address (DNS rebinding) gets through. On a server where that matters, also firewall
+> private ranges for the daemon's user.
 
-Same machine and setup as Phase 0 below (Linux VM, loopback, Chrome for Testing 159 headless
-shell, 1280x800, quality 70, 1x render).
+## Requirements
 
-| Measure | Phase 1 | Phase 0 |
-|---|---|---|
-| Round trip through the daemon (ping) | p50 0.2 ms | p50 0.6 ms (daemon polled CDP for 0.5 ms each turn) |
-| Click to changed frame | p50 13.0 ms, p95 14.1 ms; 40/40 colour checks | p50 13.3 ms, p95 14.7 ms |
-| Keystroke to frame | p50 14.6 ms, p95 17.6 ms | p50 14.8 ms |
-| Sustained scroll | 59 fps, 76 Mbit/s | 59 fps, 76 Mbit/s |
-| Idle daemon CPU | about 0% (blocked in poll) | a 0.5 ms wait loop |
+- Blood 0.0.19 and Clang 20 or newer (Clang 17 fails: Blood's IR uses intrinsics without declaring
+  them). On macOS the build defaults to the Xcode clang; elsewhere set `BLOOD_CC`.
+- An engine on the server: `chrome-headless-shell` or `blood-browser`.
+- SSH from client to server (Remote Login on macOS), with keys.
+- On Linux, the window client also needs desktop headers and wgpu-native v29:
 
-**Adaptive quality, through a 10 Mbit/s userspace throttling proxy** (15 s of continuous
-scrolling): the send queue was busy 80–100% of each second, so quality stepped 70 → 55 → 40 → 25.
-Frames shrank from 155 KiB to 94 KiB on average and the frame rate rose from 7 fps (fixed quality)
-to 12 fps, ramp-up included. Clicks still answered in 18.7 ms p50. After three calm seconds
-quality climbs back 5 points at a time. Unthrottled loopback never lowered it.
+```sh
+sudo apt install libxkbcommon-dev libwayland-dev libxcb-randr0-dev libfontconfig-dev \
+                 libfreetype-dev libharfbuzz-dev libvulkan-dev mesa-vulkan-drivers
+# wgpu-native v29.0.1.1 (github.com/gfx-rs/wgpu-native): headers into /usr/local/include/webgpu,
+# libwgpu_native.so into /usr/local/lib, then `sudo ldconfig`.
+```
 
-**Retina.** With `--device-scale 2`, a client asking for scale 2 got 2400x1400 frames for a
-1200x700 viewport, and a scale-1 client got 1200x700 from the same render. Rendering at 2x costs
-this GPU-less VM half its throughput (click 28 ms, scroll 30 fps), so 2x is the default only on
-macOS, where Chromium renders on the GPU. Not yet measured on a Mac.
+Building:
 
-**Window input (X11 on Xvfb, driven by `xdotool`, checked through a test page that reports its
-own state):**
+```sh
+export BLOOD_CC=/path/to/clang-20
+make all           # both binaries + the unit tests (scripts/build.sh)
+make daemon        # only bin/offsited (all the server needs)
+make client        # only bin/offsite
+make test          # unit tests only
+make help          # every target: check, lint, app, install-daemon, uninstall-daemon, clean
+```
 
-| Check | Result |
-|---|---|
-| Typing `Hi you` | Field shows it; the page saw keydown for every key (`H,i, ,y,o,u`) |
-| Ctrl+A, then typing | Selected all, then replaced it |
-| Double-click a word | Selected `charlie`; page counted one dblclick |
-| Ctrl+C | `charlie` on the client's X clipboard |
-| Ctrl+V with `PASTED` on the client clipboard | Inserted at the caret |
-| Drag across text | Selected `alpha bravo` |
-| Ctrl+X | Selection on the client clipboard |
-| Arrow keys, Backspace, End, non-ASCII text | Arrive as key events |
-| Resize the window to 1000x700 | Page viewport became 1000x664 (window minus toolbar) |
-| Wrong token / no token / HTTP request to the port | Refused with a reason / clear error / dropped |
-| Second client connects | First gets BYE (`another client took over`), exits 1; page state kept |
-| Click a `target=_blank` link | Popup opens as a second tab and is shown |
-| Click a tab, Ctrl+2, Ctrl+Tab, Ctrl+Shift+Tab | The right tab shown each time (checked by page colour) |
-| Ctrl+T, type a URL, Enter | Third tab opens and loads it |
-| Ctrl+W, a tab's ×, `window.close()` in the last tab | Tab closes, neighbour shown; last close reopens the start page |
-| Click a link to a 3 MB file, then one with `download="../../evil.html"` | Both saved in the client's downloads folder; SHA-256 matches; second named `_.._evil.html` (before export became explicit) |
-| Same 3 MB link without `--allow-downloads` | Refused: nothing written on either side, `downloads are off` shown |
-| With `--allow-downloads`: click it, then Shift+Ctrl+S | File kept on the server as `big file.bin`, client folder empty until the shortcut; then saved, SHA-256 matches |
-| Links, a redirect, an `<img>` and a `fetch()` to loopback and 169.254.169.254 from a public-named page | All blocked by Fetch interception; `blocked: …` shown for navigations |
-| Three tabs, second shown, daemon stopped and started | Same three tabs in order, second shown; `sqlite3` reads the file, integrity `ok` |
-| `connect ssh:mini` with no local token (test sshd on :2222) | Token fetched over ssh, saved 0600; connected through `-L 127.0.0.1:<port>:127.0.0.1:7330` |
-| ssh tunnel killed under a running client | Reconnected within 1 s through a new tunnel |
-| `--listen 0.0.0.0:7330` | Refused without `--allow-remote-listen` |
-| Daemon killed and restarted under a running client | Client retries (0.5 s → 5 s), reconnects, resends viewport |
-| SIGTERM | Daemon exits, no Chromium processes left |
-| Type `hello world` in the address bar | Daemon's `--search` page opened with `q=hello%20world` |
-| Open a page that takes 6 s, click ✕ after 2 s | ◌ on the tab and ✕ in the toolbar while loading; stop leaves the previous page |
-| Type `nothing-here.invalid` | `could not open the page: net::ERR_NAME_NOT_RESOLVED`; the bar shows that address |
-| `--max-tabs 2`: open a second tab, then a third | Second opens; third refused with `tab limit reached (2)` |
-| Daemon stopped under a running client | Last frame veiled with `Disconnected from …`; reconnects when it is back |
-| `--idle-timeout 1`, client closed for 70 s, then reconnected | `freeing 2 tabs`; on connect both reopened and the shown one shown |
+`scripts/install-daemon.sh` (behind `make install-daemon`) installs a launchd agent
+(`~/Library/LaunchAgents/dev.offsite.offsited.plist`) on macOS or a systemd user unit on Linux.
+`--port` changes the port, `--print` shows the service file without installing, `--uninstall`
+removes it (keeping `~/.offsite`). Toolchain quirks on Linux: [docs/toolchain.md](docs/toolchain.md).
 
-## Phase 0 results
+## Troubleshooting
 
-The original spike, kept for reference. Measured on a Linux x86-64 VM (8 cores), with daemon, Chromium and client all on one host
-(loopback), Chrome for Testing 159 headless shell, 1280x800, JPEG quality 70.
+- **Something on the server:** `offsited doctor`, `offsited status`, `offsited logs -f`.
+- **"offsited refused the connection: bad token":** after `offsited token rotate`, `ssh:HOST`
+  clients fetch the new token on their own; otherwise copy `~/.offsite/token` again.
+- **"cannot reach offsited":** check that `ssh mini true` works without a prompt and the daemon is
+  running.
+- **"native window host unavailable" on Linux:** the desktop headers or wgpu-native are missing
+  (see [Requirements](#requirements)).
+- **A page on your local network is blocked:** by design; see
+  [Destination policy](#destination-policy).
 
-| Measure | Result |
-|---|---|
-| Round trip through the daemon (ping) | p50 0.6 ms, p95 0.7 ms |
-| Click to changed frame, end to end | p50 13.3 ms, p95 14.7 ms; 40/40 frames showed the expected colour (decoded and checked) |
-| ...of which inside Chromium (input dispatched to frame) | p50 12.9 ms, p95 14.2 ms |
-| Keystroke to frame | p50 14.8 ms, p95 15.6 ms |
-| Sustained scroll | 59 fps, 76 Mbit/s, 156 KiB per frame |
-| Real sites (example.com, Wikipedia, Hacker News, GitHub, BBC News) | All rendered correctly (frames inspected) |
-
-JPEG quality against scroll bandwidth (still 59 fps; click latency barely changes):
-
-| Quality | Mbit/s | KiB per frame |
-|---|---|---|
-| 30 | 45 | 91 |
-| 50 | 59 | 120 |
-| 70 | 76 | 156 |
-| 90 | 123 | 251 |
-
-Text stays readable at quality 30.
-
-### What this says
-
-1. **Latency is fine.** Chromium's own render-and-encode time (about 13 ms) accounts for nearly
-   all of it. Over Tailscale, add the network round trip. LAN or Wi-Fi should stay under one 60 Hz
-   frame plus RTT.
-2. **Bandwidth is the real problem.** CDP screencast sends a full JPEG for every changed frame.
-   Scrolling at 60 fps needs 45–120 Mbit/s. That's fine on a home LAN, too much away from home.
-   Phase 1 should cap fps when bandwidth is short, send only damaged regions, or move to a video
-   codec (H.264/VP9).
-3. **Blood held up.** WebSocket (`pkg/http`), process spawning, sockets, base64, JSON and JPEG
-   decoding (`pkg/image`) all worked without workarounds in the Blood code itself.
-4. **The Blood native UI works on Linux.** See "Native window" below. macOS is still untested, and
-   so are IME composition, trackpad momentum scrolling and focus handling, none of which Xvfb can
-   produce.
-
-### Native window (Linux, X11 on Xvfb, lavapipe CPU Vulkan)
-
-`offsite connect` opened a real X11 window. Driven with `xdotool` and checked by screenshot:
-
-| Check | Result |
-|---|---|
-| Live frames, toolbar, URL and fps readout | Works; Wikipedia renders at full resolution |
-| Address bar (Ctrl+L, type, Enter) | Works |
-| Clicking a page button 3 times | Page counted 3 |
-| Typing `hello wörld`, then Backspace, Enter | Field shows `hello wörl`; Backspace and Enter arrive as key events |
-| Mouse wheel | Page scrolled (`scrollY` 144) |
-| Client time per frame | JPEG decode 1.5–2.2 ms (Blood `pkg/image`), upload 0.4 ms, draw 6–7 ms (CPU Vulkan; a GPU will be faster) |
-| Client frame rate on an animating page | 58 fps after a one-second warm-up (the first second is about 15–20 fps) |
-
-The test found and fixed three bugs: frames decoded at 1/8 size (`jpeg_decode` scale is in eighths),
-Space was dropped (hosts send it as a named key, not text), and Ctrl+L appended to the old URL
-instead of replacing it.
-
-### Limits of these numbers
-
-- Loopback only. No real network latency, loss or Wi-Fi jitter.
-- "Click to changed frame" is measured to the first frame after input. On a page that animates on
-  its own, that frame might not be the response. The click test uses a static page and checks the
-  pixel, so it is exact; the typing test is not checked by pixel.
-- In the site table, "first frame" can be a repaint of the previous page. Pages that keep
-  animating (Wikipedia, GitHub) never go quiet, so "settled" hits the 20 s cap.
-- One VM, one run. Nothing was measured on a Mac.
-
-## Known gaps
+## Limitations
 
 - **No audio.** Screencast has no sound.
-- **Bandwidth.** Adaptive quality helps, but CDP screencast still sends a full JPEG per changed
-  frame. Scrolling needs roughly 10–20 Mbit/s even at quality 25. Damage regions or a video codec
-  remain the real fix.
-- **Kernel buffering.** The send queue only sees backpressure once the kernel's socket buffers are
-  full, so quality reacts a second or two late and a burst of frames can queue behind input on a
-  slow link. TCP_NODELAY is not set either (Blood's std has no `setsockopt`); small input messages
-  could wait on Nagle over a real network.
-- **Not tested on macOS.** Retina, the macOS editing commands, trackpad momentum and IME
-  composition are written but unverified; Xvfb can't produce them. Typing uses a US key layout
-  for DOM `code`s.
-- **Linux hosts send printable keys as text only**, so the client synthesizes keydown/keyup for
-  them; key repeat therefore shows as repeated presses.
-- **Titles are polled** once a second, because headless Chromium does not report script title
-  changes.
-- **Connect is blocking.** Reaching a host that drops packets (rather than refusing) blocks the
-  window until the OS connect timeout.
-- **Tab history is not saved.** A restored tab reloads its URL; its back/forward list starts empty.
+- **Bandwidth.** CDP screencast sends a full JPEG per changed frame. Adaptive quality helps, but
+  scrolling still needs roughly 10–20 Mbit/s at quality 25. Damage regions or a video codec are the
+  real fix. Measurements: [docs/results.md](docs/results.md).
+- **Kernel buffering.** The send queue sees backpressure only once the kernel's socket buffers fill,
+  so quality reacts a second or two late. TCP_NODELAY is not set (Blood's std has no `setsockopt`).
+- **Not tested on macOS.** Retina, the macOS editing commands, trackpad momentum and IME composition
+  are written but unverified. Typing uses a US key layout for DOM `code`s.
+- **Linux hosts send printable keys as text only**, so key repeat shows as repeated presses.
+- **Titles are polled** once a second; headless Chromium does not report script title changes.
+- **Connect is blocking.** A host that drops packets blocks the window until the OS connect timeout.
+- **Tab history is not saved.** A restored tab reloads its URL with an empty back/forward list.
 
-## Toolchain notes (Blood 0.0.19 on Linux)
+## License
 
-- **Clang:** needs 20 or newer, as above.
-- **Native tests don't link:** `blood test` with the native engine fails with a thread-local
-  symbol mismatch against the precompiled std archive (`__blood_arena_base`). `--engine vm` works,
-  and `blood build` works.
-- **Header sandbox:** C dependencies (`pkg/ui`) refuse headers outside system paths, including a
-  clang resource directory under `$HOME`.
-- **Linux window host:** `pkg/ui` needs the desktop headers and wgpu-native listed under Build.
-  Without them `offsite connect` exits with "native window host unavailable", even for an
-  offscreen (Headless) surface.
-- **Inline-asm clash:** Blood compiles all C with `-fno-gnu-inline-asm`, but once the desktop headers
-  exist, `pkg/ui`'s Linux host records its link libraries with inline asm (`UI_LINUX_DEP_LIB`), so
-  the build fails. Local workaround: a `BLOOD_CC` wrapper that drops that one flag for `pkg/ui`'s
-  `linux/*.c` only (`~/.local/llvm20/clang-blood-ui` on the test machine). This is a Blood 0.0.19
-  bug to report upstream, not something to ship.
-- **Chromium sandbox:** in containers, Chromium's sandbox needs user namespaces. `--no-sandbox` is
-  opt-in for that case only; never use it on the Mac.
+MIT. See `LICENSE`.
