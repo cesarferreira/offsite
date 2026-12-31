@@ -1,0 +1,20 @@
+namespace offsite
+
+const STATUS: str = r#"{"Self":{"HostName":"macbook","DNSName":"macbook.tail1234.ts.net.","TailscaleIPs":["100.101.1.2","fd7a:115c:a1e0::1"],"Online":true},"Peer":{"nodekey:aa":{"HostName":"Mac-Mini","DNSName":"mac-mini.tail1234.ts.net.","TailscaleIPs":["fd7a:115c:a1e0::2","100.88.7.6"],"Online":true},"nodekey:bb":{"HostName":"pixel","DNSName":"pixel-7.tail1234.ts.net.","TailscaleIPs":["100.70.0.9"],"Online":false}}}"#
+
+test "reads peers from tailscale status, skipping this machine" {
+    let peers: Vec<Peer> = parse_peers(STATUS)
+    assert peers.len() == 2
+    assert peers[0] == Peer { name: "Mac-Mini", dns: "mac-mini.tail1234.ts.net", ip: "100.88.7.6", online: true }
+    assert !peers[1].online
+}
+
+test "finds a peer by machine name, MagicDNS name or address" {
+    let peers: Vec<Peer> = parse_peers(STATUS)
+    assert (find_peer(peers, "mac-mini") ?? Peer { name: "", dns: "", ip: "", online: false }).ip == "100.88.7.6"
+    assert find_peer(peers, "MAC-MINI.tail1234.ts.net") is .Some(_)
+    assert (find_peer(peers, "pixel-7") ?? Peer { name: "", dns: "", ip: "", online: false }).name == "pixel"
+    assert find_peer(peers, "100.70.0.9") is .Some(_)
+    assert find_peer(peers, "macbook") is .None
+    assert parse_peers("not json").is_empty()
+}

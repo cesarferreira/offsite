@@ -11,7 +11,7 @@ pub enum Setting { Switch, Value, List }
 
 pub fn setting_kind(key: str) -> Option<Setting> {
     match key {
-        "no-sandbox" | "no-adapt" | "allow-remote-listen" | "fresh" | "allow-downloads" | "allow-private" => .Some(Setting.Switch),
+        "no-sandbox" | "no-adapt" | "allow-remote-listen" | "fresh" | "allow-downloads" | "allow-private" | "tailscale" => .Some(Setting.Switch),
         "listen" | "chrome" | "engine" | "blood-browser" | "engine-port" | "frames" | "profile" | "token-file" | "db"
             | "downloads" | "url" | "quality" | "device-scale" | "size" | "search" | "max-tabs" | "idle-timeout" | "log" | "pid-file" => .Some(Setting.Value),
         "engine-arg" => .Some(Setting.List),
@@ -118,6 +118,12 @@ pub fn running_listen(pid_file: str, fallback: str) -> str needs { std.sys.Fs } 
     let text: str = std.sys.Fs.read_text(pid_file) catch { _ => return fallback.clone() }
     let second: str = (text.lines().get_cloned(1) ?? "").trim()
     if second == "" { fallback.clone() } else { second }
+}
+
+/// Whether the running daemon (per its pid file) also listens on Tailscale.
+pub fn running_tailscale(pid_file: str) -> bool needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(pid_file) catch { _ => return false }
+    (text.lines().get_cloned(2) ?? "").trim() == "tailscale"
 }
 
 /// Whether process `pid` exists (`kill -0`; std has no signal-by-pid call).
@@ -247,6 +253,10 @@ pub fn cmd_status(cfg: Config, home: str) -> u8 needs { std.sys.Host } {
         say("offsited is not running")
     }
     say("  listen:  $listen")
+    if cfg.tailscale || (pid != 0 && running_tailscale(cfg.pid_file)) {
+        let ip: str = tailnet_ipv4()
+        say("  tailnet: ${if ip == "" { "waiting for Tailscale (not up, or not logged in)" } else { "$ip:${listen_port_of(listen)}" }}")
+    }
     say("  engine:  ${engine_name(cfg.engine)} (${engine_binary(cfg)})")
     say("  config:  ${if cfg.config_file == "" { "none (flags and defaults)" } else { cfg.config_file.clone() }}")
     say("  log:     ${cfg.log_file}")
@@ -376,9 +386,21 @@ pub fn cmd_doctor(cfg: Config, home: str) -> u8 needs { std.sys.Host } {
     let fails: u64 = 0
     report(mut fails, .Ok, "config: ${if cfg.config_file == "" { "none (flags and defaults)" } else { cfg.config_file.clone() }}")
     if cfg.listen.starts_with("127.") {
-        report(mut fails, .Ok, "listens on loopback (${cfg.listen}); clients come in through ssh")
+        report(mut fails, .Ok, "listens on loopback (${cfg.listen})${if cfg.tailscale { "" } else { "; clients come in through ssh" }}")
     } else {
         report(mut fails, if cfg.allow_remote_listen { .Warn } else { .Fail }, "listens on ${cfg.listen}, not loopback")
+    }
+    if cfg.tailscale {
+        let prog: str = tailscale_program()
+        let ip: str = if prog == "" { "" } else { tailnet_ipv4() }
+        if prog == "" {
+            report(mut fails, .Fail, "--tailscale: the tailscale command was not found (install Tailscale, or set OFFSITE_TAILSCALE)")
+        } else if ip == "" {
+            report(mut fails, .Warn, "--tailscale: no Tailscale address yet (is Tailscale up and logged in?); the daemon keeps looking")
+        } else {
+            let owner: str = owner_of(ip)
+            report(mut fails, .Ok, "listens on Tailscale too ($ip); ${if owner == "" { "whois gave no owner, so every device must pair" } else { "devices of $owner get in by themselves, others pair (offsited pair)" }}")
+        }
     }
     let found: str = find_program(engine_binary(cfg), std.sys.Env.var("PATH") ?? "")
     if found == "" {
@@ -424,4 +446,49 @@ pub fn cmd_doctor(cfg: Config, home: str) -> u8 needs { std.sys.Host } {
     report(mut fails, .Ok, "downloads ${if cfg.allow_downloads { "on (kept on the server until exported)" } else { "off" }}")
     report(mut fails, if cfg.allow_private { .Warn } else { .Ok }, "private destinations ${if cfg.allow_private { "allowed (--allow-private: test pages only)" } else { "blocked" }}")
     if fails == 0 { 0 } else { 1 }
+}
+
+/// Where `offsited pair` leaves its one-time code: next to the token.
+pub fn pair_path(token_file: str) -> str {
+    std.path.join(std.path.parent(token_file) ?? ".", "pair")
+}
+
+/// `pair`: prints a six-digit code that lets one device in, once, within five minutes. The daemon
+/// reads it when a device sends PAIR, and removes it after the first try, right or wrong.
+pub fn cmd_pair(cfg: Config) -> u8 needs { std.sys.Host } {
+    let path: str = pair_path(cfg.token_file)
+    let code: str = ""
+    let ok: bool = try {
+        code = new_pair_code()?
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let tmp: str = "$path.new"
+        if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove(tmp)? }
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384)?
+        let record: str = pair_record(code, std.time.wall_ns().cast_unsigned() + PAIR_TTL_NS)
+        let wrote: bool = try { std.sys.Fs.write_all(fd, std.bytes.of_str(record).view_of())?; true } catch { _ => false }
+        std.sys.Fs.close(move fd)?
+        if wrote { std.sys.Fs.rename(tmp, path)? }
+        wrote
+    } catch {
+        _ => false,
+    }
+    if !ok {
+        say("could not write a pairing code to $path")
+        return 1
+    }
+    // The code alone on stdout (for scripts); the explanation on stderr.
+    std.sys.Stdio.write_out(std.bytes.of_str("$code\n").view_of()) catch { _ => {} }
+    std.sys.Stdio.eprintln("pairing code $code: valid for 5 minutes, one try.")
+    std.sys.Stdio.eprintln("on the other device run:  offsite pair <this machine's Tailscale name> $code")
+    let pid: u64 = running_pid(cfg.pid_file)
+    if !cfg.tailscale && !(pid != 0 && running_tailscale(cfg.pid_file)) {
+        std.sys.Stdio.eprintln("note: offsited is not listening on Tailscale; start it with --tailscale (or \"tailscale\": true in the config).")
+    }
+    0
+}
+
+/// The port of a HOST:PORT address ("7330" when it has none).
+fn listen_port_of(listen: str) -> str {
+    let colon: u64 = listen.find(":") ?? listen.len()
+    if colon < listen.len() { listen[colon + 1..listen.len()].clone() } else { "7330" }
 }

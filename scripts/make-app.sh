@@ -1,7 +1,7 @@
 #!/bin/sh
 # Wraps bin/offsite into Offsite.app (macOS), so the client opens from Finder or the Dock.
 #
-#   scripts/make-app.sh [--out DIR] [--addr ssh:HOST]
+#   scripts/make-app.sh [--out DIR] [--addr HOST]   (a Tailscale name, IP:PORT or ssh:HOST)
 #
 # The app runs `offsite connect` with no address, so it uses ~/.offsite/address; --addr
 # writes that file. Build first: scripts/build.sh client. On macOS the bundle is signed ad hoc so

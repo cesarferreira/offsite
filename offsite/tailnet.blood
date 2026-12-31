@@ -1,0 +1,161 @@
+namespace offsite
+
+// Finding the daemon on the tailnet. `offsite mac-mini` looks the name up in `tailscale status`
+// and connects straight to that device's Tailscale address, where offsited listens when started
+// with --tailscale. WireGuard encrypts the link; the daemon lets in devices of its own Tailscale
+// user by themselves and others once paired (`offsite pair HOST CODE`).
+
+const TAILSCALE_APP: str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+pub const DEFAULT_PORT: u64 = 7330
+
+/// One device on the tailnet, as `tailscale status --json` lists it.
+@derive(Eq, Show)
+pub struct Peer {
+    /// Its machine name (`HostName`) and MagicDNS name without the trailing dot.
+    pub name: str,
+    pub dns: str,
+    /// Its Tailscale IPv4 address ("" when it has none).
+    pub ip: str,
+    pub online: bool,
+}
+
+/// Where `connect` goes, worked out from what was typed.
+pub struct Target {
+    /// HOST:PORT to connect to directly ("" when tunnelling).
+    pub addr: str = "",
+    /// SSH host to tunnel through ("" when direct).
+    pub ssh: str = "",
+    /// The name the status line shows.
+    pub label: str = "",
+    /// Reached over Tailscale: the daemon may hand us the token, so none is needed up front.
+    pub tailnet: bool = false,
+}
+
+pub fn tailscale_program() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("OFFSITE_TAILSCALE") is .Some(p) {
+        if p.trim() != "" { return p.trim() }
+    }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if dir == "" { continue }
+        let p: str = std.path.join(dir, "tailscale")
+        if std.sys.Fs.exists(p) catch { _ => false } { return p }
+    }
+    if std.sys.Fs.exists(TAILSCALE_APP) catch { _ => false } { return TAILSCALE_APP }
+    ""
+}
+
+/// The devices on this machine's tailnet (not this one). Empty when Tailscale is missing or down.
+pub fn tailnet_peers() -> Vec<Peer> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let prog: str = tailscale_program()
+    if prog == "" { return [] }
+    let cmd: std.sys.Command = std.sys.command(prog)
+    cmd.args = ["status", "--json"]
+    cmd.stderr = .Null
+    cmd.timeout_ns = 5_000_000_000
+    let out: std.sys.Output = std.sys.Process.run(cmd) catch { _ => return [] }
+    parse_peers(out.stdout)
+}
+
+/// The `Peer` map of `tailscale status --json`.
+pub fn parse_peers(json: str) -> Vec<Peer> {
+    let raw: Vec<u8> = std.bytes.of_str(json)
+    let top: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    let found: Vec<Peer> = []
+    let _ = try {
+        let .Some(map) = top.opt_field("Peer")? else { return found }
+        let m: std.json.Cursor = map
+        loop {
+            let .Some(f) = m.next_field()? else { break }
+            let v: std.json.Cursor = f.value
+            let ip: str = ""
+            if v.opt_field("TailscaleIPs")? is .Some(ips) {
+                let it: std.json.Cursor = ips
+                loop {
+                    let .Some(e) = it.next_elem()? else { break }
+                    let a: str = e.as_str()?
+                    if ip == "" && a.contains(".") { ip = a }
+                }
+            }
+            let dns: str = v.opt_str("DNSName")? ?? ""
+            if dns.ends_with(".") { dns = dns[0..dns.len() - 1].clone() }
+            found.push(Peer { name: v.opt_str("HostName")? ?? "", dns, ip, online: v.opt_bool("Online")? ?? false })
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    found
+}
+
+/// The peer `host` names: its machine name or MagicDNS name (full or first label, any case), or
+/// its Tailscale address.
+pub fn find_peer(peers: Vec<Peer>, host: str) -> Option<Peer> {
+    let h: str = ascii_lower(host.trim())
+    for p in peers {
+        let dot: u64 = p.dns.find(".") ?? p.dns.len()
+        let first: str = p.dns[0..dot].clone()
+        if ascii_lower(p.name) == h || ascii_lower(p.dns) == h || ascii_lower(first) == h || p.ip == h { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Whether `s` is a dotted IPv4 address.
+fn is_ipv4(s: str) -> bool {
+    try { let _ = std.sys.Ipv4Addr.parse(s.clone())?; true } catch { std.Malformed { .. } => false }
+}
+
+/// Works out where an address goes: `ssh:HOST` tunnels; `IP:PORT` connects directly; a name (with
+/// an optional `:PORT`) is looked up on the tailnet, and a name Tailscale does not know falls back
+/// to `ssh:NAME`.
+pub fn resolve_target(addr: str) -> Target needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { LinkError } {
+    if addr.starts_with("ssh:") {
+        let h: str = addr[4..addr.len()].trim()
+        return Target { ssh: h.clone(), label: h }
+    }
+    let colon: u64 = addr.find(":") ?? addr.len()
+    let host: str = addr[0..colon].clone()
+    let port_given: bool = colon < addr.len()
+    let port: u64 = if port_given {
+        std.num.parse_u64(addr[colon + 1..addr.len()].clone()) catch { _ => fail LinkError { why: "bad port in $addr", fatal: true } }
+    } else { DEFAULT_PORT }
+    if is_ipv4(host) { return Target { addr: "$host:$port", label: host.clone(), tailnet: !host.starts_with("127.") } }
+    match find_peer(tailnet_peers(), host) {
+        .Some(p) => {
+            if p.ip == "" { fail LinkError { why: "$host has no Tailscale IPv4 address", fatal: true } }
+            if !p.online { std.sys.Stdio.eprintln("offsite: Tailscale says $host is offline; trying anyway") }
+            Target { addr: "${p.ip}:$port", label: host.clone(), tailnet: true }
+        },
+        .None => {
+            if port_given { fail LinkError { why: "$host is not a device on your tailnet (is Tailscale running here?)", fatal: true } }
+            std.sys.Stdio.eprintln("offsite: $host is not on your tailnet; trying ssh:$host")
+            Target { ssh: host.clone(), label: host.clone() }
+        },
+    }
+}
+
+/// The online tailnet devices with something accepting connections on the daemon's port.
+pub fn discover() -> Vec<Peer> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
+    let found: Vec<Peer> = []
+    for p in tailnet_peers() {
+        if !p.online || p.ip == "" { continue }
+        let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(p.ip.clone()) catch { _ => continue }
+        let sa: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip, port: DEFAULT_PORT.to_u16() }
+        let fd: std.os.Fd = std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 1, nsec: 0 })) catch { _ => continue }
+        std.sys.Net.close_quiet(move fd)
+        found.push(p.clone())
+    }
+    found
+}
+
+/// Writes the token the daemon handed over, replacing any old one, readable only by us.
+pub fn save_token(path: str, token: str) needs { std.sys.Fs } fails { LinkError } {
+    let ok: bool = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let tmp: str = "$path.new"
+        if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove(tmp)? }
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384)?
+        let wrote: bool = try { std.sys.Fs.write_all(fd, std.bytes.of_str("${token.trim()}\n").view_of())?; true } catch { _ => false }
+        std.sys.Fs.close(move fd)?
+        if wrote { std.sys.Fs.rename(tmp, path)? }
+        wrote
+    } catch { _ => false }
+    if !ok { fail LinkError { why: "could not save the token to $path", fatal: true } }
+}

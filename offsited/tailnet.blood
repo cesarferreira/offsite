@@ -1,0 +1,108 @@
+namespace offsited
+
+// Tailscale direct connections (`--tailscale`). Besides loopback, the daemon listens on this
+// machine's Tailscale IPv4 address, where WireGuard already encrypts the link and only devices on
+// the tailnet can reach it. It never listens on a plain LAN address: Offsite has no encryption of
+// its own. A device on that address is let in without a token when Tailscale says it belongs to
+// the same user as this machine (`tailscale whois`); any other device pairs once with a code from
+// `offsited pair`.
+
+/// The macOS app's command-line tool, used when `tailscale` is not on PATH.
+const TAILSCALE_APP: str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+
+/// How long a pairing code from `offsited pair` stays valid.
+pub const PAIR_TTL_NS: u64 = 5 * 60 * 1_000_000_000
+
+/// The `tailscale` program: `$OFFSITE_TAILSCALE`, else `tailscale` on PATH, else the macOS app's
+/// ("" when none is found).
+pub fn tailscale_program() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("OFFSITE_TAILSCALE") is .Some(p) {
+        if p.trim() != "" { return p.trim() }
+    }
+    let found: str = find_program("tailscale", std.sys.Env.var("PATH") ?? "")
+    if found != "" { return found }
+    if std.sys.Fs.exists(TAILSCALE_APP) catch { _ => false } { return TAILSCALE_APP }
+    ""
+}
+
+/// Runs `tailscale ARGS...` and returns its output ("" when it is missing or fails).
+fn tailscale(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let prog: str = tailscale_program()
+    if prog == "" { return "" }
+    let cmd: std.sys.Command = std.sys.command(prog)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 5_000_000_000
+    let out: std.sys.Output = std.sys.Process.run(cmd) catch { _ => return "" }
+    out.stdout.clone()
+}
+
+/// Whether `ip` (dotted IPv4) is in Tailscale's range, 100.64.0.0/10.
+pub fn in_tailnet_range(ip: str) -> bool {
+    let parts: Vec<str> = ip.split(".")
+    if parts.len() != 4 { return false }
+    let a: u64 = std.num.parse_u64(parts[0]) catch { _ => return false }
+    let b: u64 = std.num.parse_u64(parts[1]) catch { _ => return false }
+    a == 100 && b >= 64 && b <= 127
+}
+
+/// This machine's Tailscale IPv4 address, or "" while Tailscale is not up. Only an address in
+/// 100.64.0.0/10 counts, unless `OFFSITED_TEST_TAILNET=1` (tests on machines without Tailscale).
+pub fn tailnet_ipv4() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let first: str = tailscale(["ip", "-4"]).lines().get_cloned(0) ?? ""
+    let ip: str = first.trim()
+    if ip == "" { return "" }
+    let testing: bool = std.sys.Env.var("OFFSITED_TEST_TAILNET") is .Some(v) && v == "1"
+    if !in_tailnet_range(ip) && !testing { return "" }
+    ip
+}
+
+/// The Tailscale login that owns the device at `ip` ("" when Tailscale cannot say).
+pub fn owner_of(ip: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: str = tailscale(["whois", "--json", ip.clone()])
+    if out.trim() == "" { return "" }
+    whois_login(out)
+}
+
+/// `UserProfile.LoginName` from `tailscale whois --json` output ("" when absent).
+pub fn whois_login(json: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(json)
+    let c: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    let got: Option<str> = try {
+        match c.opt_field("UserProfile")? {
+            .Some(p) => p.opt_str("LoginName")?,
+            .None => .None,
+        }
+    } catch { std.json.Bad { .. } => .None }
+    got ?? ""
+}
+
+/// Dotted form of an IPv4 address in host byte order (as `std.os.peer_addr` returns it).
+pub fn dotted(ip: u32) -> str {
+    "${(ip >> 24) & 255}.${(ip >> 16) & 255}.${(ip >> 8) & 255}.${ip & 255}"
+}
+
+/// A pairing code file's contents: the code and when it expires (wall-clock ns).
+pub fn pair_record(code: str, expires_ns: u64) -> str {
+    "$code $expires_ns\n"
+}
+
+/// Whether `got` matches the pairing code in `record` before it expires at `now_ns`.
+pub fn pair_matches(record: str, got: str, now_ns: u64) -> bool {
+    let parts: Vec<str> = record.trim().split(" ")
+    if parts.len() != 2 { return false }
+    let expires: u64 = std.num.parse_u64(parts[1]) catch { _ => return false }
+    if now_ns > expires { return false }
+    parts[0] != "" && proto.token_matches(parts[0], got.trim())
+}
+
+/// A fresh six-digit pairing code.
+pub fn new_pair_code() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let b: Vec<u8> = std.sys.Random.bytes(4)?
+    let n: u64 = (b[0].to_u64() | (b[1].to_u64() << 8) | (b[2].to_u64() << 16) | (b[3].to_u64() << 24)) % 1_000_000
+    let s: str = "$n"
+    loop {
+        if s.len() >= 6 { break }
+        s = "0$s"
+    }
+    s
+}

@@ -1,6 +1,6 @@
 namespace offsite
 
-const USAGE: str = "usage:\n  offsite connect [ssh:HOST | HOST:PORT] [--token-file PATH] [--downloads DIR] [--screenshot PNG]   open the browser window\n  offsite probe [--addr HOST:PORT] [--token-file PATH] [--out DIR] [--clicks N] [--scroll-secs N] [SITE...]   measure latency and fps\n\nssh:HOST tunnels through `ssh HOST` to the daemon on its loopback port 7330 (keys and the host key must already be set up);\nthe token is fetched over that ssh link on first use. HOST:PORT connects directly (same machine only).\nWithout an address, connect uses $$OFFSITE_ADDR, else the first line of ~/.offsite/address.\nThe token is $$OFFSITE_TOKEN, else the file (default ~/.offsite/token) copied from the daemon.\n"
+const USAGE: str = "usage:\n  offsite [HOST]                 open the browser window on HOST's offsited\n  offsite connect [HOST] [--token-file PATH] [--downloads DIR] [--screenshot PNG]\n  offsite pair HOST CODE         let this device in with a code from `offsited pair` on HOST\n  offsite probe [--addr HOST:PORT] [--token-file PATH] [--out DIR] [--clicks N] [--scroll-secs N] [SITE...]   measure latency and fps\n\nHOST is a device on your tailnet (its machine or MagicDNS name, e.g. mac-mini), reached directly\nwhen offsited runs with --tailscale; a name Tailscale does not know is tried as ssh:HOST. Forms:\n  mac-mini          Tailscale name (port 7330), else ssh:mac-mini\n  NAME:PORT, IP:PORT  directly\n  ssh:HOST          through an ssh tunnel to the daemon's loopback port (token fetched over ssh)\nWithout HOST: $$OFFSITE_ADDR, else ~/.offsite/address, else the one tailnet device running offsited.\nThe token is $$OFFSITE_TOKEN, else ~/.offsite/token; over Tailscale a device of the server's own\nTailscale user gets it handed over, and any other device pairs once.\n"
 
 pub fn parse_window_args(args: Vec<str>, home: str) -> WindowConfig fails { LinkError } {
     let c: WindowConfig = WindowConfig { addr: "", token_file: std.path.join(home, ".offsite/token"), download_dir: std.path.join(home, "Downloads") }
@@ -55,28 +55,87 @@ fn default_addr(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
     first.trim()
 }
 
+/// `pair HOST CODE`: presents a code from `offsited pair` and keeps the token the daemon hands
+/// back, so this device connects from then on.
+fn pair(host: str, code: str, home: str) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { LinkError } {
+    let t: Target = resolve_target(host)?
+    if t.addr == "" { fail LinkError { why: "$host is not on your tailnet: pairing needs offsited --tailscale on a tailnet device (over ssh the token is fetched by itself)", fatal: true } }
+    let (l, welcome) = Link.open(t.addr, proto.ClientMsg.Pair { version: proto.VERSION, code: code.trim() })?
+    l.close()
+    if welcome.token == "" { fail LinkError { why: "offsited accepted the code but sent no token", fatal: true } }
+    let path: str = std.path.join(home, ".offsite/token")
+    save_token(path, welcome.token)?
+    remember_address(home, host)
+    "paired with $host; token saved to $path. Open it with: offsite $host"
+}
+
+/// Saves `host` as the default address when none is saved yet, so `offsite` and the app find it.
+fn remember_address(home: str, host: str) needs { std.sys.Fs } {
+    let path: str = std.path.join(home, ".offsite/address")
+    if std.sys.Fs.exists(path) catch { _ => true } { return }
+    let _ = try {
+        std.sys.Fs.make_dir_all(std.path.join(home, ".offsite"))?
+        std.sys.write_text(path, "$host\n")?
+        true
+    } catch { _ => false }
+}
+
+/// No address anywhere: the one tailnet device answering on the daemon's port.
+fn discovered(home: str) -> str
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { LinkError } {
+    if tailscale_program() == "" { fail LinkError { why: "no daemon address: pass HOST (e.g. offsite mac-mini), or install Tailscale so offsite can find it", fatal: true } }
+    std.sys.Stdio.eprintln("offsite: looking for offsited on your tailnet...")
+    let found: Vec<Peer> = discover()
+    if found.is_empty() { fail LinkError { why: "found no device on your tailnet running offsited --tailscale; pass HOST (e.g. offsite mac-mini or ssh:mac-mini)", fatal: true } }
+    if found.len() > 1 {
+        let names: Vec<str> = []
+        for p in found { names.push(p.name.clone()) }
+        fail LinkError { why: "several devices run offsited (${std.text.join(names, ", ")}): pass one, e.g. offsite ${names[0]}", fatal: true }
+    }
+    let name: str = found[0].name.clone()
+    std.sys.Stdio.eprintln("offsite: found offsited on $name (saved as the default in ~/.offsite/address)")
+    remember_address(home, name)
+    name
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let args: Vec<str> = std.os.args()
-        if args.is_empty() || (args[0] != "probe" && args[0] != "connect") {
+        let command: str = if args.is_empty() { "connect" } else { args[0].clone() }
+        if command == "help" || command == "--help" || command == "-h" {
             std.sys.Stdio.eprintln(USAGE)
-            return 2
+            return 0
         }
+        // `offsite mac-mini` and a bare `offsite` mean `offsite connect ...`.
+        if command != "probe" && command != "connect" && command != "pair" {
+            let rest: Vec<str> = ["connect"]
+            for a in args { rest.push(a.clone()) }
+            args = rest
+            command = "connect"
+        }
+        if args.is_empty() { args = ["connect"] }
         let home: str = std.os.env("HOME") ?? "."
         let msg: str = try {
-            if args[0] == "connect" {
+            if command == "connect" {
                 let cfg: WindowConfig = parse_window_args(args, home)?
                 if cfg.addr == "" { cfg.addr = default_addr(home) }
-                if cfg.addr == "" {
-                    std.sys.Stdio.eprintln("offsite: no daemon address: pass ssh:HOST, set $$OFFSITE_ADDR, or write it to ~/.offsite/address\n$USAGE")
-                    return 2
-                }
-                if cfg.addr.starts_with("ssh:") {
-                    cfg.ssh = cfg.addr[4..cfg.addr.len()].trim()
-                    cfg.addr = ""
-                }
+                if cfg.addr == "" { cfg.addr = discovered(home)? }
+                let t: Target = resolve_target(cfg.addr)?
+                cfg.addr = t.addr
+                cfg.ssh = t.ssh
+                cfg.label = t.label
+                cfg.tailnet = t.tailnet
                 let status: u8 = run_window(cfg)?
                 if status != 0 { return status }
+            } else if command == "pair" {
+                if args.len() != 3 {
+                    std.sys.Stdio.eprintln("usage: offsite pair HOST CODE   (CODE from `offsited pair` on HOST)")
+                    return 2
+                }
+                std.sys.Stdio.eprintln("offsite: ${pair(args[1], args[2], home)?}")
             } else {
                 let report: str = probe(parse_probe_args(args, home)?)?
                 std.sys.Stdio.write_out(std.bytes.of_str(report).view_of())?

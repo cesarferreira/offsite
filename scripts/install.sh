@@ -3,11 +3,11 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- server --chrome PATH
 #   curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- server --blood-browser PATH
-#   curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- client --host mini
+#   curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- client --host mac-mini
 #
 # server: builds offsited and runs scripts/install-daemon.sh with the remaining arguments
 #         (--chrome PATH or --blood-browser PATH, plus e.g. --port N, --allow-downloads).
-# client: builds offsite into ~/.local/bin; with --host HOST it remembers ssh:HOST as the
+# client: builds offsite into ~/.local/bin; with --host HOST (a Tailscale name, or ssh:HOST) it remembers it as the
 #         server, and on macOS also installs ~/Applications/Offsite.app.
 #
 # Needs git, Blood 0.0.19 on PATH (https://github.com/anomalyco/blood/releases) and Clang 20+ in
@@ -70,14 +70,14 @@ install -m 0755 bin/offsite "$HOME/.local/bin/offsite"
 echo "installed $HOME/.local/bin/offsite"
 if [ -n "$host" ]; then
     mkdir -p "$HOME/.offsite"
-    printf 'ssh:%s\n' "$host" > "$HOME/.offsite/address"
-    echo "server: ssh:$host (in ~/.offsite/address)"
+    printf '%s\n' "$host" > "$HOME/.offsite/address"
+    echo "server: $host (in ~/.offsite/address)"
 fi
 if [ "$(uname -s)" = Darwin ]; then
-    if [ -n "$host" ]; then scripts/make-app.sh --addr "ssh:$host"; else scripts/make-app.sh; fi
+    if [ -n "$host" ]; then scripts/make-app.sh --addr "$host"; else scripts/make-app.sh; fi
     mkdir -p "$HOME/Applications"
     rm -rf "$HOME/Applications/Offsite.app"
     cp -R dist/Offsite.app "$HOME/Applications/"
     echo "installed $HOME/Applications/Offsite.app"
 fi
-echo "check ssh works without a prompt (ssh ${host:-HOST} true), then run: offsite connect${host:+ ssh:$host}"
+echo "run: offsite${host:+ $host}   (a device of another Tailscale account first runs: offsite pair ${host:-HOST} CODE)"

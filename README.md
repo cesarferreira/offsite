@@ -27,8 +27,9 @@ experimental). The engine is never switched or substituted silently.
 ## Install
 
 Both machines build from source and need [Blood 0.0.19](https://github.com/anomalyco/blood) and
-Clang 20+ (on macOS the Xcode clang works). The client needs key-based SSH access to the server,
-for example over Tailscale.
+Clang 20+ (on macOS the Xcode clang works). Both should be on the same
+[Tailscale](https://tailscale.com) tailnet; without Tailscale, the client reaches the server over
+SSH instead.
 
 On the server (clones into `~/.local/src/offsite`, builds, installs a login service):
 
@@ -39,12 +40,12 @@ curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/
 On the client (builds `~/.local/bin/offsite`; on macOS also `~/Applications/Offsite.app`):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- client --host mini
+curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- client --host mac-mini
 ```
 
 > [!NOTE]
 > While the repository is private, `raw.githubusercontent.com` needs credentials. Fetch the
-> script with `gh api repos/cesarferreira/offsite/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh -s -- client --host mini`
+> script with `gh api repos/cesarferreira/offsite/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh -s -- client --host mac-mini`
 > instead (git then clones with your GitHub credentials).
 
 Or by hand:
@@ -79,8 +80,8 @@ make install-daemon ARGS="--blood-browser $HOME/bin/blood-browser"
 ```
 
 This copies `offsited` to `~/.local/bin`, starts it now and at every login, and restarts it if it
-exits. It listens on `127.0.0.1:7330` only. Then turn on **Remote Login** for your account (System
-Settings → General → Sharing → Remote Login), allow only your own keys and devices, and check:
+exits. It listens on `127.0.0.1:7330` and on the machine's Tailscale address, never on a plain LAN
+address (WireGuard encrypts the tailnet; Offsite has no encryption of its own). Check it:
 
 ```sh
 ~/.local/bin/offsited doctor
@@ -90,28 +91,53 @@ Settings → General → Sharing → Remote Login), allow only your own keys and
 To try it without a service:
 
 ```sh
-bin/offsited start --engine chromium --chrome PATH    # background; `bin/offsited stop` stops it
-bin/offsited run --engine chromium --chrome PATH      # foreground
+bin/offsited start --tailscale --engine chromium --chrome PATH    # background; `bin/offsited stop` stops it
+bin/offsited run --tailscale --engine chromium --chrome PATH      # foreground
 ```
 
 ### 2. Client
 
 ```sh
-ssh mini true                     # once: accept the host key, check that keys work
-bin/offsite connect ssh:mini
+offsite mac-mini
 ```
 
-`mini` is whatever `ssh` reaches without a password prompt: an alias in `~/.ssh/config`, a
-MagicDNS name or a Tailscale IP. On first connect the client fetches the daemon's token over SSH
-(saved to `~/.offsite/token`, mode 0600), opens a tunnel to the daemon's loopback port and shows
-the browser. It reconnects by itself if the link drops.
+`mac-mini` is the server's name on your tailnet (its machine or MagicDNS name). The client looks
+it up with `tailscale status` and connects straight to it. A device signed in to the same
+Tailscale account as the server is let in by itself: the daemon asks `tailscale whois` who owns
+the device and hands it the token (saved to `~/.offsite/token`, mode 0600). With no name at all,
+`offsite` finds the one tailnet device running offsited and remembers it.
+
+A device of another Tailscale account pairs once:
+
+```sh
+offsited pair                     # on the server: prints a 6-digit code, valid 5 minutes, one try
+offsite pair mac-mini 042917      # on the client
+```
 
 On macOS, make it an app you can open from the Dock:
 
 ```sh
-make app ARGS="--addr ssh:mini"   # writes dist/Offsite.app and ~/.offsite/address
+make app ARGS="--addr mac-mini"   # writes dist/Offsite.app and ~/.offsite/address
 cp -R dist/Offsite.app /Applications/
 ```
+
+<details>
+<summary>Without Tailscale: over SSH</summary>
+
+Install the daemon with `--no-tailscale` (it then listens on loopback only), turn on **Remote
+Login** for your account (System Settings → General → Sharing → Remote Login) and allow only your
+own keys. Then:
+
+```sh
+ssh mini true                     # once: accept the host key, check that keys work
+offsite ssh:mini
+```
+
+`mini` is whatever `ssh` reaches without a password prompt. On first connect the client fetches
+the token over SSH and opens a tunnel to the daemon's loopback port. A name Tailscale doesn't know
+is tried this way too.
+
+</details>
 
 ## Commands
 
@@ -125,18 +151,24 @@ cp -R dist/Offsite.app /Applications/
 | `offsited stop` | SIGTERM the running daemon and wait (it shuts its engine down) |
 | `offsited status` | Running or not (exit 0 / 3), listen address, engine, config, log, installed service |
 | `offsited doctor` | Check listen address, engine binary, token and profile permissions, state database, port conflicts; exit 1 on a failure |
-| `offsited token rotate` | Write a new token (mode 0600); `ssh:HOST` clients fetch it on their next connection |
+| `offsited token rotate` | Write a new token (mode 0600); your own Tailscale devices and `ssh:HOST` clients get it on their next connection, paired ones pair again |
+| `offsited pair` | Print a one-time code (5 minutes, one try) that lets a device of another Tailscale account in |
 | `offsited logs [-n N] [-f]` | The end of the log; `-f` follows it |
 
 The client:
 
 ```sh
-offsite connect ssh:mini [--token-file PATH] [--downloads DIR] [--screenshot PNG]
-offsite connect 127.0.0.1:7330    # same machine, no tunnel
+offsite [HOST] [--token-file PATH] [--downloads DIR] [--screenshot PNG]   # same as `offsite connect`
+offsite pair HOST CODE
 offsite probe --addr 127.0.0.1:7330 [--out DIR] [--clicks N] [--scroll-secs N] https://example.com ...
 ```
 
-Without an address, `connect` uses `$OFFSITE_ADDR`, else the first line of `~/.offsite/address`.
+| HOST | Goes to |
+|---|---|
+| `mac-mini` | That tailnet device, port 7330; a name Tailscale doesn't know is tried as `ssh:mac-mini` |
+| `mac-mini:7400`, `100.88.7.6:7330` | Directly |
+| `ssh:mini` | Through an SSH tunnel to the daemon's loopback port |
+| (none) | `$OFFSITE_ADDR`, else `~/.offsite/address`, else the one tailnet device running offsited |
 
 The daemon's pid is in `~/.offsite/offsited.pid`, and a second `run` refuses to start while it is
 alive. When the engine exits, the daemon starts it again after 1 s (doubling up to 30 s), reopens
@@ -148,6 +180,7 @@ manager may then restart the whole daemon). SIGTERM or Ctrl-C shuts the engine d
 | Flag | Default | What |
 |---|---|---|
 | `--listen HOST:PORT` | `127.0.0.1:7330` | Address to accept clients on (loopback only) |
+| `--tailscale` | off (on in the installed service) | Also listen on this machine's Tailscale address, same port |
 | `--allow-remote-listen` | off | Permit a non-loopback `--listen` |
 | `--engine blood\|chromium` | `blood` | Which engine renders pages |
 | `--blood-browser PATH` | `blood-browser` on `PATH` | Blood Browser binary |
@@ -182,6 +215,7 @@ Environment:
 | `OFFSITE_TOKEN` | client | Token to use instead of `~/.offsite/token` |
 | `OFFSITE_ADDR` | client | Default address for `connect` |
 | `OFFSITE_SSH` | client | Replaces the `ssh` program (a wrapper adding options) |
+| `OFFSITE_TAILSCALE` | both | The `tailscale` program, when it is not on `PATH` or in `/Applications/Tailscale.app` |
 | `OFFSITE_TRACE_EVENTS=1` | client | Log the window's raw host events |
 | `OFFSITED_TRACE_CDP=1` | daemon | Log every CDP command sent (includes URLs: debugging only) |
 
@@ -260,7 +294,7 @@ How the protocol, the daemon loop, tabs and downloads work in detail:
 
 ## Privacy
 
-Pages are fetched by the server. The client machine's network sees only the SSH connection: no DNS
+Pages are fetched by the server. The client machine's network sees only the encrypted connection to the server (Tailscale or SSH): no DNS
 lookups, no connections to sites, no cookies. The client receives frames plus the current tab's URL
 and title, keeps them in memory only, and writes no history, cache or cookies. History, bookmarks
 and tabs live in the server's database. Neither side logs URLs or titles.
@@ -274,12 +308,25 @@ Limits:
 
 ## Security
 
-The daemon listens on loopback only; the network path is OpenSSH (over Tailscale), so
-authentication and encryption are OpenSSH's and Offsite does no cryptography of its own. The token
-is a second, app-level check that keeps other local users out. Tokens are compared in constant
-time, connections that don't finish the handshake within 5 s are dropped, and oversized or
-malformed messages close the connection. A non-loopback `--listen` is refused without
-`--allow-remote-listen`.
+Offsite does no cryptography of its own; the network does. The daemon listens on loopback and,
+with `--tailscale`, on the machine's Tailscale address, where WireGuard encrypts every connection
+and only devices on your tailnet can reach it. It never listens on a plain LAN address (a
+non-loopback `--listen` is refused without `--allow-remote-listen`). Over SSH, OpenSSH does the
+encryption and authentication.
+
+Who gets in:
+
+- **Devices of the server's own Tailscale account:** the daemon asks `tailscale whois` who owns
+  the connecting address, and lets in devices owned by the same login as the server, handing
+  them the token. Tailnet ACLs still decide which devices can reach the port at all.
+- **Anyone else on the tailnet** (shared machines, other accounts): needs the token, which they
+  get by pairing. `offsited pair` writes a 6-digit code next to the token (mode 0600, valid 5
+  minutes); the first PAIR attempt removes it, right or wrong, so a code cannot be guessed.
+- **Over SSH or on the same machine:** needs the token (`~/.offsite/token`, mode 0600), fetched
+  over SSH on first use.
+
+Tokens are compared in constant time, connections that don't finish the handshake within 5 s are
+dropped, and oversized or malformed messages close the connection.
 
 ## Destination policy
 
@@ -342,8 +389,12 @@ removes it (keeping `~/.offsite`). Toolchain quirks on Linux: [docs/toolchain.md
   clients fetch the new token on their own; otherwise copy `~/.offsite/token` again.
 - **"protocol version N, daemon speaks M":** the client and daemon are from different releases;
   update both (`install.sh server` and `install.sh client`).
-- **"cannot reach offsited":** check that `ssh mini true` works without a prompt and the daemon is
-  running.
+- **"this device is not paired":** it belongs to another Tailscale account than the server; run
+  `offsited pair` on the server, then `offsite pair HOST CODE`.
+- **"HOST is not on your tailnet; trying ssh:HOST":** Tailscale isn't running on the client, or the
+  name doesn't match the server's machine or MagicDNS name (`tailscale status` lists them).
+- **"cannot reach offsited":** check that the daemon runs with `--tailscale` (`offsited status`
+  shows its tailnet address) or, over SSH, that `ssh mini true` works without a prompt.
 - **"native window host unavailable" on Linux:** the desktop headers or wgpu-native are missing
   (see [Requirements](#requirements)).
 - **A page on your local network is blocked:** by design; see

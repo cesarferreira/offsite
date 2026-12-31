@@ -21,6 +21,9 @@ pub struct Welcome {
     pub height: u32,
     pub scale: u8,
     pub url: str,
+    /// The daemon's token when it handed it over (pairing, or a device of its own Tailscale user);
+    /// "" otherwise.
+    pub token: str = "",
 }
 
 /// The token to present: `$OFFSITE_TOKEN`, else the file at `path` (the daemon's
@@ -37,8 +40,15 @@ pub fn load_token(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Li
 pub fn Link.connect(addr: str, token: str) -> (Link, Welcome)
     needs { std.sys.Net, std.sys.Clock }
     fails { LinkError } {
+    Link.open(addr, proto.ClientMsg.Hello { version: proto.VERSION, token: token.clone() })?
+}
+
+/// Connects and sends `first` (HELLO, or PAIR with a pairing code), then waits for WELCOME.
+pub fn Link.open(addr: str, first: proto.ClientMsg) -> (Link, Welcome)
+    needs { std.sys.Net, std.sys.Clock }
+    fails { LinkError } {
     let colon: u64 = addr.find(":") catch { NotFound { .. } => fail LinkError { why: "address must be HOST:PORT" } }
-    let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(addr[0..colon].clone()) catch { _ => fail LinkError { why: "host must be an IPv4 address (use the Tailscale IP)" } }
+    let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(addr[0..colon].clone()) catch { _ => fail LinkError { why: "host must be an IPv4 address" } }
     let port: u64 = std.num.parse_u64(addr[colon + 1..addr.len()].clone()) catch { _ => fail LinkError { why: "bad port" } }
     let sa: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip, port: port.to_u16() }
     let fd: std.os.Fd = std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch {
@@ -46,10 +56,11 @@ pub fn Link.connect(addr: str, token: str) -> (Link, Welcome)
     }
     let l: Link = Link { fd, dec: proto.Decoder.new(), buf: std.bytes.Bytes.with_capacity(1 << 20), out: std.bytes.Bytes.new(), bytes_in: 0 }
     errdefer l.close()
-    l.send(proto.ClientMsg.Hello { version: proto.VERSION, token: token.clone() }) catch {
+    l.send(first) catch {
         std.sys.IoError { kind, .. } => fail LinkError { why: "handshake failed: ${std.text.show(kind)}" },
     }
     let deadline: u64 = std.sys.Clock.now() + 5_000_000_000
+    let handed: str = ""
     loop {
         let got: Option<proto.ServerMsg> = try { l.next(deadline)? } catch {
             std.sys.IoError { kind, .. } => fail LinkError { why: "handshake failed: ${std.text.show(kind)}" },
@@ -57,7 +68,8 @@ pub fn Link.connect(addr: str, token: str) -> (Link, Welcome)
             LinkError { why, fatal } => fail LinkError { why, fatal },
         }
         match got {
-            .Some(proto.ServerMsg.Welcome { width, height, scale, url, .. }) => return (l, Welcome { width, height, scale, url }),
+            .Some(proto.ServerMsg.Welcome { width, height, scale, url, .. }) => return (l, Welcome { width, height, scale, url, token: handed }),
+            .Some(proto.ServerMsg.Token(t)) => handed = t,
             .Some(proto.ServerMsg.Reject { why }) => fail LinkError { why: "offsited refused the connection: $why", fatal: true },
             .Some(_) => {},
             .None => fail LinkError { why: "offsited did not answer the handshake" },

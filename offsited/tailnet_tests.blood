@@ -1,0 +1,26 @@
+namespace offsited
+
+test "only 100.64.0.0/10 counts as a tailnet address" {
+    assert in_tailnet_range("100.64.0.1")
+    assert in_tailnet_range("100.127.255.254")
+    assert !in_tailnet_range("100.128.0.1")
+    assert !in_tailnet_range("192.168.1.10")
+    assert !in_tailnet_range("100.64.1")
+    assert dotted(0x64580706) == "100.88.7.6"
+}
+
+test "reads the owner's login from tailscale whois" {
+    assert whois_login(r#"{"Node":{"Name":"mac-mini"},"UserProfile":{"ID":1,"LoginName":"me@example.com","DisplayName":"Me"}}"#) == "me@example.com"
+    assert whois_login("{}") == ""
+    assert whois_login("garbage") == ""
+}
+
+test "a pairing code matches once, exactly, before it expires" {
+    let rec: str = pair_record("042917", 1000)
+    assert pair_matches(rec, "042917", 999)
+    assert pair_matches(rec, " 042917\n", 1000)
+    assert !pair_matches(rec, "042918", 999)
+    assert !pair_matches(rec, "042917", 1001)
+    assert !pair_matches("", "", 0)
+    assert !pair_matches(" 5", "", 0)
+}

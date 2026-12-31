@@ -135,6 +135,10 @@ pub struct WindowConfig {
     pub screenshot_after_frames: u64 = 120,
     /// Where finished downloads are saved.
     pub download_dir: str = "Downloads",
+    /// What the status line calls the daemon's machine ("" = the address or ssh host).
+    pub label: str = "",
+    /// Reached over Tailscale: connecting without a token is fine, the daemon may hand one over.
+    pub tailnet: bool = false,
 }
 
 /// Everything the window keeps across connections.
@@ -191,6 +195,8 @@ pub struct WinState {
     pub seen_tab: u32 = 0,
     pub seen_rev: u32 = 0,
     pub seen_dirty: bool = false,
+    /// A token the daemon handed over on this connection, saved once the connection ends.
+    pub new_token: str = "",
 }
 
 /// An action waiting for the daemon's answer: what it was (for the status line) and when it went.
@@ -255,12 +261,21 @@ pub fn run_window(cfg: WindowConfig) -> u8
     fails { LinkError } {
     let token: str = load_token(cfg.token_file) catch {
         LinkError { why, fatal } => {
+            // Over Tailscale the daemon lets this device in by its owner, or says to pair it.
+            if cfg.tailnet { return run_window_with(cfg, "")? }
             if cfg.ssh == "" { fail LinkError { why, fatal } }
             // First run against this server: fetch the token over the authenticated SSH link.
             std.sys.Stdio.eprintln("offsite: no token yet; fetching it from ${cfg.ssh} over ssh")
             fetch_token(cfg.ssh, cfg.token_file)?
         },
     }
+    run_window_with(cfg, token)?
+}
+
+fn run_window_with(cfg: WindowConfig, first_token: str) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost }
+    fails { LinkError } {
+    let token: str = first_token.clone()
     let width: f32 = 1280.0
     let height: f32 = 800.0
     // --screenshot renders offscreen, so the whole client pipeline is checkable without a display.
@@ -275,7 +290,7 @@ pub fn run_window(cfg: WindowConfig) -> u8
         view_h: height.to_u32(),
         window_start: std.sys.Clock.now(),
         download_dir: cfg.download_dir.clone(),
-        host: if cfg.ssh != "" { cfg.ssh.clone() } else { cfg.addr.clone() },
+        host: if cfg.label != "" { cfg.label.clone() } else if cfg.ssh != "" { cfg.ssh.clone() } else { cfg.addr.clone() },
         trace: std.sys.Env.var("OFFSITE_TRACE_EVENTS") is .Some(_),
     }
     // Retina displays get frames at their full pixel density.
@@ -291,6 +306,8 @@ pub fn run_window(cfg: WindowConfig) -> u8
     loop {
         let connected_at: u64 = std.sys.Clock.now()
         let outcome: Outcome = if cfg.ssh == "" { serve(mut st, mut sh, mut w, cfg, token) } else { serve_tunnelled(mut st, mut sh, mut w, cfg, token) }
+        // The daemon handed over its token (already saved): present it from now on.
+        if st.new_token != "" { token = std.mem.take(mut st.new_token) }
         match outcome {
             Outcome.Quit => return 0,
             Outcome.Ended(why) => {
@@ -375,6 +392,14 @@ fn serve(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowC
     }
     defer l.close()
     std.sys.Stdio.eprintln("offsite: connected to ${cfg.addr}")
+    if welcome.token != "" && welcome.token != token {
+        // Saved now, so the next start (or reconnect) presents it.
+        save_token(cfg.token_file, welcome.token) catch {
+            LinkError { why, .. } => std.sys.Stdio.eprintln("offsite: $why"),
+        }
+        std.sys.Stdio.eprintln("offsite: the daemon let this device in by its Tailscale owner; saved its token to ${cfg.token_file}")
+        st.new_token = welcome.token.clone()
+    }
     st.app.url = welcome.url
     st.app.status = "connected"
     st.app.offline = ""

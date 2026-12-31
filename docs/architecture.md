@@ -10,8 +10,8 @@
 | `scripts/build.sh` | Builds both binaries into `bin/` and runs the unit tests |
 
 ```
-offsite (client)  --TCP: HELLO, MOUSE, KEY, REQ(NAV, TAB_*...), SEEN, VIEWPORT-->  offsited  --CDP/WebSocket-->  Chromium (headless)
-                    <--WELCOME, FRAME, DONE/FAILED, URL, TITLE, TABS, DOWNLOAD, FILE, BYE--     <--screencastFrame--
+offsite (client)  --TCP: HELLO/PAIR, MOUSE, KEY, REQ(NAV, TAB_*...), SEEN, VIEWPORT-->  offsited  --CDP/WebSocket-->  Chromium (headless)
+                    <--TOKEN, WELCOME, FRAME, DONE/FAILED, URL, TITLE, TABS, DOWNLOAD, FILE, BYE--     <--screencastFrame--
 ```
 
 ## Protocol
@@ -21,6 +21,15 @@ UTF-8 strings (`proto/lib.blood`). The client's first message must be HELLO with
 version and the token. The daemon answers WELCOME, or REJECT and closes. Unknown kinds are
 skipped, so either side can add messages. A version mismatch is refused with REJECT rather than
 half-understood; the current version is 3.
+
+### Getting in
+
+Over loopback (an SSH tunnel, or the same machine) HELLO must carry the token. On the Tailscale
+listener (`--tailscale`) the daemon also reads the peer's address (`getpeername`) and asks
+`tailscale whois` who owns it: a device of the server's own login is let in without the token,
+and the daemon sends TOKEN before WELCOME so the client keeps it. Any other tailnet device sends
+PAIR with a code from `offsited pair` instead of HELLO; a match (once, within 5 minutes) is also
+answered TOKEN then WELCOME. TOKEN is never sent otherwise.
 
 ### Requests
 

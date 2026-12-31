@@ -36,6 +36,7 @@ test "round-trips every client message through a byte-at-a-time stream" {
         ClientMsg.Req { id: 7, msg: Box.new(ClientMsg.Nav { kind: .Go, url: "https://example.com/" }) },
         ClientMsg.Req { id: 4000000001, msg: Box.new(ClientMsg.TabClose(2)) },
         ClientMsg.Seen { tab: 3, rev: 12 },
+        ClientMsg.Pair { version: VERSION, code: "042917" },
     ]
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for m in sent { encode_client(m, mut out) }
@@ -52,6 +53,7 @@ test "round-trips server messages, including a frame" {
         ServerMsg.Reject { why: "bad token" },
         ServerMsg.Frame(FrameHeader { t_ns: 7, input_ns: 9, width: 2560, height: 1600, tab: 4, rev: 2 }, [0xffu8, 0xd8u8, 0xd9u8]),
         ServerMsg.Done(7),
+        ServerMsg.Token("abc123"),
         ServerMsg.Failed { id: 8, why: "blocked: private address" },
         ServerMsg.Url("https://example.com/"),
         ServerMsg.Title("Example Domain"),

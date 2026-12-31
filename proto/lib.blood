@@ -9,7 +9,8 @@ namespace proto
 // Unknown kinds are skipped by both sides, so either can add messages without a version bump.
 
 /// 2: TABS carries each tab's loading state; NAV has Search.
-/// 3: REQ / DONE / FAILED request ids; FRAME names its tab and viewport revision; SEEN.
+/// 3: REQ / DONE / FAILED request ids; FRAME names its tab and viewport revision; SEEN; PAIR and
+/// TOKEN for Tailscale direct connections.
 pub const VERSION: u16 = 3
 
 // Client -> daemon.
@@ -30,6 +31,7 @@ pub const SUGGEST: u8 = 14
 pub const EXPORT: u8 = 15
 pub const REQ: u8 = 16
 pub const SEEN: u8 = 17
+pub const PAIR: u8 = 18
 
 // Daemon -> client.
 pub const WELCOME: u8 = 64
@@ -50,6 +52,7 @@ pub const SUGGESTIONS: u8 = 78
 pub const ENGINE: u8 = 79
 pub const DONE: u8 = 80
 pub const FAILED: u8 = 81
+pub const TOKEN: u8 = 82
 
 // Messages above this are refused, so a corrupt length cannot make a peer allocate gigabytes.
 pub const MAX_MESSAGE: u64 = 32 * 1024 * 1024
@@ -119,6 +122,9 @@ pub enum ClientMsg {
     /// after this was aimed at that frame, and the daemon drops presses, moves and typing when it
     /// no longer matches the page. Before the first SEEN all input is taken.
     Seen { tab: u32, rev: u32 },
+    /// Instead of HELLO, from a device without the token: the code `offsited pair` printed on the
+    /// server. Answered with TOKEN and WELCOME, or REJECT.
+    Pair { version: u16, code: str },
     Unknown(u8),
 }
 
@@ -197,6 +203,9 @@ pub enum ServerMsg {
     Done(u32),
     /// The REQ with this id was refused or failed, and why.
     Failed { id: u32, why: str },
+    /// The daemon's token, for the client to keep. Sent before WELCOME to a device let in by
+    /// pairing or by its Tailscale identity, never otherwise.
+    Token(str),
     Unknown(u8),
 }
 
@@ -347,6 +356,12 @@ pub fn encode_client(m: ClientMsg, mut out: std.bytes.Bytes) {
             encode_client(msg.view(), mut out)
             finish(mut out, at)
         },
+        ClientMsg.Pair { version, code } => {
+            let at: u64 = begin(mut out, PAIR)
+            out.push_u16_le(version)
+            put_str(mut out, code)
+            finish(mut out, at)
+        },
         ClientMsg.Seen { tab, rev } => {
             let at: u64 = begin(mut out, SEEN)
             out.push_u32_le(tab)
@@ -440,6 +455,7 @@ pub fn encode_server(m: ServerMsg, mut out: std.bytes.Bytes) {
             }
             finish(mut out, at)
         },
+        ServerMsg.Token(t) => text_msg(mut out, TOKEN, t),
         ServerMsg.Done(id) => {
             let at: u64 = begin(mut out, DONE)
             out.push_u32_le(id)
@@ -580,10 +596,11 @@ pub fn decode_client(m: Message) -> ClientMsg fails { Malformed } {
             d.push(r.rest().view_of())
             let inner: Message = try { d.next()? } catch { TooLarge { .. } => .None } ?? fail Malformed { at: 4 }
             // Only actions are wrapped: no nesting, so a crafted message cannot recurse.
-            if inner.kind == REQ || inner.kind == HELLO { fail Malformed { at: 4 } }
+            if inner.kind == REQ || inner.kind == HELLO || inner.kind == PAIR { fail Malformed { at: 4 } }
             ClientMsg.Req { id, msg: Box.new(decode_client(inner)?) }
         },
         SEEN => ClientMsg.Seen { tab: r.u32()?, rev: r.u32()? },
+        PAIR => ClientMsg.Pair { version: r.u16()?, code: r.str()? },
         k => ClientMsg.Unknown(k),
     }
 }
@@ -655,6 +672,7 @@ pub fn decode_server(m: Message) -> ServerMsg fails { Malformed } {
                 },
                 STATS => ServerMsg.Stats { quality: r.u8()?, kbit_s: r.u32()?, fps: r.u16()? },
                 DONE => ServerMsg.Done(r.u32()?),
+                TOKEN => ServerMsg.Token(r.str()?),
                 FAILED => {
                     let id: u32 = r.u32()?
                     ServerMsg.Failed { id, why: r.str()? }

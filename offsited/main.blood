@@ -58,6 +58,8 @@ pub struct Config {
     pub log_file: str = "",
     /// Holds the running daemon's pid, for `stop` and `status`.
     pub pid_file: str = "",
+    /// Also listen on this machine's Tailscale address (see tailnet.blood).
+    pub tailscale: bool = false,
 }
 
 /// The engine process exited under a running daemon: `run_supervised` starts it again.
@@ -65,7 +67,7 @@ pub struct EngineExited {
     pub why: str,
 }
 
-const USAGE: str = "usage: offsited [COMMAND] [--config PATH] [FLAGS]\n\ncommands:\n  run            run in the foreground (the default)\n  start          run in the background, output to the log\n  stop           stop the background daemon (and its engine)\n  status         is it running, and with what\n  doctor         check the setup; changes nothing\n  token rotate   replace the client token\n  logs [-n N] [-f]  show the log\n\nThe config file (default ~/.offsite/config.json) is a JSON object of these flags without their dashes, e.g. {\"engine\": \"chromium\", \"max-tabs\": 5}; flags override it.\n\nflags: [--engine blood|chromium] [--blood-browser PATH] [--engine-port N] [--engine-arg ARG]... [--frames screencast|screenshot] [--chrome PATH] [--listen HOST:PORT] [--allow-remote-listen] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--allow-private] [--allow-downloads] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--search URL-WITH-%s] [--max-tabs N] [--idle-timeout MINUTES] [--no-sandbox]\n"
+const USAGE: str = "usage: offsited [COMMAND] [--config PATH] [FLAGS]\n\ncommands:\n  run            run in the foreground (the default)\n  start          run in the background, output to the log\n  stop           stop the background daemon (and its engine)\n  status         is it running, and with what\n  doctor         check the setup; changes nothing\n  token rotate   replace the client token\n  pair           print a one-time code that lets a device in (offsite pair HOST CODE)\n  logs [-n N] [-f]  show the log\n\nThe config file (default ~/.offsite/config.json) is a JSON object of these flags without their dashes, e.g. {\"engine\": \"chromium\", \"max-tabs\": 5}; flags override it.\n\nflags: [--engine blood|chromium] [--blood-browser PATH] [--engine-port N] [--engine-arg ARG]... [--frames screencast|screenshot] [--chrome PATH] [--listen HOST:PORT] [--tailscale] [--allow-remote-listen] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--allow-private] [--allow-downloads] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--search URL-WITH-%s] [--max-tabs N] [--idle-timeout MINUTES] [--no-sandbox]\n"
 
 pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
     let c: Config = Config {
@@ -93,6 +95,10 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
         }
         if a == "--fresh" {
             c.fresh = true
+            continue(i + 1)
+        }
+        if a == "--tailscale" {
+            c.tailscale = true
             continue(i + 1)
         }
         if a == "--allow-downloads" {
@@ -173,7 +179,7 @@ pub fn parse_listen(s: str) -> std.sys.SocketAddr fails { DaemonError } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home: str = std.os.env("HOME") ?? "."
         let args: Vec<str> = std.os.args()
         // A bare flag list (as the installed service passes) means `run`.
@@ -209,6 +215,7 @@ pub fn main() -> u8 {
                 "doctor" => return cmd_doctor(cfg, home),
                 "token" => return cmd_token(cfg, own),
                 "logs" => return cmd_logs(cfg, own),
+                "pair" => return cmd_pair(cfg),
                 _ => {
                     std.sys.Stdio.eprintln("offsited: unknown command $command\n$USAGE")
                     return 2
@@ -236,13 +243,14 @@ pub fn main() -> u8 {
 /// Runs the daemon, starting the engine again when it exits: after 1 s, doubling up to 30 s, and
 /// giving up after 5 exits within 10 minutes. Tabs come back from the saved list; connected
 /// clients reconnect on their own and are told why.
-fn run_supervised(cfg: Config) needs { std.sys.Host }
+fn run_supervised(cfg: Config) needs { std.sys.Host, std.os.Libc }
     fails { DaemonError, std.sys.IoError, http.WsError, std.os.Errno, std.Malformed, std.json.Bad } {
     let other: u64 = running_pid(cfg.pid_file)
     if other != 0 && other != std.os.current_pid().to_u64() { fail DaemonError { why: "already running (pid $other); see `offsited status`" } }
     std.sys.Fs.make_dir_all(std.path.parent(cfg.pid_file) ?? ".")?
     // The listen address too, so `status` and `doctor` without the same flags look in the right place.
-    std.sys.write_text(cfg.pid_file, "${std.os.current_pid()}\n${cfg.listen}\n")?
+    // pid, listen address, and whether it listens on Tailscale too: what `status` and `pair` report.
+    std.sys.write_text(cfg.pid_file, "${std.os.current_pid()}\n${cfg.listen}\n${if cfg.tailscale { "tailscale" } else { "" }}\n")?
     defer std.sys.Fs.remove(cfg.pid_file) ?? ()
     let exits: Vec<u64> = []
     let notice: str = ""
@@ -342,6 +350,9 @@ pub struct Session {
     pub notice: str = "",
     /// Re-read at each new connection, so `token rotate` applies without a restart.
     pub token_file: str = "",
+    /// The Tailscale login owning this machine ("" when not listening on the tailnet): devices of
+    /// the same login are let in without a token.
+    pub owner: str = "",
     /// The `Page.navigate` the client asked for last, answered with an error text when it failed.
     pub nav_id: u64 = 0,
     /// The viewport revision: bumped whenever the page is resized. Frames carry the revision they
@@ -420,6 +431,8 @@ pub struct Client {
     pub armed: bool = false,
     pub dead: bool = false,
     pub why: str = "",
+    /// The peer's address when it came in over the Tailscale listener ("" over loopback).
+    pub peer: str = "",
     /// The frame the client last said it shows (SEEN); until then all input is taken.
     pub seen: bool = false,
     pub seen_tab: u32 = 0,
@@ -433,6 +446,25 @@ pub struct Client {
 const TOKEN_LISTENER: u64 = 1
 const TOKEN_CDP: u64 = 2
 const TOKEN_SIGNALS: u64 = 3
+const TOKEN_TAILNET: u64 = 4
+
+/// The listener on this machine's Tailscale address (at most one), and when to look again while
+/// Tailscale is not up yet.
+pub struct Tailnet {
+    pub on: bool,
+    pub port: u16,
+    pub listeners: Vec<TailListener> = [],
+    pub next_try: u64 = 0,
+    pub waiting_logged: bool = false,
+}
+
+pub struct TailListener {
+    pub fd: std.os.Fd,
+    pub addr: str,
+}
+
+/// How often to look for the Tailscale address while Tailscale is down.
+const TAILNET_RETRY_NS: u64 = 15_000_000_000
 /// Client tokens are their ids, which start here.
 const FIRST_CLIENT: u64 = 100
 const MAX_CLIENTS: u64 = 8
@@ -443,7 +475,7 @@ const SHOT_SLOW_NS: u64 = 500_000_000
 
 fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
 
-fn run(cfg: Config, notice: str) needs { std.sys.Host }
+fn run(cfg: Config, notice: str) needs { std.sys.Host, std.os.Libc }
     fails { EngineExited, DaemonError, std.sys.IoError, http.WsError, std.os.Errno, std.Malformed, std.json.Bad } {
     let addr: std.sys.SocketAddr = parse_listen(cfg.listen)?
     if !cfg.listen.starts_with("127.") && !cfg.allow_remote_listen {
@@ -564,6 +596,8 @@ fn run(cfg: Config, notice: str) needs { std.sys.Host }
         std.sys.Poll.register(mut poller, b.raw_fd(), std.sys.Token { raw: TOKEN_SIGNALS }, readable())?
     }
 
+    let tail: Tailnet = Tailnet { on: cfg.tailscale, port: listen_port(addr) }
+    defer close_tailnet(move tail)
     let adapt: Adapt = Adapt.new(cfg.quality, cfg.adapt)
     let clients: Vec<Client> = []
     let next_id: u64 = FIRST_CLIENT
@@ -571,7 +605,7 @@ fn run(cfg: Config, notice: str) needs { std.sys.Host }
     let fatal: str = ""
     let outcome: u8 = loop {
         let r: u8 = try {
-            step(mut poller, listener, mut cdp, mut s, mut adapt, mut clients, mut next_id, mut events, sig, mut chrome, mut token, mut db)?
+            step(mut poller, listener, mut tail, mut cdp, mut s, mut adapt, mut clients, mut next_id, mut events, sig, mut chrome, mut token, mut db)?
         } catch {
             DaemonError { why } => { fatal = why; 3 },
             std.sys.IoError { kind, path } => { fatal = "io error: ${std.text.show(kind)} $path"; 3 },
@@ -613,6 +647,7 @@ fn run(cfg: Config, notice: str) needs { std.sys.Host }
 fn step(
     mut poller: std.sys.Poller,
     listener: std.os.Fd,
+    mut tail: Tailnet,
     mut cdp: Cdp,
     mut s: Session,
     mut adapt: Adapt,
@@ -623,8 +658,9 @@ fn step(
     mut chrome: Chrome,
     mut token: str,
     mut db: bsqlite.Database,
-) -> u8 needs { std.sys.Host }
+) -> u8 needs { std.sys.Host, std.os.Libc }
     fails { DaemonError, std.sys.IoError, http.WsError, std.os.Errno, std.Malformed, std.json.Bad } {
+    tailnet_bind(mut tail, mut poller, mut s)
     let wait: u64 = if s.caps.frames == .Screenshot && s.streaming { 20_000_000 } else { 250_000_000 }
     let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait))?
     let stop: bool = false
@@ -632,28 +668,8 @@ fn step(
     for e in events {
         let t: u64 = e.token.raw
         if t == TOKEN_SIGNALS { stop = true }
-        if t == TOKEN_LISTENER {
-            loop {
-                let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
-                    std.sys.IoError { kind: .WouldBlock, .. } => .None,
-                    _ => ?,
-                }
-                let .Some(fd) = move accepted else { break }
-                if clients.len() >= MAX_CLIENTS {
-                    log("refusing connection: too many open connections")
-                    std.sys.Net.close_quiet(move fd)
-                    continue
-                }
-                // `token rotate` rewrites the file; a new connection is checked against what it holds now.
-                if reload_token(s.token_file) is .Some(t) { token = t }
-                let id: u64 = next_id
-                next_id += 1
-                clients.push(Client { id, fd, since: std.sys.Clock.now() })
-                let last: u64 = clients.len() - 1
-                std.sys.Net.set_nonblocking(clients[last].fd, true)?
-                std.sys.Poll.register(mut poller, clients[last].fd.borrow().raw_fd(), std.sys.Token { raw: id }, readable())?
-            }
-        }
+        if t == TOKEN_LISTENER { accept_all(listener, false, mut poller, mut clients, mut next_id, s, mut token)? }
+        if t == TOKEN_TAILNET && tail.listeners.len() > 0 { accept_all(tail.listeners[0].fd, true, mut poller, mut clients, mut next_id, s, mut token)? }
         if t == TOKEN_CDP {
             msgs.clear()
             cdp.pump(mut msgs)?
@@ -860,7 +876,7 @@ fn restart_screencast(mut cdp: Cdp, mut s: Session, quality: u64)
 
 /// Reads what a client sent. Returns true when this read completed its handshake.
 fn on_readable(mut c: Client, mut cdp: Cdp, mut s: Session, token: str, mut db: bsqlite.Database) -> bool
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process }
     fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
     loop {
@@ -903,11 +919,38 @@ fn on_readable(mut c: Client, mut cdp: Cdp, mut s: Session, token: str, mut db: 
                     if version != proto.VERSION {
                         reject(mut c, "protocol version $version, daemon speaks ${proto.VERSION}")
                         false
-                    } else if !proto.token_matches(token, got) {
-                        reject(mut c, "bad token")
+                    } else if proto.token_matches(token, got) {
+                        true
+                    } else if same_owner(c, s) {
+                        // Tailscale vouches for it: one of this machine's owner's devices.
+                        log("client ${c.id}: a device of this machine's Tailscale user; letting it in")
+                        proto.encode_server(proto.ServerMsg.Token(token.clone()), mut c.out)
+                        true
+                    } else if c.peer != "" {
+                        reject(mut c, "this device is not paired: run `offsited pair` on the server, then `offsite pair HOST CODE` here")
                         false
                     } else {
-                        true
+                        reject(mut c, "bad token")
+                        false
+                    }
+                },
+                proto.ClientMsg.Pair { version, code } => {
+                    if version != proto.VERSION {
+                        reject(mut c, "protocol version $version, daemon speaks ${proto.VERSION}")
+                        false
+                    } else {
+                        // One try per code, right or wrong.
+                        let path: str = pair_path(s.token_file)
+                        let record: str = std.sys.Fs.read_text(path) catch { _ => "" }
+                        if record != "" { std.sys.Fs.remove(path) catch { _ => {} } }
+                        if record != "" && pair_matches(record, code, std.time.wall_ns().cast_unsigned()) {
+                            log("client ${c.id}: paired")
+                            proto.encode_server(proto.ServerMsg.Token(token.clone()), mut c.out)
+                            true
+                        } else {
+                            reject(mut c, "wrong or expired pairing code (run `offsited pair` on the server for a new one)")
+                            false
+                        }
                     }
                 },
                 _ => {
@@ -940,6 +983,95 @@ fn on_readable(mut c: Client, mut cdp: Cdp, mut s: Session, token: str, mut db: 
         }
     }
     became_authed
+}
+
+/// Takes every pending connection on `listener`. Ones on the Tailscale listener remember the
+/// peer's address, so the handshake can ask Tailscale whose device it is.
+fn accept_all(listener: std.os.Fd, tailnet: bool, mut poller: std.sys.Poller, mut clients: Vec<Client>, mut next_id: u64, s: Session, mut token: str)
+    needs { std.sys.Host, std.os.Libc }
+    fails { std.sys.IoError } {
+    loop {
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            _ => ?,
+        }
+        let .Some(fd) = move accepted else { break }
+        if clients.len() >= MAX_CLIENTS {
+            log("refusing connection: too many open connections")
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        // `token rotate` rewrites the file; a new connection is checked against what it holds now.
+        if reload_token(s.token_file) is .Some(t) { token = t }
+        let peer: str = if tailnet { peer_of(fd) } else { "" }
+        let id: u64 = next_id
+        next_id += 1
+        clients.push(Client { id, fd, since: std.sys.Clock.now(), peer })
+        let last: u64 = clients.len() - 1
+        std.sys.Net.set_nonblocking(clients[last].fd, true)?
+        std.sys.Poll.register(mut poller, clients[last].fd.borrow().raw_fd(), std.sys.Token { raw: id }, readable())?
+    }
+}
+
+/// The IPv4 address at the other end of `fd` ("" when it cannot be read).
+fn peer_of(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let ip: u32 = std.os.peer_addr(fd) catch { _ => return "" }
+    dotted(ip)
+}
+
+fn listen_port(a: std.sys.SocketAddr) -> u16 {
+    match a {
+        std.sys.SocketAddr.V4 { port, .. } => port,
+        std.sys.SocketAddr.V6 { port, .. } => port,
+    }
+}
+
+/// With `--tailscale`, listens on this machine's Tailscale address once it has one, looking again
+/// every 15 s while Tailscale is down (at boot it often starts after us).
+fn tailnet_bind(mut tail: Tailnet, mut poller: std.sys.Poller, mut s: Session) needs { std.sys.Host } {
+    if !tail.on || !tail.listeners.is_empty() { return }
+    let now: u64 = std.sys.Clock.now()
+    if now < tail.next_try { return }
+    tail.next_try = now + TAILNET_RETRY_NS
+    let ip: str = tailnet_ipv4()
+    if ip == "" {
+        if !tail.waiting_logged {
+            log("--tailscale: no Tailscale address yet (is Tailscale running and logged in?); looking again every 15 s")
+            tail.waiting_logged = true
+        }
+        return
+    }
+    let parsed: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(ip) catch { _ => return }
+    let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: parsed, port: tail.port }, std.sys.ListenOptions { backlog: 8 }) catch {
+        std.sys.IoError { kind, .. } => {
+            log("--tailscale: cannot listen on $ip:${tail.port}: ${std.text.show(kind)}")
+            return
+        },
+    }
+    let ok: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: TOKEN_TAILNET }, readable())?
+        true
+    } catch { _ => false }
+    if !ok {
+        log("--tailscale: cannot watch $ip:${tail.port}")
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    s.owner = owner_of(ip)
+    log("listening on $ip:${tail.port} (Tailscale)")
+    if s.owner == "" { log("--tailscale: `tailscale whois` gave no owner for this machine; every device must pair (offsited pair)") }
+    tail.listeners.push(TailListener { fd, addr: ip })
+}
+
+fn close_tailnet(move t: Tailnet) needs { std.sys.Net } {
+    for l in move t.listeners { std.sys.Net.close_quiet(move l.fd) }
+}
+
+/// Whether a connection from the tailnet comes from a device of this machine's own Tailscale user.
+fn same_owner(c: Client, s: Session) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if c.peer == "" || s.owner == "" { return false }
+    owner_of(c.peer) == s.owner
 }
 
 fn reject(mut c: Client, why: str) needs { std.sys.Net } {

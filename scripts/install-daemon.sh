@@ -2,13 +2,14 @@
 # Installs offsited as a per-user service that starts at login and restarts if it exits:
 # a launchd agent on macOS, a systemd user unit on Linux.
 #
-#   scripts/install-daemon.sh --blood-browser PATH | --chrome PATH  [--port N] [--prefix DIR] [--url URL] [--allow-downloads]
+#   scripts/install-daemon.sh --blood-browser PATH | --chrome PATH  [--port N] [--prefix DIR] [--url URL] [--allow-downloads] [--no-tailscale]
 #   scripts/install-daemon.sh --print ...     show the service file, change nothing
 #   scripts/install-daemon.sh --uninstall     stop and remove the service (keeps ~/.offsite)
 #
-# The daemon listens on 127.0.0.1 only (port 7330 by default); clients reach it through an SSH
-# tunnel (`offsite connect ssh:HOST`), so enable Remote Login for this account and restrict it
-# with your tailnet ACLs. The engine is whichever binary you name: --blood-browser (experimental,
+# The daemon listens on 127.0.0.1 and on this machine's Tailscale address (port 7330 by default),
+# never on a plain LAN address. Your own devices on the tailnet connect with `offsite HOST`;
+# others pair once (`offsited pair`). --no-tailscale keeps it on loopback, reached only through
+# `offsite ssh:HOST`. The engine is whichever binary you name: --blood-browser (experimental,
 # controlled test pages only) or --chrome (Chromium). Build first: scripts/build.sh daemon.
 set -eu
 
@@ -19,10 +20,11 @@ blood=""
 port=7330
 url=""
 downloads=""
+tailscale=1
 mode=install
 label=dev.offsite.offsited
 
-usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -32,6 +34,7 @@ while [ $# -gt 0 ]; do
         --prefix) prefix=${2:?}; shift 2 ;;
         --url) url=${2:?}; shift 2 ;;
         --allow-downloads) downloads=1; shift ;;
+        --no-tailscale) tailscale=""; shift ;;
         --print) mode=print; shift ;;
         --uninstall) mode=uninstall; shift ;;
         -h|--help) usage ;;
@@ -79,6 +82,7 @@ else
 fi
 if [ -n "$url" ]; then args=$(printf '%s\n%s\n%s' "$args" --url "$url"); fi
 if [ -n "$downloads" ]; then args=$(printf '%s\n%s' "$args" --allow-downloads); fi
+if [ -n "$tailscale" ]; then args=$(printf '%s\n%s' "$args" --tailscale); fi
 
 xml_escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 
@@ -96,6 +100,11 @@ EOF
     printf '%s\n' "$args" | xml_escape | while IFS= read -r a; do printf '        <string>%s</string>\n' "$a"; done
     cat <<EOF
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -157,4 +166,9 @@ else
 fi
 echo "offsited installed at $bin, listening on $listen; log: $log"
 echo "check it with: $bin doctor && $bin status"
-echo "then on the client: offsite connect ssh:<this host> (it fetches the token over ssh)"
+if [ -n "$tailscale" ]; then
+    echo "then on the client (same Tailscale account): offsite <this machine's Tailscale name>"
+    echo "a device of another account: run '$bin pair' here, then 'offsite pair <name> CODE' there"
+else
+    echo "then on the client: offsite ssh:<this host> (it fetches the token over ssh)"
+fi
