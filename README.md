@@ -38,13 +38,16 @@ does. Closing the shown tab shows its right-hand neighbour (else the left); clos
 from the client or by `window.close()`, opens the start page. TABS lists every tab after each
 change.
 
-Downloads are saved by Chromium into the daemon's download directory under a GUID
-(`Browser.setDownloadBehavior`). The client hears DOWNLOAD progress, and once the file is complete
-the daemon streams it in 256 KiB FILE chunks, never queueing more than 2 MiB ahead so frames keep
+Downloads are off unless the daemon runs with `--allow-downloads` (Chromium is told to deny
+them, and the client sees an error). When on, Chromium saves each file into the daemon's download
+directory under a GUID (`Browser.setDownloadBehavior`), and the finished file is renamed to its
+real name and **stays on the server**. The client hears DOWNLOAD progress and then a `Ready`
+state; nothing reaches the client machine until you press Shift+Cmd+S (EXPORT). The daemon then
+streams the file in 256 KiB FILE chunks, never queueing more than 2 MiB ahead so frames keep
 flowing. The client writes `~/Downloads/<name>.part` and renames it when the last chunk arrives,
 numbering the name (`report (1).pdf`) if it is taken. Both sides reduce the page's suggested
 name to a plain file name (no directories, hidden names or control characters). A client that
-connects mid-transfer gets the file again from the start.
+reconnects mid-transfer hears the download as `Ready` again and can re-export it.
 
 Chromium outlives client connections, so a reconnecting client finds the page as it left it. The
 newest authenticated client wins, so a laptop that lost its network can reconnect at once; the
@@ -139,7 +142,8 @@ Daemon flags:
 | `--profile DIR` | `~/.elsewhere/profile` | Chromium profile (cookies, logins) |
 | `--token-file PATH` | `~/.elsewhere/token` | Shared secret; created when missing |
 | `--db PATH` | `~/.elsewhere/elsewhere.db` | State database: open tabs, history, bookmarks |
-| `--downloads DIR` | `~/.elsewhere/downloads` | Where Chromium saves downloads; each is kept here after it is sent |
+| `--allow-downloads` | off | Let pages download files; they stay on the server until the client exports one |
+| `--downloads DIR` | `~/.elsewhere/downloads` | Where downloaded files are kept |
 | `--fresh` | off | Ignore the saved tabs and start with one tab at `--url` |
 | `--allow-private` | off | Let pages reach loopback, private, link-local and tailnet addresses (local test pages only) |
 | `--size WxH` | `1280x800` | Viewport until a client sends its own |
@@ -173,6 +177,7 @@ Window shortcuts (Cmd on macOS, Ctrl on Linux):
 | C | Copy the page's selection to this machine's clipboard |
 | V | Paste this machine's clipboard into the page |
 | X | Copy the selection here, then cut it in the page |
+| Shift+S | Save the newest download to this machine (it stays on the server too) |
 | D | Bookmark the page, or remove its bookmark (the ☆/★ before the address; clicking it does the same) |
 | T | New tab, with the address ready to type |
 | W | Close the tab |
@@ -210,7 +215,7 @@ Limits:
 - Whatever is on screen can be seen by anything that can see the screen or the client process:
   screen recording, an MDM agent or device administrator, accessibility tools, swap or a memory
   dump. Hiding activity from the machine's administrator is not a goal.
-- Clipboard copies and saved downloads land on the client, on purpose.
+- Clipboard copies, and downloads you explicitly save (Shift+Cmd+S), land on the client.
 
 ### Destination policy
 
@@ -276,7 +281,10 @@ own state):**
 | Click a tab, Ctrl+2, Ctrl+Tab, Ctrl+Shift+Tab | The right tab shown each time (checked by page colour) |
 | Ctrl+T, type a URL, Enter | Third tab opens and loads it |
 | Ctrl+W, a tab's ×, `window.close()` in the last tab | Tab closes, neighbour shown; last close reopens the start page |
-| Click a link to a 3 MB file, then one with `download="../../evil.html"` | Both saved in the client's downloads folder; SHA-256 matches; second named `_.._evil.html` |
+| Click a link to a 3 MB file, then one with `download="../../evil.html"` | Both saved in the client's downloads folder; SHA-256 matches; second named `_.._evil.html` (before export became explicit) |
+| Same 3 MB link without `--allow-downloads` | Refused: nothing written on either side, `downloads are off` shown |
+| With `--allow-downloads`: click it, then Shift+Ctrl+S | File kept on the server as `big file.bin`, client folder empty until the shortcut; then saved, SHA-256 matches |
+| Links, a redirect, an `<img>` and a `fetch()` to loopback and 169.254.169.254 from a public-named page | All blocked by Fetch interception; `blocked: …` shown for navigations |
 | Three tabs, second shown, daemon stopped and started | Same three tabs in order, second shown; `sqlite3` reads the file, integrity `ok` |
 | `connect ssh:mini` with no local token (test sshd on :2222) | Token fetched over ssh, saved 0600; connected through `-L 127.0.0.1:<port>:127.0.0.1:7330` |
 | ssh tunnel killed under a running client | Reconnected within 1 s through a new tunnel |

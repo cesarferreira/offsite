@@ -25,6 +25,7 @@ pub const TAB_CLOSE: u8 = 11
 pub const TAB_SELECT: u8 = 12
 pub const BOOKMARK: u8 = 13
 pub const SUGGEST: u8 = 14
+pub const EXPORT: u8 = 15
 
 // Daemon -> client.
 pub const WELCOME: u8 = 64
@@ -71,6 +72,8 @@ pub enum DownloadState {
     /// Fetched; FILE chunks follow.
     Fetched,
     Failed,
+    /// Fetched and kept on the server; FILE chunks follow only after the client sends EXPORT.
+    Ready,
 }
 
 @derive(Eq, Show)
@@ -97,6 +100,8 @@ pub enum ClientMsg {
     Bookmark,
     /// Omnibar text being typed; answered with SUGGESTIONS.
     Suggest(str),
+    /// Send this finished download (state Ready) to the client in FILE chunks.
+    Export(u32),
     Unknown(u8),
 }
 
@@ -276,6 +281,11 @@ pub fn encode_client(m: ClientMsg, mut out: std.bytes.Bytes) {
             finish(mut out, at)
         },
         ClientMsg.Suggest(q) => text_msg(mut out, SUGGEST, q),
+        ClientMsg.Export(id) => {
+            let at: u64 = begin(mut out, EXPORT)
+            out.push_u32_le(id)
+            finish(mut out, at)
+        },
         ClientMsg.Unknown(k) => {
             let at: u64 = begin(mut out, k)
             finish(mut out, at)
@@ -333,7 +343,7 @@ pub fn encode_server(m: ServerMsg, mut out: std.bytes.Bytes) {
             out.push_u32_le(id)
             out.push_u64_le(received)
             out.push_u64_le(total)
-            out.push_byte(match state { DownloadState.Fetching => 0, DownloadState.Fetched => 1, DownloadState.Failed => 2 })
+            out.push_byte(match state { DownloadState.Fetching => 0, DownloadState.Fetched => 1, DownloadState.Failed => 2, DownloadState.Ready => 3 })
             put_str(mut out, name)
             finish(mut out, at)
         },
@@ -475,6 +485,7 @@ pub fn decode_client(m: Message) -> ClientMsg fails { Malformed } {
         TAB_SELECT => ClientMsg.TabSelect(r.u32()?),
         BOOKMARK => ClientMsg.Bookmark,
         SUGGEST => ClientMsg.Suggest(r.str()?),
+        EXPORT => ClientMsg.Export(r.u32()?),
         k => ClientMsg.Unknown(k),
     }
 }
@@ -534,7 +545,7 @@ pub fn decode_server(m: Message) -> ServerMsg fails { Malformed } {
                     let id: u32 = r.u32()?
                     let received: u64 = r.u64()?
                     let total: u64 = r.u64()?
-                    let state: DownloadState = match r.u8()? { 0 => .Fetching, 1 => .Fetched, 2 => .Failed, _ => fail Malformed { at: 20 } }
+                    let state: DownloadState = match r.u8()? { 0 => .Fetching, 1 => .Fetched, 2 => .Failed, 3 => .Ready, _ => fail Malformed { at: 20 } }
                     ServerMsg.Download { id, name: safe_filename(r.str()?), received, total, state }
                 },
                 STATS => ServerMsg.Stats { quality: r.u8()?, kbit_s: r.u32()?, fps: r.u16()? },

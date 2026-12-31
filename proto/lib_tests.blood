@@ -31,6 +31,7 @@ test "round-trips every client message through a byte-at-a-time stream" {
         ClientMsg.TabSelect(4000000000),
         ClientMsg.Bookmark,
         ClientMsg.Suggest("blo"),
+        ClientMsg.Export(9),
     ]
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for m in sent { encode_client(m, mut out) }
@@ -57,6 +58,7 @@ test "round-trips server messages, including a frame" {
         ServerMsg.Tabs { active: 0, tabs: [] },
         ServerMsg.Download { id: 3, name: "report.pdf", received: 1024, total: 0, state: .Fetching },
         ServerMsg.Download { id: 3, name: "report.pdf", received: 4096, total: 4096, state: .Fetched },
+        ServerMsg.Download { id: 3, name: "report.pdf", received: 4096, total: 4096, state: .Ready },
         ServerMsg.File { id: 3, offset: 0, total: 5, data: [1u8, 2u8, 3u8] },
         ServerMsg.File { id: 3, offset: 3, total: 5, data: [4u8, 5u8] },
         ServerMsg.File { id: 4, offset: 0, total: 0, data: [] },

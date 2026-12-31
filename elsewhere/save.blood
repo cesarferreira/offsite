@@ -41,6 +41,7 @@ pub fn on_download(mut saves: Vec<Saving>, id: u32, name: str, received: u64, to
         _ => {
             if at is .None { saves.push(Saving { id, name: name.clone() }) }
             if state == .Fetched { return "receiving $name (${size_text(total)})" }
+            if state == .Ready { return "$name (${size_text(total)}) is on the server: Shift+Cmd+S saves it here" }
             if total > 0 { "downloading $name ${received * 100 / total}%" } else { "downloading $name (${size_text(received)})" }
         },
     }

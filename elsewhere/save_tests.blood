@@ -6,6 +6,8 @@ test "tracks download progress for the status line" {
     assert on_download(mut saves, 1, "a.zip", 3 * 1024 * 1024, 4 * 1024 * 1024, .Fetching) == "downloading a.zip 75%"
     assert saves.len() == 1
     assert on_download(mut saves, 1, "a.zip", 4 * 1024 * 1024, 4 * 1024 * 1024 + 512 * 1024, .Fetched) == "receiving a.zip (4.5 MB)"
+    assert on_download(mut saves, 1, "a.zip", 0, 2048, .Ready) == "a.zip (2 KB) is on the server: Shift+Cmd+S saves it here"
+    assert saves.len() == 1
     assert on_download(mut saves, 2, "b.bin", 0, 0, .Failed) == "download failed: b.bin"
     assert saves.len() == 1
     assert on_download(mut saves, 1, "a.zip", 0, 0, .Failed) == "download failed: a.zip"

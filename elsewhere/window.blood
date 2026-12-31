@@ -145,6 +145,8 @@ pub struct WinState {
     pub saves: Vec<Saving> = [],
     /// A BOOKMARK was sent, so the next BOOKMARKED answers it (rather than reporting a new page).
     pub bookmark_asked: bool = false,
+    /// The newest download kept on the server, which Shift+Cmd+S saves here (0 = none).
+    pub last_ready: u32 = 0,
     pub download_dir: str = "",
 }
 
@@ -411,6 +413,16 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
                     if st.app.active_tab != 0 { st.outgoing.push(proto.ClientMsg.TabClose(st.app.active_tab)) }
                     true
                 },
+                // Shift+Cmd+S: save the newest download here (it stays on the server too).
+                k if (k == 115 || k == 83) && (e.mods & MOD_SHIFT) != 0 => {
+                    if st.last_ready != 0 {
+                        st.outgoing.push(proto.ClientMsg.Export(st.last_ready))
+                    } else {
+                        set_notice(mut st, "no download to save", 2_000_000_000)
+                        dirty = true
+                    }
+                    true
+                },
                 d if d >= 49 && d <= 57 => {
                     if tab_for_digit(st.app.tabs, (d - 48).cast_unsigned().to_u64()) is .Some(id) { st.outgoing.push(proto.ClientMsg.TabSelect(id)) }
                     true
@@ -496,6 +508,7 @@ fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bo
         },
         proto.ServerMsg.Download { id, name, received, total, state } => {
             let line: str = on_download(mut st.saves, id, name, received, total, state)
+            if state == .Ready { st.last_ready = id }
             set_notice(mut st, line, 4_000_000_000)
             true
         },

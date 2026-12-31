@@ -1,8 +1,9 @@
 namespace elsewhered
 
-// Downloads. Chromium saves each one under the daemon's download directory, named by its GUID
-// (`Browser.setDownloadBehavior` "allowAndName"), and reports progress. A finished file is
-// streamed to the client in FILE chunks, then renamed to its real name on this side too.
+// Downloads, off unless elsewhered runs with --allow-downloads. Chromium saves each one under the
+// daemon's download directory, named by its GUID (`Browser.setDownloadBehavior` "allowAndName"),
+// and reports progress. A finished file is renamed to its real name and stays on the server; it
+// is streamed to the client in FILE chunks only when the client asks (EXPORT).
 
 /// Bytes per FILE message.
 pub const CHUNK: u64 = 256 * 1024
@@ -11,13 +12,21 @@ pub const CHUNK: u64 = 256 * 1024
 pub const FILE_QUEUE: u64 = 2 * 1024 * 1024
 
 @derive(Copy, Eq, Show)
-pub enum Phase { Fetching, Sending }
+pub enum Phase {
+    Fetching,
+    /// On disk at `path`, waiting for an EXPORT.
+    Ready,
+    /// Being sent to the client.
+    Sending,
+}
 
 pub struct Download {
     pub id: u64,
     pub guid: str,
     /// Safe to create as a file name (`proto.safe_filename`).
     pub name: str,
+    /// Where the finished file is kept.
+    pub path: str = "",
     pub received: u64 = 0,
     pub total: u64 = 0,
     pub phase: Phase = .Fetching,
@@ -25,6 +34,18 @@ pub struct Download {
     pub sent: u64 = 0,
     /// When progress was last reported, so a fast download does not flood the client.
     pub reported_ns: u64 = 0,
+}
+
+pub fn download_by_id(list: Vec<Download>, id: u64) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// What a client is told about a download: still fetching, or ready to export.
+pub fn download_state(d: Download) -> proto.DownloadState {
+    if d.phase == .Fetching { .Fetching } else { .Ready }
 }
 
 pub fn download_by_guid(list: Vec<Download>, guid: str) -> Option<u64> {

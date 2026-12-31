@@ -2,7 +2,7 @@
 # Installs elsewhered as a per-user service that starts at login and restarts if it exits:
 # a launchd agent on macOS, a systemd user unit on Linux.
 #
-#   scripts/install-daemon.sh --chrome PATH [--port N] [--prefix DIR] [--url URL]
+#   scripts/install-daemon.sh --chrome PATH [--port N] [--prefix DIR] [--url URL] [--allow-downloads]
 #   scripts/install-daemon.sh --print ...     show the service file, change nothing
 #   scripts/install-daemon.sh --uninstall     stop and remove the service (keeps ~/.elsewhere)
 #
@@ -16,6 +16,7 @@ prefix="$HOME/.local"
 chrome=""
 port=7330
 url=""
+downloads=""
 mode=install
 label=dev.elsewhere.elsewhered
 
@@ -27,6 +28,7 @@ while [ $# -gt 0 ]; do
         --port) port=${2:?}; shift 2 ;;
         --prefix) prefix=${2:?}; shift 2 ;;
         --url) url=${2:?}; shift 2 ;;
+        --allow-downloads) downloads=1; shift ;;
         --print) mode=print; shift ;;
         --uninstall) mode=uninstall; shift ;;
         -h|--help) usage ;;
@@ -67,6 +69,7 @@ log="$HOME/.elsewhere/elsewhered.log"
 # Arguments, one per line, for both service formats.
 args=$(printf '%s\n' "$bin" --listen "$listen" --chrome "$chrome")
 if [ -n "$url" ]; then args=$(printf '%s\n%s\n%s' "$args" --url "$url"); fi
+if [ -n "$downloads" ]; then args=$(printf '%s\n%s' "$args" --allow-downloads); fi
 
 xml_escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 

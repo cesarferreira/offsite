@@ -23,6 +23,8 @@ pub struct Config {
     pub fresh: bool = false,
     /// Let pages reach loopback, private, link-local and tailnet addresses. For local test fixtures.
     pub allow_private: bool = false,
+    /// Let pages download files (kept on the server until the client exports one).
+    pub allow_downloads: bool = false,
     pub width: u64 = 1280,
     pub height: u64 = 800,
     pub quality: u64 = 70,
@@ -34,7 +36,7 @@ pub struct Config {
     pub no_sandbox: bool = false,
 }
 
-const USAGE: str = "usage: elsewhered [--listen HOST:PORT] [--allow-remote-listen] [--chrome PATH] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--allow-private] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--no-sandbox]\n"
+const USAGE: str = "usage: elsewhered [--listen HOST:PORT] [--allow-remote-listen] [--chrome PATH] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--allow-private] [--allow-downloads] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--no-sandbox]\n"
 
 pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
     let c: Config = Config {
@@ -60,6 +62,10 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
         }
         if a == "--fresh" {
             c.fresh = true
+            continue(i + 1)
+        }
+        if a == "--allow-downloads" {
+            c.allow_downloads = true
             continue(i + 1)
         }
         if a == "--allow-private" {
@@ -146,6 +152,7 @@ pub struct Session {
     /// What a new tab opens when the client gives no URL, and when the last tab closes.
     pub start_url: str,
     pub allow_private: bool = false,
+    pub allow_downloads: bool = false,
     pub tabs: Vec<Tab> = [],
     /// The id of the tab being shown (0 while none is attached yet).
     pub active: u64 = 0,
@@ -245,7 +252,7 @@ fn run(cfg: Config) needs { std.sys.Host }
     cdp.trace = std.sys.Env.var("ELSEWHERED_TRACE_CDP") is .Some(_)
     defer cdp.close()
 
-    let s: Session = Session { width: cfg.width, height: cfg.height, start_url: cfg.start_url.clone(), device_scale: cfg.device_scale, download_dir: cfg.download_dir.clone(), allow_private: cfg.allow_private }
+    let s: Session = Session { width: cfg.width, height: cfg.height, start_url: cfg.start_url.clone(), device_scale: cfg.device_scale, download_dir: cfg.download_dir.clone(), allow_private: cfg.allow_private, allow_downloads: cfg.allow_downloads }
     s.input.mac = std.os.target() == .MacOs
     let existing: str = cdp.call("Target.getTargets", "{}", false)?
     let infos: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(existing).view_of()).field("targetInfos")?
@@ -262,7 +269,8 @@ fn run(cfg: Config) needs { std.sys.Host }
     for t in s.foreign { let _ = cdp.send("Target.closeTarget", target_params(t), false)? }
     std.sys.Fs.make_dir_all(cfg.download_dir)?
     let dl: std.bytes.Bytes = std.bytes.Bytes.new()
-    dl.push_str("{\"behavior\":\"allowAndName\",\"eventsEnabled\":true,\"downloadPath\":")
+    dl.push_str(if cfg.allow_downloads { "{\"behavior\":\"allowAndName\"" } else { "{\"behavior\":\"deny\"" })
+    dl.push_str(",\"eventsEnabled\":true,\"downloadPath\":")
     std.json.push_str(mut dl, cfg.download_dir)
     dl.push_str("}")
     let _ = cdp.call("Browser.setDownloadBehavior", dl.to_str()?, false)?
@@ -524,10 +532,11 @@ fn promote(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clie
     if title != "" { proto.encode_server(proto.ServerMsg.Title(title), mut clients[i].out) }
     proto.encode_server(tabs_msg(s.tabs, s.active), mut clients[i].out)
     s.bookmark_check = true
-    // A new client starts every download over: it may not have seen any of them.
+    // A new client hears of every download; one being sent to the old client waits for a new EXPORT.
     for d in mut s.downloads {
         d.sent = 0
-        proto.encode_server(download_msg(d, if d.phase == .Sending { .Fetched } else { .Fetching }), mut clients[i].out)
+        if d.phase == .Sending { d.phase = .Ready }
+        proto.encode_server(download_msg(d, download_state(d)), mut clients[i].out)
     }
     s.frames = 0
     s.pending_input_ns = 0
@@ -688,6 +697,17 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, 
                 },
             }
             proto.encode_server(proto.ServerMsg.Suggestions { query: q.clone(), items }, mut c.out)
+            .None
+        },
+        proto.ClientMsg.Export(id) => {
+            match download_by_id(s.downloads, id.to_u64()) {
+                .Some(k) if s.downloads[k].phase == .Ready => {
+                    s.downloads[k].phase = .Sending
+                    s.downloads[k].sent = 0
+                    proto.encode_server(download_msg(s.downloads[k], .Fetched), mut c.out)
+                },
+                _ => proto.encode_server(proto.ServerMsg.Error("no finished download $id to save"), mut c.out),
+            }
             .None
         },
         proto.ClientMsg.TabSelect(id) => {
@@ -986,6 +1006,12 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             flush(mut clients[i], mut cdp, mut adapt)?
         },
         "Browser.downloadWillBegin" => {
+            if !s.allow_downloads {
+                log("refused a download: downloads are off")
+                tell(mut clients, proto.ServerMsg.Error("downloads are off on the server (elsewhered --allow-downloads)"))
+                if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
+                return
+            }
             let d: Download = Download {
                 id: s.next_download,
                 guid: params.opt_str("guid")? ?? "",
@@ -1009,9 +1035,20 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
                 let size: u64 = try { std.sys.Fs.stat(path)?.len } catch { _ => s.downloads[k].received }
                 s.downloads[k].total = size
                 s.downloads[k].received = size
-                s.downloads[k].phase = .Sending
+                let kept: str = unique_path(s.download_dir, s.downloads[k].name)
+                let named: bool = try {
+                    std.sys.Fs.rename(path, kept)?
+                    true
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        log("cannot name download ${s.downloads[k].id}: ${std.text.show(kind)}")
+                        false
+                    },
+                }
+                s.downloads[k].path = if named { kept } else { path }
+                s.downloads[k].phase = .Ready
                 log("download ${s.downloads[k].id} finished ($size bytes)")
-                tell(mut clients, download_msg(s.downloads[k], .Fetched))
+                tell(mut clients, download_msg(s.downloads[k], .Ready))
             } else if state == "canceled" {
                 log("download ${s.downloads[k].id} failed")
                 tell(mut clients, download_msg(s.downloads[k], .Failed))
@@ -1127,7 +1164,7 @@ fn pump_downloads(mut s: Session, mut c: Client) -> bool needs { std.sys.Fs, std
     loop {
         if c.out.len() - c.out_at >= FILE_QUEUE { break }
         let .Some(k) = first_sending(s.downloads) else { break }
-        let path: str = std.path.join(s.download_dir, s.downloads[k].guid)
+        let path: str = s.downloads[k].path.clone()
         let n: u64 = next_chunk_len(s.downloads[k])
         let data: Vec<u8> = if n == 0 { [] } else {
             read_chunk(path, s.downloads[k].sent, n) catch {
@@ -1144,10 +1181,9 @@ fn pump_downloads(mut s: Session, mut c: Client) -> bool needs { std.sys.Fs, std
         s.downloads[k].sent += n
         queued = true
         if s.downloads[k].sent >= s.downloads[k].total {
-            let kept: str = unique_path(s.download_dir, s.downloads[k].name)
-            std.sys.Fs.rename(path, kept) catch { _ => {} }
+            // Still on the server, so it can be saved again.
+            s.downloads[k].phase = .Ready
             log("sent download ${s.downloads[k].id} to the client")
-            s.downloads = without_download(s.downloads, k)
         }
     }
     queued
