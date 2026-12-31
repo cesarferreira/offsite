@@ -86,14 +86,22 @@ priv fn Cdp.flush(mut c: Cdp) needs { std.sys.Net, std.sys.Clock } fails { std.s
     }
 }
 
-/// Sends a command, to the page session when `page` is true. Returns its id.
+/// Sends a command, to the active page's session when `page` is true. Returns its id.
 pub fn Cdp.send(mut c: Cdp, method: str, params: str, page: bool) -> u64
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    let session: str = if page { c.session.clone() } else { "" }
+    c.send_to(method, params, session)?
+}
+
+/// Sends a command to one session ("" for the browser itself). Returns its id.
+pub fn Cdp.send_to(mut c: Cdp, method: str, params: str, session: str) -> u64
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
     let id: u64 = c.next_id
     c.next_id += 1
     let m: str = "{\"id\":$id,\"method\":\"$method\""
-    if page { m.push(",\"sessionId\":\"${c.session}\"") }
+    if session != "" { m.push(",\"sessionId\":\"$session\"") }
     m.push(",\"params\":$params}")
     if c.trace { std.sys.Stdio.eprintln("elsewhered: cdp> $method $params") }
     c.ws.send_text(m, mask()?)?

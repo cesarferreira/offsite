@@ -20,6 +20,9 @@ pub const NAV: u8 = 6
 pub const VIEWPORT: u8 = 7
 pub const PING: u8 = 8
 pub const COPY: u8 = 9
+pub const TAB_NEW: u8 = 10
+pub const TAB_CLOSE: u8 = 11
+pub const TAB_SELECT: u8 = 12
 
 // Daemon -> client.
 pub const WELCOME: u8 = 64
@@ -32,6 +35,7 @@ pub const PONG: u8 = 70
 pub const CLIPBOARD: u8 = 71
 pub const STATS: u8 = 72
 pub const BYE: u8 = 73
+pub const TABS: u8 = 74
 
 // Messages above this are refused, so a corrupt length cannot make a peer allocate gigabytes.
 pub const MAX_MESSAGE: u64 = 32 * 1024 * 1024
@@ -68,7 +72,21 @@ pub enum ClientMsg {
     Ping(u64),
     /// Copy the page's current selection; answered with CLIPBOARD.
     Copy,
+    /// Open a tab at `url` ("" for the daemon's start page) and switch to it.
+    TabNew(str),
+    /// Close the tab with this id (ids come from TABS).
+    TabClose(u32),
+    /// Show the tab with this id.
+    TabSelect(u32),
     Unknown(u8),
+}
+
+/// One tab as TABS lists it.
+@derive(Eq, Show)
+pub struct TabInfo {
+    pub id: u32,
+    pub title: str,
+    pub url: str,
 }
 
 @derive(Eq, Show)
@@ -85,6 +103,9 @@ pub enum ServerMsg {
     Stats { quality: u8, kbit_s: u32, fps: u16 },
     /// The daemon is closing this connection on purpose (a newer client took over); do not reconnect.
     Bye(str),
+    /// Every open tab in strip order, and the id of the one being streamed. Sent on connect and
+    /// whenever a tab opens, closes, switches, or changes title or URL.
+    Tabs { active: u32, tabs: Vec<TabInfo> },
     Unknown(u8),
 }
 
@@ -203,6 +224,17 @@ pub fn encode_client(m: ClientMsg, mut out: std.bytes.Bytes) {
             let at: u64 = begin(mut out, COPY)
             finish(mut out, at)
         },
+        ClientMsg.TabNew(u) => text_msg(mut out, TAB_NEW, u),
+        ClientMsg.TabClose(id) => {
+            let at: u64 = begin(mut out, TAB_CLOSE)
+            out.push_u32_le(id)
+            finish(mut out, at)
+        },
+        ClientMsg.TabSelect(id) => {
+            let at: u64 = begin(mut out, TAB_SELECT)
+            out.push_u32_le(id)
+            finish(mut out, at)
+        },
         ClientMsg.Unknown(k) => {
             let at: u64 = begin(mut out, k)
             finish(mut out, at)
@@ -237,6 +269,17 @@ pub fn encode_server(m: ServerMsg, mut out: std.bytes.Bytes) {
         },
         ServerMsg.Clipboard(t) => text_msg(mut out, CLIPBOARD, t),
         ServerMsg.Bye(t) => text_msg(mut out, BYE, t),
+        ServerMsg.Tabs { active, tabs } => {
+            let at: u64 = begin(mut out, TABS)
+            out.push_u32_le(active)
+            out.push_u32_le(tabs.len().to_u32())
+            for t in tabs {
+                out.push_u32_le(t.id)
+                put_str(mut out, t.title)
+                put_str(mut out, t.url)
+            }
+            finish(mut out, at)
+        },
         ServerMsg.Stats { quality, kbit_s, fps } => {
             let at: u64 = begin(mut out, STATS)
             out.push_byte(quality)
@@ -349,6 +392,9 @@ pub fn decode_client(m: Message) -> ClientMsg fails { Malformed } {
         VIEWPORT => ClientMsg.Viewport { width: r.u32()?, height: r.u32()?, scale: r.u8()? },
         PING => ClientMsg.Ping(r.u64()?),
         COPY => ClientMsg.Copy,
+        TAB_NEW => ClientMsg.TabNew(r.str()?),
+        TAB_CLOSE => ClientMsg.TabClose(r.u32()?),
+        TAB_SELECT => ClientMsg.TabSelect(r.u32()?),
         k => ClientMsg.Unknown(k),
     }
 }
@@ -370,6 +416,16 @@ pub fn decode_server(m: Message) -> ServerMsg fails { Malformed } {
                 PONG => ServerMsg.Pong(r.u64()?),
                 CLIPBOARD => ServerMsg.Clipboard(r.str()?),
                 BYE => ServerMsg.Bye(r.str()?),
+                TABS => {
+                    let active: u32 = r.u32()?
+                    let n: u32 = r.u32()?
+                    let tabs: Vec<TabInfo> = []
+                    for _ in 0..n.to_u64() {
+                        let id: u32 = r.u32()?
+                        tabs.push(TabInfo { id, title: r.str()?, url: r.str()? })
+                    }
+                    ServerMsg.Tabs { active, tabs }
+                },
                 STATS => ServerMsg.Stats { quality: r.u8()?, kbit_s: r.u32()?, fps: r.u16()? },
                 k => ServerMsg.Unknown(k),
             }

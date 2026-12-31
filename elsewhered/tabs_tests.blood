@@ -1,0 +1,42 @@
+namespace elsewhered
+
+fn three_tabs() -> Vec<Tab> {
+    [
+        Tab { id: 1, target_id: "A", session: "s1", url: "https://a/", title: "A" },
+        Tab { id: 2, target_id: "B", session: "s2", url: "https://b/" },
+        Tab { id: 3, target_id: "C", session: "s3", url: "https://c/", title: "C" },
+    ]
+}
+
+test "finds tabs by id, target and attach command" {
+    let tabs: Vec<Tab> = three_tabs()
+    tabs.push(Tab { id: 4, target_id: "D", attach_id: 17 })
+    assert tab_by_id(tabs, 3) == .Some(2)
+    assert tab_by_id(tabs, 9) == .None
+    assert tab_by_target(tabs, "B") == .Some(1)
+    assert tab_by_attach(tabs, 17) == .Some(3)
+    // 0 means "no attach in flight", never a match.
+    assert tab_by_attach(tabs, 0) == .None
+}
+
+test "lists only attached tabs" {
+    let tabs: Vec<Tab> = three_tabs()
+    tabs.push(Tab { id: 4, target_id: "D", attach_id: 17 })
+    let m: proto.ServerMsg = tabs_msg(tabs, 2)
+    let .Tabs { active, tabs: list } = m else { assert false; return }
+    assert active == 2
+    assert list.len() == 3
+    assert list[1] == proto.TabInfo { id: 2, title: "", url: "https://b/" }
+}
+
+test "picks the right neighbour, then the left, after a close" {
+    let tabs: Vec<Tab> = three_tabs()
+    assert successor(tabs, 0) == .Some(2)
+    assert successor(tabs, 1) == .Some(3)
+    assert successor(tabs, 2) == .Some(2)
+    tabs[1].session = ""
+    assert successor(tabs, 0) == .Some(3)
+    assert successor(tabs, 2) == .Some(1)
+    let one: Vec<Tab> = [Tab { id: 1, target_id: "A", session: "s1" }]
+    assert successor(one, 0) == .None
+}

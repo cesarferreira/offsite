@@ -5,9 +5,12 @@ namespace elsewhere
 //
 // Shortcuts (Cmd on macOS, Ctrl on Linux): L edit address, [ back, ] forward, R reload,
 // C copy the page selection to this machine's clipboard, V paste this machine's clipboard,
-// X copy then cut. Everything else goes to the page.
+// X copy then cut, T new tab, W close tab, 1-8 that tab, 9 the last tab, Ctrl+Tab and
+// Ctrl+Shift+Tab next and previous tab. Everything else goes to the page.
 
 pub const TOOLBAR_H: f32 = 36.0
+/// Everything above the page: the tab strip and the address bar.
+pub const CHROME_H: f32 = 66.0
 
 /// How long the window size must hold still before the page is resized to it.
 const RESIZE_SETTLE_NS: u64 = 150_000_000
@@ -24,6 +27,10 @@ pub struct Viewer {
     pub editing: bool,
     pub draft: str,
     pub status: str,
+    pub tabs: Vec<proto.TabInfo> = [],
+    pub active_tab: u32 = 0,
+    /// The window's width in points, which the tab strip divides between tabs.
+    pub win_w: f32 = 1280.0,
 }
 
 impl ui.App<Msg> for Viewer {
@@ -31,7 +38,28 @@ impl ui.App<Msg> for Viewer {
         let bar: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1f2023, 1.0)), pad: ui.Insets.xy(12.0, 9.0) })
         let addr: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(if s.editing { 0xffffff } else { 0xc8c8c8 }, 1.0)) })
         let stat: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x8a8a8a, 1.0)) })
+        let strip: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x111214, 1.0)) })
+        let tab_on: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1f2023, 1.0)), pad: ui.Insets.xy(10.0, 7.0) })
+        let tab_off: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x17181a, 1.0)), pad: ui.Insets.xy(10.0, 7.0) })
+        let label_on: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xe8e8e8, 1.0)) })
+        let label_off: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x8a8a8a, 1.0)) })
+        let tw: f32 = tab_width(s.win_w, s.tabs.len())
         v.col("root", ui.Box { gap: 0.0 }) { mut v =>
+            v.row("strip", ui.Box { w: .Fill, h: .Fixed(TABBAR_H), gap: 0.0, style: strip }) { mut v =>
+                for i in 0..s.tabs.len() {
+                    let t: proto.TabInfo = s.tabs[i].clone()
+                    let on: bool = t.id == s.active_tab
+                    v.row("tab${t.id}", ui.Box { w: .Fixed(tw), h: .Fixed(TABBAR_H), gap: 0.0, style: if on { tab_on } else { tab_off } }) { mut v =>
+                        v.row("label${t.id}", ui.Box { w: .Fixed(tw - CLOSE_W - 10.0), gap: 0.0 }) { mut v =>
+                            v.text("name${t.id}", tab_label(t, tw), if on { label_on } else { label_off })
+                        }
+                        v.text("close${t.id}", "×", label_off)
+                    }
+                }
+                v.row("new", ui.Box { w: .Fixed(NEW_TAB_W), h: .Fixed(TABBAR_H), gap: 0.0, style: tab_off }) { mut v =>
+                    v.text("plus", "+", label_off)
+                }
+            }
             v.row("bar", ui.Box { w: .Fill, h: .Fixed(TOOLBAR_H), gap: 12.0, style: bar }) { mut v =>
                 let shown: str = if s.editing { "Go to: ${s.draft}|" } else { s.url.clone() }
                 v.text("addr", shown, addr)
@@ -56,7 +84,7 @@ pub struct WindowConfig {
 /// Everything the window keeps across connections.
 pub struct WinState {
     pub app: Viewer,
-    pub mapper: Mapper = Mapper { top: TOOLBAR_H },
+    pub mapper: Mapper = Mapper { top: CHROME_H },
     pub scale: u8 = 1,
     /// The viewport (points, below the toolbar) the daemon was last told about.
     pub view_w: u32 = 1280,
@@ -107,10 +135,10 @@ pub fn run_window(cfg: WindowConfig) -> u8
     let height: f32 = 800.0
     // --screenshot renders offscreen, so the whole client pipeline is checkable without a display.
     let mode: ui.SurfaceMode = if cfg.screenshot != "" { .Headless { scale: .Scale1x } } else { .Standard {} }
-    let sh: ui.Window = ui.Window.open(width, height + TOOLBAR_H, "Elsewhere", .Dark, mode)
+    let sh: ui.Window = ui.Window.open(width, height + CHROME_H, "Elsewhere", .Dark, mode)
     if !sh.is_open() { return 2 }
     defer sh.close()
-    let w: ui.Scene<Msg> = ui.Scene.new<Msg>(width, height + TOOLBAR_H)
+    let w: ui.Scene<Msg> = ui.Scene.new<Msg>(width, height + CHROME_H)
     let st: WinState = WinState {
         app: Viewer { frame: ui.ImageId.none(), fw: width, fh: height, url: "", title: "", editing: false, draft: "", status: "connecting to ${cfg.addr}" },
         view_w: width.to_u32(),
@@ -167,7 +195,7 @@ fn idle(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, until: u64) -
 
 fn note_resize(mut st: WinState, e: ui.engine.HostEvent) needs { std.sys.Clock } {
     st.resize_w = (e.a / 16).cast_unsigned()
-    st.resize_h = std.num.max(e.b / 16 - TOOLBAR_H.to_i32(), 1).cast_unsigned()
+    st.resize_h = std.num.max(e.b / 16 - CHROME_H.to_i32(), 1).cast_unsigned()
     st.resize_at = std.sys.Clock.now()
 }
 
@@ -219,6 +247,37 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
             note_resize(mut st, e)
             continue
         }
+        if e.kind == EV_DOWN {
+            let x: f32 = e.a.to_f32() / 16.0
+            let y: f32 = e.b.to_f32() / 16.0
+            if y < TABBAR_H {
+                match strip_hit(st.app.tabs, st.app.win_w, x) {
+                    StripHit.Select(id) => st.outgoing.push(proto.ClientMsg.TabSelect(id)),
+                    StripHit.Close(id) => st.outgoing.push(proto.ClientMsg.TabClose(id)),
+                    StripHit.New => {
+                        st.outgoing.push(proto.ClientMsg.TabNew(""))
+                        st.app.editing = true
+                        st.app.draft = ""
+                        dirty = true
+                    },
+                    StripHit.Nothing => {},
+                }
+                continue
+            }
+            if y < CHROME_H {
+                // A click on the address bar edits it, as Cmd+L does.
+                st.app.editing = true
+                st.app.draft = ""
+                dirty = true
+                continue
+            }
+        }
+        if e.kind == EV_KEY && e.a == 9 && (e.mods & (MOD_CMD | MOD_CTRL)) != 0 {
+            if tab_cycle(st.app.tabs, st.app.active_tab, (e.mods & MOD_SHIFT) == 0) is .Some(id) {
+                st.outgoing.push(proto.ClientMsg.TabSelect(id))
+            }
+            continue
+        }
         if st.app.editing {
             if edit_address(mut st.app, e) is .Some(url) { st.outgoing.push(proto.ClientMsg.Nav { kind: .Go, url }) }
             dirty = true
@@ -239,6 +298,22 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
                 },
                 // Cut: grab the selection first, then let the page delete it.
                 120 => { st.outgoing.push(proto.ClientMsg.Copy); false },
+                // New tab, address bar ready for typing, as in browsers.
+                116 => {
+                    st.outgoing.push(proto.ClientMsg.TabNew(""))
+                    st.app.editing = true
+                    st.app.draft = ""
+                    dirty = true
+                    true
+                },
+                119 => {
+                    if st.app.active_tab != 0 { st.outgoing.push(proto.ClientMsg.TabClose(st.app.active_tab)) }
+                    true
+                },
+                d if d >= 49 && d <= 57 => {
+                    if tab_for_digit(st.app.tabs, (d - 48).cast_unsigned().to_u64()) is .Some(id) { st.outgoing.push(proto.ClientMsg.TabSelect(id)) }
+                    true
+                },
                 _ => false,
             }
             if handled { continue }
@@ -250,7 +325,8 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
         st.outgoing.push(proto.ClientMsg.Viewport { width: st.resize_w, height: st.resize_h, scale: st.scale })
         st.view_w = st.resize_w
         st.view_h = st.resize_h
-        w.input(mut st.app, ui.Input.Resize { width: st.resize_w.to_f32(), height: st.resize_h.to_f32() + TOOLBAR_H })
+        st.app.win_w = st.resize_w.to_f32()
+        w.input(mut st.app, ui.Input.Resize { width: st.resize_w.to_f32(), height: st.resize_h.to_f32() + CHROME_H })
         st.resize_at = 0
         dirty = true
     }
@@ -312,6 +388,11 @@ fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bo
         proto.ServerMsg.Clipboard(t) => {
             let ok: bool = sh.clipboard_write(t)
             set_notice(mut st, if ok { "copied ${t.len()} bytes" } else { "could not write the clipboard" }, 2_000_000_000)
+            true
+        },
+        proto.ServerMsg.Tabs { active, tabs } => {
+            st.app.active_tab = active
+            st.app.tabs = tabs
             true
         },
         proto.ServerMsg.Stats { quality, kbit_s, .. } => {

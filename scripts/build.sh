@@ -26,5 +26,6 @@ esac
 if [ "$what" = all ]; then
     # The native test engine fails to link on Blood 0.0.19 (see README); the VM engine works.
     blood test --engine vm proto/lib_tests.blood elsewhered/input_tests.blood \
-        elsewhered/adapt_tests.blood elsewhere/keys_tests.blood
+        elsewhered/adapt_tests.blood elsewhered/tabs_tests.blood \
+        elsewhere/keys_tests.blood elsewhere/strip_tests.blood
 fi

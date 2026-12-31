@@ -26,6 +26,9 @@ test "round-trips every client message through a byte-at-a-time stream" {
         ClientMsg.Viewport { width: 1440, height: 900, scale: 2 },
         ClientMsg.Ping(1234567890123),
         ClientMsg.Copy,
+        ClientMsg.TabNew("https://example.org/"),
+        ClientMsg.TabClose(3),
+        ClientMsg.TabSelect(4000000000),
     ]
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for m in sent { encode_client(m, mut out) }
@@ -48,6 +51,8 @@ test "round-trips server messages, including a frame" {
         ServerMsg.Clipboard("copied text"),
         ServerMsg.Stats { quality: 55, kbit_s: 18000, fps: 30 },
         ServerMsg.Bye("replaced by a newer client"),
+        ServerMsg.Tabs { active: 2, tabs: [TabInfo { id: 1, title: "One", url: "https://a/" }, TabInfo { id: 2, title: "", url: "about:blank" }] },
+        ServerMsg.Tabs { active: 0, tabs: [] },
     ]
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for m in sent { encode_server(m, mut out) }

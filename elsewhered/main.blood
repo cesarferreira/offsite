@@ -117,9 +117,16 @@ pub struct Session {
     pub scale: u64 = 1,
     /// What Chromium renders at (`--device-scale`); frames for a 1x client are downscaled.
     pub device_scale: u64 = 1,
-    pub url: str,
-    pub title: str = "",
-    pub target_id: str = "",
+    /// What a new tab opens when the client gives no URL, and when the last tab closes.
+    pub start_url: str,
+    pub tabs: Vec<Tab> = [],
+    /// The id of the tab being shown (0 while none is attached yet).
+    pub active: u64 = 0,
+    pub next_tab: u64 = 1,
+    /// A tab the client asked to switch to, applied at the end of the step (0 = none).
+    pub select: u64 = 0,
+    /// Page targets that existed before we started (Chromium's own blank page): closed, not adopted.
+    pub foreign: Vec<str> = [],
     /// When the oldest input not yet answered by a frame was dispatched (0 = none).
     pub pending_input_ns: u64 = 0,
     pub frames: u64 = 0,
@@ -186,17 +193,19 @@ fn run(cfg: Config) needs { std.sys.Host }
     cdp.trace = std.sys.Env.var("ELSEWHERED_TRACE_CDP") is .Some(_)
     defer cdp.close()
 
-    let s: Session = Session { width: cfg.width, height: cfg.height, url: cfg.start_url.clone(), device_scale: cfg.device_scale }
+    let s: Session = Session { width: cfg.width, height: cfg.height, start_url: cfg.start_url.clone(), device_scale: cfg.device_scale }
     s.input.mac = std.os.target() == .MacOs
-    let target: str = cdp.call("Target.createTarget", "{\"url\":\"about:blank\"}", false)?
-    s.target_id = std.json.Cursor.new(std.bytes.of_str(target).view_of()).field("targetId")?.as_str()?
-    let attached: str = cdp.call("Target.attachToTarget", "{\"targetId\":\"${s.target_id}\",\"flatten\":true}", false)?
-    cdp.session = std.json.Cursor.new(std.bytes.of_str(attached).view_of()).field("sessionId")?.as_str()?
-    // Title and URL changes (including same-document navigations) arrive as targetInfoChanged.
+    let existing: str = cdp.call("Target.getTargets", "{}", false)?
+    let infos: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(existing).view_of()).field("targetInfos")?
+    loop {
+        let .Some(info) = infos.next_elem()? else { break }
+        if (info.opt_str("type")? ?? "") == "page" { s.foreign.push(info.opt_str("targetId")? ?? "") }
+    }
+    // New tabs, popups, and title or URL changes (including same-document navigations) arrive as
+    // Target events from here on.
     let _ = cdp.call("Target.setDiscoverTargets", "{\"discover\":true}", false)?
-    let _ = cdp.call("Page.enable", "{}", true)?
-    let _ = cdp.call("Emulation.setDeviceMetricsOverride", metrics_params(s.width, s.height, s.device_scale), true)?
-    let _ = cdp.call(nav_call(.Go, cfg.start_url).method, nav_call(.Go, cfg.start_url).params, true)?
+    for t in s.foreign { let _ = cdp.send("Target.closeTarget", target_params(t), false)? }
+    open_tab(mut cdp, cfg.start_url)?
 
     let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 8 })?
     defer std.sys.Net.close_quiet(move listener)
@@ -321,7 +330,7 @@ fn step(
         }
         if adapt.tick(now) is .Some(w) {
             // Headless Chromium reports script title changes nowhere else, so read them once a second.
-            if s.title_id == 0 {
+            if s.title_id == 0 && cdp.session != "" {
                 let tc: CdpCall = title_call()
                 s.title_id = cdp.send(tc.method, tc.params, true)?
             }
@@ -329,14 +338,19 @@ fn step(
             proto.encode_server(msg, mut clients[i].out)
             if w.changed {
                 log("link busy ${w.busy_permille / 10}% at ${w.kbit_s} kbit/s, ${w.fps} fps: quality now ${w.quality}")
-                restart_screencast(mut cdp, s, adapt.quality)?
+                if s.streaming { restart_screencast(mut cdp, s, adapt.quality)? }
             }
             flush(mut clients[i], mut cdp, mut adapt)?
         }
     }
+    if s.select != 0 {
+        let id: u64 = s.select
+        s.select = 0
+        activate(mut cdp, mut s, mut adapt, mut clients, id)?
+    }
     if s.restart {
         s.restart = false
-        if active(clients) is .Some(_) {
+        if active(clients) is .Some(_) && cdp.session != "" {
             restart_screencast(mut cdp, s, adapt.quality)?
             s.streaming = true
         }
@@ -401,14 +415,23 @@ fn promote(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clie
         }
     }
     log("client ${clients[i].id} authenticated")
-    proto.encode_server(proto.ServerMsg.Welcome { version: proto.VERSION, width: s.width.to_u32(), height: s.height.to_u32(), scale: s.scale.to_u8(), url: s.url.clone() }, mut clients[i].out)
-    if s.title != "" { proto.encode_server(proto.ServerMsg.Title(s.title.clone()), mut clients[i].out) }
+    let url: str = ""
+    let title: str = ""
+    if tab_by_id(s.tabs, s.active) is .Some(t) {
+        url = s.tabs[t].url.clone()
+        title = s.tabs[t].title.clone()
+    }
+    proto.encode_server(proto.ServerMsg.Welcome { version: proto.VERSION, width: s.width.to_u32(), height: s.height.to_u32(), scale: s.scale.to_u8(), url }, mut clients[i].out)
+    if title != "" { proto.encode_server(proto.ServerMsg.Title(title), mut clients[i].out) }
+    proto.encode_server(tabs_msg(s.tabs, s.active), mut clients[i].out)
     s.frames = 0
     s.pending_input_ns = 0
     s.input.buttons = 0
     adapt.reset(std.sys.Clock.now())
-    restart_screencast(mut cdp, s, adapt.quality)?
-    s.streaming = true
+    if cdp.session != "" {
+        restart_screencast(mut cdp, s, adapt.quality)?
+        s.streaming = true
+    }
     flush(mut clients[i], mut cdp, mut adapt)?
 }
 
@@ -509,8 +532,23 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg)
             .None
         },
         proto.ClientMsg.Copy => {
+            if cdp.session == "" { return }
             let cc: CdpCall = copy_call()
             s.copy_id = cdp.send(cc.method, cc.params, true)?
+            .None
+        },
+        proto.ClientMsg.TabNew(u) => {
+            open_tab(mut cdp, if u.trim() == "" { s.start_url.clone() } else { normalize_url(u) })?
+            .None
+        },
+        proto.ClientMsg.TabClose(id) => {
+            if tab_by_id(s.tabs, id.to_u64()) is .Some(t) {
+                let _ = cdp.send("Target.closeTarget", target_params(s.tabs[t].target_id), false)?
+            }
+            .None
+        },
+        proto.ClientMsg.TabSelect(id) => {
+            s.select = id.to_u64()
             .None
         },
         proto.ClientMsg.Viewport { width, height, scale } => {
@@ -521,13 +559,16 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg)
                 s.width = w
                 s.height = h
                 s.scale = sc
-                let _ = cdp.send("Emulation.setDeviceMetricsOverride", metrics_params(w, h, s.device_scale), true)?
-                s.restart = true
+                if cdp.session != "" {
+                    let _ = cdp.send("Emulation.setDeviceMetricsOverride", metrics_params(w, h, s.device_scale), true)?
+                    s.restart = true
+                }
             }
             .None
         },
         _ => .None,
     }
+    if cdp.session == "" { return }
     if call is .Some(cc) {
         if cc.is_input && s.pending_input_ns == 0 { s.pending_input_ns = std.sys.Clock.now() }
         let _ = cdp.send(cc.method, cc.params, true)?
@@ -576,6 +617,105 @@ fn flush(mut c: Client, mut cdp: Cdp, mut adapt: Adapt)
     }
 }
 
+fn target_params(target_id: str) -> str {
+    "{\"targetId\":\"$target_id\"}"
+}
+
+/// Asks Chromium for a new tab. It is adopted (and shown) when its `targetCreated` arrives.
+fn open_tab(mut cdp: Cdp, url: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_str("{\"url\":")
+    std.json.push_str(mut p, url)
+    p.push_str("}")
+    let _ = cdp.send("Target.createTarget", p.to_str() ?? "{}", false)?
+}
+
+/// Queues a message for the active client, if there is one.
+fn tell(mut clients: Vec<Client>, msg: proto.ServerMsg) {
+    if active(clients) is .Some(i) { proto.encode_server(msg, mut clients[i].out) }
+}
+
+/// Shows tab `id`: the screencast moves to its session, and the client hears its URL, title and
+/// the tab list.
+fn activate(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Client>, id: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    let .Some(t) = tab_by_id(s.tabs, id) else { return }
+    if s.tabs[t].session == "" { return }
+    if cdp.session != "" && cdp.session != s.tabs[t].session {
+        // Frames from the old tab still queued for the client: ack them to their own session now,
+        // since later acks go to the new one.
+        for c in mut clients {
+            for a in c.acks { let _ = cdp.send("Page.screencastFrameAck", "{\"sessionId\":${a.sid}}", true)? }
+            c.acks.clear()
+        }
+        if s.streaming { let _ = cdp.send("Page.stopScreencast", "{}", true)? }
+    }
+    s.streaming = false
+    s.active = id
+    cdp.session = s.tabs[t].session.clone()
+    s.input.buttons = 0
+    s.pending_input_ns = 0
+    s.title_id = 0
+    s.copy_id = 0
+    log("showing ${tab_name(s.tabs[t])}")
+    // The viewport may have changed while this tab was in the background.
+    let _ = cdp.send("Emulation.setDeviceMetricsOverride", metrics_params(s.width, s.height, s.device_scale), true)?
+    let _ = cdp.send("Page.bringToFront", "{}", true)?
+    let .Some(i) = active(clients) else { return }
+    proto.encode_server(proto.ServerMsg.Url(s.tabs[t].url.clone()), mut clients[i].out)
+    proto.encode_server(proto.ServerMsg.Title(s.tabs[t].title.clone()), mut clients[i].out)
+    proto.encode_server(tabs_msg(s.tabs, s.active), mut clients[i].out)
+    restart_screencast(mut cdp, s, adapt.quality)?
+    s.streaming = true
+    flush(mut clients[i], mut cdp, mut adapt)?
+}
+
+/// Forgets a tab Chromium closed. Closing the shown tab shows its neighbour; closing the last one
+/// opens the start page, since the window must show something.
+fn remove_tab(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Client>, t: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    let was_active: bool = s.tabs[t].id == s.active
+    let next: Option<u64> = if was_active { successor(s.tabs, t) } else { .None }
+    log("closed ${tab_name(s.tabs[t])}")
+    let kept: Vec<Tab> = []
+    for j in 0..s.tabs.len() {
+        if j != t { kept.push(s.tabs[j].clone()) }
+    }
+    s.tabs = kept
+    if was_active {
+        if s.streaming { s.streaming = false }
+        cdp.session = ""
+        s.active = 0
+        for c in mut clients { c.acks.clear() }
+        match next {
+            .Some(id) => activate(mut cdp, mut s, mut adapt, mut clients, id)?,
+            .None => open_tab(mut cdp, s.start_url)?,
+        }
+    }
+    tell(mut clients, tabs_msg(s.tabs, s.active))
+}
+
+/// Records a tab's new URL and title, telling the client what changed.
+fn update_tab(mut s: Session, mut clients: Vec<Client>, t: u64, url: str, title: str) {
+    let shown: bool = s.tabs[t].id == s.active
+    let changed: bool = false
+    if url != "" && url != s.tabs[t].url {
+        s.tabs[t].url = url.clone()
+        if shown { tell(mut clients, proto.ServerMsg.Url(url.clone())) }
+        changed = true
+    }
+    if title != s.tabs[t].title {
+        s.tabs[t].title = title.clone()
+        if shown { tell(mut clients, proto.ServerMsg.Title(title.clone())) }
+        changed = true
+    }
+    if changed && s.tabs[t].session != "" { tell(mut clients, tabs_msg(s.tabs, s.active)) }
+}
+
 fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Client>, msg: str)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno, std.json.Bad, std.Malformed } {
@@ -588,22 +728,29 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             log("cdp error: ${e.opt_str("message")? ?? "?"}")
             return
         }
+        if tab_by_attach(s.tabs, id) is .Some(t) {
+            s.tabs[t].attach_id = 0
+            let session: str = cur.field("result")?.field("sessionId")?.as_str()?
+            s.tabs[t].session = session.clone()
+            let _ = cdp.send_to("Page.enable", "{}", session)?
+            let _ = cdp.send_to("Emulation.setDeviceMetricsOverride", metrics_params(s.width, s.height, s.device_scale), session)?
+            log("opened ${tab_name(s.tabs[t])}")
+            if s.tabs[t].select || s.active == 0 {
+                s.tabs[t].select = false
+                activate(mut cdp, mut s, mut adapt, mut clients, s.tabs[t].id)?
+            } else {
+                tell(mut clients, tabs_msg(s.tabs, s.active))
+            }
+            if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
+            return
+        }
         if id != 0 && id == s.title_id {
             s.title_id = 0
             let v: str = cur.field("result")?.field("result")?.opt_str("value")? ?? ""
             let nl: u64 = v.find("\n") ?? v.len()
             let url: str = v[0..nl].clone()
             let title: str = if nl < v.len() { v[nl + 1..v.len()].clone() } else { "" }
-            if target is .Some(i) {
-                if url != "" && url != s.url {
-                    s.url = url.clone()
-                    proto.encode_server(proto.ServerMsg.Url(url), mut clients[i].out)
-                }
-                if title != s.title {
-                    s.title = title.clone()
-                    proto.encode_server(proto.ServerMsg.Title(title), mut clients[i].out)
-                }
-            }
+            if tab_by_id(s.tabs, s.active) is .Some(t) { update_tab(mut s, mut clients, t, url, title) }
             return
         }
         if id != 0 && id == s.copy_id {
@@ -620,6 +767,12 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
     match method {
         "Page.screencastFrame" => {
             let sid: u64 = params.field("sessionId")?.as_u64()?
+            let from: str = cur.opt_str("sessionId")? ?? ""
+            // A late frame from a tab no longer shown: release it and drop it.
+            if from != cdp.session {
+                let _ = cdp.send_to("Page.screencastFrameAck", "{\"sessionId\":$sid}", from)?
+                return
+            }
             let .Some(i) = target else {
                 let _ = cdp.send("Page.screencastFrameAck", "{\"sessionId\":$sid}", true)?
                 return
@@ -641,30 +794,31 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             s.frames += 1
             flush(mut clients[i], mut cdp, mut adapt)?
         },
+        "Target.targetCreated" => {
+            let info: std.json.Cursor = params.field("targetInfo")?
+            if (info.opt_str("type")? ?? "") != "page" { return }
+            let tid: str = info.opt_str("targetId")? ?? ""
+            if tab_by_target(s.tabs, tid) is .Some(_) || s.foreign.contains(tid) { return }
+            let id: u64 = s.next_tab
+            s.next_tab += 1
+            let attach_id: u64 = cdp.send("Target.attachToTarget", "{\"targetId\":\"$tid\",\"flatten\":true}", false)?
+            s.tabs.push(Tab { id, target_id: tid, attach_id, url: info.opt_str("url")? ?? "", title: info.opt_str("title")? ?? "" })
+        },
         "Target.targetInfoChanged" => {
             let info: std.json.Cursor = params.field("targetInfo")?
-            if (info.opt_str("targetId")? ?? "") != s.target_id { return }
-            let url: str = info.opt_str("url")? ?? ""
-            let title: str = info.opt_str("title")? ?? ""
-            let .Some(i) = target else {
-                s.url = url
-                s.title = title
-                return
-            }
-            if url != s.url {
-                s.url = url.clone()
-                proto.encode_server(proto.ServerMsg.Url(url), mut clients[i].out)
-            }
-            if title != s.title {
-                s.title = title.clone()
-                proto.encode_server(proto.ServerMsg.Title(title), mut clients[i].out)
-            }
-            flush(mut clients[i], mut cdp, mut adapt)?
+            let .Some(t) = tab_by_target(s.tabs, info.opt_str("targetId")? ?? "") else { return }
+            update_tab(mut s, mut clients, t, info.opt_str("url")? ?? "", info.opt_str("title")? ?? "")
+            if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
+        },
+        "Target.targetDestroyed" => {
+            let .Some(t) = tab_by_target(s.tabs, params.opt_str("targetId")? ?? "") else { return }
+            remove_tab(mut cdp, mut s, mut adapt, mut clients, t)?
+            if active(clients) is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
         },
         "Target.targetCrashed" => {
-            if (params.opt_str("targetId")? ?? "") != s.target_id { return }
-            log("page crashed")
-            if target is .Some(i) {
+            let .Some(t) = tab_by_target(s.tabs, params.opt_str("targetId")? ?? "") else { return }
+            log("${tab_name(s.tabs[t])} crashed")
+            if s.tabs[t].id == s.active && target is .Some(i) {
                 proto.encode_server(proto.ServerMsg.Error("page crashed; reload to recover"), mut clients[i].out)
                 flush(mut clients[i], mut cdp, mut adapt)?
             }

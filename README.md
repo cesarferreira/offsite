@@ -4,21 +4,21 @@ A browser on one computer, viewed and driven from another. The Chromium engine r
 server (the Mac mini), inside `elsewhered`. The client (`elsewhere`) receives JPEG frames and sends
 mouse and keyboard input back. Both are written in [Blood](https://github.com/anomalyco/blood).
 
-Status: Phase 1, a working single-tab remote browser. Phase 0 (the feasibility spike) results
-are kept below.
+Status: Phase 2 in progress: tabs and automatic reconnect work on top of the Phase 1 remote
+browser. Phase 0 (the feasibility spike) results are kept below.
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `proto/` | Wire protocol v1 shared by both sides: typed client and daemon messages, framing, handshake |
-| `elsewhered/` | Daemon: launches Chromium, speaks CDP over WebSocket, screencasts to one authenticated client, translates input, adapts JPEG quality |
+| `elsewhered/` | Daemon: launches Chromium, speaks CDP over WebSocket, keeps the tabs, screencasts the shown one to one authenticated client, translates input, adapts JPEG quality |
 | `elsewhere/` | Client: `connect` (native window via `pkg/ui`) and `probe` (headless measurement harness) |
 | `scripts/build.sh` | Builds both binaries into `bin/` and runs the unit tests |
 
 ```
-elsewhere (client)  --TCP: HELLO, MOUSE, KEY, NAV, VIEWPORT...-->  elsewhered  --CDP/WebSocket-->  Chromium (headless)
-                    <--WELCOME, FRAME, URL, TITLE, CLIPBOARD, STATS, BYE--     <--screencastFrame--
+elsewhere (client)  --TCP: HELLO, MOUSE, KEY, NAV, VIEWPORT, TAB_*...-->  elsewhered  --CDP/WebSocket-->  Chromium (headless)
+                    <--WELCOME, FRAME, URL, TITLE, TABS, CLIPBOARD, STATS, BYE--     <--screencastFrame--
 ```
 
 Every message is `u32 length | u8 kind | body`, with little-endian fields and length-prefixed
@@ -30,6 +30,13 @@ The daemon is one thread with one poll loop over the listener, the DevTools sock
 every client socket. Client sockets are non-blocking with a send queue. A screencast frame is
 acked to Chromium only once the queue has handed it to the kernel, so a slow link slows Chromium
 down instead of piling up frames, and input is still read while a frame is on the wire.
+
+Each tab is a Chromium page target with its own CDP session on the one DevTools socket; only the
+shown tab is screencast. Tabs the client opens (TAB_NEW) and popups (`target=_blank`,
+`window.open`) both arrive as `Target.targetCreated`, are attached, and are shown, as a browser
+does. Closing the shown tab shows its right-hand neighbour (else the left); closing the last tab,
+from the client or by `window.close()`, opens the start page. TABS lists every tab after each
+change.
 
 Chromium outlives client connections, so a reconnecting client finds the page as it left it. The
 newest authenticated client wins, so a laptop that lost its network can reconnect at once; the
@@ -111,6 +118,12 @@ Window shortcuts (Cmd on macOS, Ctrl on Linux):
 | C | Copy the page's selection to this machine's clipboard |
 | V | Paste this machine's clipboard into the page |
 | X | Copy the selection here, then cut it in the page |
+| T | New tab, with the address ready to type |
+| W | Close the tab |
+| 1–8 / 9 | Show that tab / the last tab |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+
+Clicking a tab shows it, its × closes it, + opens a new one, and clicking the address bar edits it.
 
 Every other key and chord goes to the page. Cmd is sent as the platform's shortcut key: Meta when
 Chromium runs on macOS, Ctrl elsewhere. On macOS the daemon also sends the editing command
@@ -164,6 +177,10 @@ own state):**
 | Resize the window to 1000x700 | Page viewport became 1000x664 (window minus toolbar) |
 | Wrong token / no token / HTTP request to the port | Refused with a reason / clear error / dropped |
 | Second client connects | First gets BYE (`another client took over`), exits 1; page state kept |
+| Click a `target=_blank` link | Popup opens as a second tab and is shown |
+| Click a tab, Ctrl+2, Ctrl+Tab, Ctrl+Shift+Tab | The right tab shown each time (checked by page colour) |
+| Ctrl+T, type a URL, Enter | Third tab opens and loads it |
+| Ctrl+W, a tab's ×, `window.close()` in the last tab | Tab closes, neighbour shown; last close reopens the start page |
 | Daemon killed and restarted under a running client | Client retries (0.5 s → 5 s), reconnects, resends viewport |
 | SIGTERM | Daemon exits, no Chromium processes left |
 
@@ -254,7 +271,7 @@ instead of replacing it.
   changes.
 - **Connect is blocking.** Reaching a host that drops packets (rather than refusing) blocks the
   window until the OS connect timeout.
-- **One tab.** No tabs, downloads, bookmarks or persistence beyond the Chromium profile yet.
+- **Tabs are not saved.** Restarting the daemon starts over with one tab; no downloads or bookmarks yet.
 
 ## Toolchain notes (Blood 0.0.19 on Linux)
 
