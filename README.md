@@ -60,7 +60,9 @@ The open tabs (URL, title, which one is shown) are saved to a SQLite file (`--db
 `~/.elsewhere/elsewhere.db`) at most once a second after a change, and at shutdown. The next
 start reopens them in order and shows the same tab. The file is written by `pkg/bsqlite` and is a
 normal SQLite 3 database, readable with `sqlite3`. Titles of background tabs are refreshed by
-polling one tab a second, since headless Chromium does not report them.
+polling one tab a second, since headless Chromium does not report them. The same file keeps
+history (each http(s) page shown, with its title) and bookmarks, which feed the omnibar's
+suggestions (SUGGEST / SUGGESTIONS) and the bookmark star (BOOKMARK / BOOKMARKED).
 
 ## Build
 
@@ -163,10 +165,14 @@ Window shortcuts (Cmd on macOS, Ctrl on Linux):
 | C | Copy the page's selection to this machine's clipboard |
 | V | Paste this machine's clipboard into the page |
 | X | Copy the selection here, then cut it in the page |
+| D | Bookmark the page, or remove its bookmark (the ☆/★ before the address; clicking it does the same) |
 | T | New tab, with the address ready to type |
 | W | Close the tab |
 | 1–8 / 9 | Show that tab / the last tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+
+While the address is being edited, matching bookmarks (★) and history appear under it; Up/Down
+pick one, Enter or a click opens it. An empty address lists bookmarks and recent pages.
 
 Clicking a tab shows it, its × closes it, + opens a new one, and clicking the address bar edits it.
 

@@ -142,6 +142,10 @@ pub struct Session {
     /// The tab list changed since it was last saved.
     pub tabs_dirty: bool = false,
     pub download_dir: str = "",
+    /// Page visits not yet written to history (URL, title).
+    pub visits: Vec<SavedTab> = [],
+    /// The shown page changed: tell the client whether it is bookmarked.
+    pub bookmark_check: bool = false,
     pub downloads: Vec<Download> = [],
     pub next_download: u64 = 1,
     pub saved_at: u64 = 0,
@@ -359,7 +363,7 @@ fn step(
             for i in 0..clients.len() {
                 if clients[i].id != t || clients[i].dead { continue }
                 if e.readable || e.hangup || e.error {
-                    let authed: bool = on_readable(mut clients[i], mut cdp, mut s, token)?
+                    let authed: bool = on_readable(mut clients[i], mut cdp, mut s, token, mut db)?
                     if authed { promote(mut cdp, mut s, mut adapt, mut clients, i)? }
                 }
                 if e.writable && !clients[i].dead { flush(mut clients[i], mut cdp, mut adapt)? }
@@ -440,6 +444,17 @@ fn step(
     }
     for sid in acks { let _ = cdp.send("Page.screencastFrameAck", "{\"sessionId\":$sid}", true)? }
     if s.tabs_dirty && now - s.saved_at >= 1_000_000_000 { save_now(mut db, mut s) }
+    for v in move std.mem.take(mut s.visits) {
+        record_visit(mut db, v.url, v.title, std.time.wall_ns()) catch { DaemonError { why } => log(why) }
+    }
+    if s.bookmark_check {
+        s.bookmark_check = false
+        if tab_by_id(s.tabs, s.active) is .Some(t) {
+            let url: str = s.tabs[t].url.clone()
+            let on: bool = is_bookmarked(mut db, url) catch { DaemonError { .. } => false }
+            tell(mut clients, proto.ServerMsg.Bookmarked { url, on })
+        }
+    }
     if had_active && active(clients) is .None && s.streaming {
         let _ = cdp.send("Page.stopScreencast", "{}", true)?
         s.streaming = false
@@ -488,6 +503,7 @@ fn promote(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clie
     proto.encode_server(proto.ServerMsg.Welcome { version: proto.VERSION, width: s.width.to_u32(), height: s.height.to_u32(), scale: s.scale.to_u8(), url }, mut clients[i].out)
     if title != "" { proto.encode_server(proto.ServerMsg.Title(title), mut clients[i].out) }
     proto.encode_server(tabs_msg(s.tabs, s.active), mut clients[i].out)
+    s.bookmark_check = true
     // A new client starts every download over: it may not have seen any of them.
     for d in mut s.downloads {
         d.sent = 0
@@ -512,8 +528,8 @@ fn restart_screencast(mut cdp: Cdp, s: Session, quality: u64)
 }
 
 /// Reads what a client sent. Returns true when this read completed its handshake.
-fn on_readable(mut c: Client, mut cdp: Cdp, mut s: Session, token: str) -> bool
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+fn on_readable(mut c: Client, mut cdp: Cdp, mut s: Session, token: str, mut db: bsqlite.Database) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs }
     fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
     loop {
@@ -573,7 +589,7 @@ fn on_readable(mut c: Client, mut cdp: Cdp, mut s: Session, token: str) -> bool
             became_authed = true
             continue
         }
-        on_client(mut c, mut cdp, mut s, msg)?
+        on_client(mut c, mut cdp, mut s, msg, mut db)?
     }
     became_authed
 }
@@ -587,8 +603,8 @@ fn reject(mut c: Client, why: str) needs { std.sys.Net } {
     c.why = "rejected: $why"
 }
 
-fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, mut db: bsqlite.Database)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs }
     fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
     let call: Option<CdpCall> = match msg {
         proto.ClientMsg.Mouse { action, x, y, button, clicks, mods } => .Some(mouse_call(mut s.input, action, x, y, button, clicks, mods)),
@@ -615,6 +631,32 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg)
             if tab_by_id(s.tabs, id.to_u64()) is .Some(t) {
                 let _ = cdp.send("Target.closeTarget", target_params(s.tabs[t].target_id), false)?
             }
+            .None
+        },
+        proto.ClientMsg.Bookmark => {
+            if tab_by_id(s.tabs, s.active) is .Some(t) {
+                let url: str = s.tabs[t].url.clone()
+                if worth_recording(url) {
+                    let on: bool = toggle_bookmark(mut db, url, s.tabs[t].title, std.time.wall_ns()) catch {
+                        DaemonError { why } => {
+                            log(why)
+                            false
+                        },
+                    }
+                    log(if on { "bookmarked $url" } else { "removed the bookmark for $url" })
+                    proto.encode_server(proto.ServerMsg.Bookmarked { url, on }, mut c.out)
+                }
+            }
+            .None
+        },
+        proto.ClientMsg.Suggest(q) => {
+            let items: Vec<proto.Suggestion> = suggest(mut db, q, 8) catch {
+                DaemonError { why } => {
+                    log(why)
+                    []
+                },
+            }
+            proto.encode_server(proto.ServerMsg.Suggestions { query: q.clone(), items }, mut c.out)
             .None
         },
         proto.ClientMsg.TabSelect(id) => {
@@ -750,6 +792,7 @@ fn activate(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Cli
     s.streaming = false
     s.active = id
     s.tabs_dirty = true
+    s.bookmark_check = true
     cdp.session = s.tabs[t].session.clone()
     s.input.buttons = 0
     s.pending_input_ns = 0
@@ -803,7 +846,10 @@ fn update_tab(mut s: Session, mut clients: Vec<Client>, t: u64, url: str, title:
     let changed: bool = false
     if url != "" && url != s.tabs[t].url {
         s.tabs[t].url = url.clone()
-        if shown { tell(mut clients, proto.ServerMsg.Url(url.clone())) }
+        if shown {
+            tell(mut clients, proto.ServerMsg.Url(url.clone()))
+            s.bookmark_check = true
+        }
         changed = true
     }
     if title != s.tabs[t].title {
@@ -811,6 +857,7 @@ fn update_tab(mut s: Session, mut clients: Vec<Client>, t: u64, url: str, title:
         if shown { tell(mut clients, proto.ServerMsg.Title(title.clone())) }
         changed = true
     }
+    if changed { s.visits.push(SavedTab { url: s.tabs[t].url.clone(), title: s.tabs[t].title.clone(), active: false }) }
     if changed && s.tabs[t].session != "" {
         s.tabs_dirty = true
         tell(mut clients, tabs_msg(s.tabs, s.active))

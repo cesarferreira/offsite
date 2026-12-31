@@ -73,3 +73,86 @@ pub fn save_tabs(mut db: bsqlite.Database, tabs: Vec<SavedTab>) needs { std.sys.
     }
     let _ = db.exec("COMMIT") catch { e => fail db_error("cannot save tabs", e) }
 }
+
+// ---- history and bookmarks ----
+
+/// Whether a URL is worth remembering: web pages, not blank pages, data: URLs or error pages.
+pub fn worth_recording(url: str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// Records a visit to `url`. When the newest visit is already to `url` (its title arriving after
+/// the URL, or a reload), that row's title is updated instead.
+pub fn record_visit(mut db: bsqlite.Database, url: str, title: str, at_ns: i64) needs { std.sys.Fs } fails { DaemonError } {
+    if !worth_recording(url) { return }
+    let none: Vec<bsqlite.OwnedVal> = []
+    let last: bsqlite.RowSet = db.query_params("SELECT id, url FROM history ORDER BY id DESC LIMIT 1", none.view_of()) catch {
+        e => fail db_error("cannot read history", e),
+    }
+    if last.len() == 1 && text_at(last, 0, 1) == url {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(title), bsqlite.OwnedVal.Int(int_at(last, 0, 0))]
+        let _ = db.exec_params("UPDATE history SET title = ? WHERE id = ?", p.view_of()) catch { e => fail db_error("cannot update history", e) }
+        return
+    }
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(url), bsqlite.OwnedVal.text(title), bsqlite.OwnedVal.Int(at_ns)]
+    let _ = db.exec_params("INSERT INTO history (url, title, visited) VALUES (?, ?, ?)", p.view_of()) catch { e => fail db_error("cannot record history", e) }
+}
+
+pub fn is_bookmarked(mut db: bsqlite.Database, url: str) -> bool needs { std.sys.Fs } fails { DaemonError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(url)]
+    let rows: bsqlite.RowSet = db.query_params("SELECT 1 FROM bookmarks WHERE url = ?", p.view_of()) catch {
+        e => fail db_error("cannot read bookmarks", e),
+    }
+    !rows.is_empty()
+}
+
+/// Bookmarks `url`, or removes its bookmark. Returns whether it is bookmarked now.
+pub fn toggle_bookmark(mut db: bsqlite.Database, url: str, title: str, at_ns: i64) -> bool needs { std.sys.Fs } fails { DaemonError } {
+    if is_bookmarked(mut db, url)? {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(url)]
+        let _ = db.exec_params("DELETE FROM bookmarks WHERE url = ?", p.view_of()) catch { e => fail db_error("cannot remove bookmark", e) }
+        return false
+    }
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(url), bsqlite.OwnedVal.text(title), bsqlite.OwnedVal.Int(at_ns)]
+    let _ = db.exec_params("INSERT INTO bookmarks (url, title, added) VALUES (?, ?, ?)", p.view_of()) catch { e => fail db_error("cannot add bookmark", e) }
+    true
+}
+
+/// `%query%` for LIKE, with the query's own wildcards taken literally (escape character `\`).
+pub fn like_pattern(query: str) -> str {
+    let out: str = "%"
+    for c in query.trim().chars() {
+        if c == 37 || c == 95 || c == 92 { out.push("\\") }
+        if std.text.Char.check(c) is .Some(ch) { std.text.push_char(mut out, ch) }
+    }
+    out.push("%")
+    out
+}
+
+/// Omnibar suggestions for `query`: matching bookmarks (newest first), then matching history
+/// (most visited, then most recent), each URL once, at most `limit`. An empty query lists
+/// bookmarks and recent pages.
+pub fn suggest(mut db: bsqlite.Database, query: str, limit: u64) -> Vec<proto.Suggestion> needs { std.sys.Fs } fails { DaemonError } {
+    let pat: str = like_pattern(query)
+    let lim: i64 = limit.to_i64()
+    let out: Vec<proto.Suggestion> = []
+    let seen: Set<str> = Set.new()
+    let bp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(pat), bsqlite.OwnedVal.Int(lim)]
+    let marks: bsqlite.RowSet = db.query_params("SELECT url, title FROM bookmarks WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\' ORDER BY added DESC LIMIT ?2", bp.view_of()) catch {
+        e => fail db_error("cannot search bookmarks", e),
+    }
+    for i in 0..marks.len() {
+        let url: str = text_at(marks, i, 0)
+        if seen.insert(url.clone()) { out.push(proto.Suggestion { url, title: text_at(marks, i, 1), bookmark: true }) }
+    }
+    let hp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(pat), bsqlite.OwnedVal.Int(lim * 4)]
+    let pages: bsqlite.RowSet = db.query_params("SELECT url, MAX(title), COUNT(*) AS n, MAX(visited) AS last FROM history WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\' GROUP BY url ORDER BY n DESC, last DESC LIMIT ?2", hp.view_of()) catch {
+        e => fail db_error("cannot search history", e),
+    }
+    for i in 0..pages.len() {
+        if out.len() >= limit { break }
+        let url: str = text_at(pages, i, 0)
+        if seen.insert(url.clone()) { out.push(proto.Suggestion { url, title: text_at(pages, i, 1), bookmark: false }) }
+    }
+    out
+}

@@ -5,12 +5,16 @@ namespace elsewhere
 //
 // Shortcuts (Cmd on macOS, Ctrl on Linux): L edit address, [ back, ] forward, R reload,
 // C copy the page selection to this machine's clipboard, V paste this machine's clipboard,
-// X copy then cut, T new tab, W close tab, 1-8 that tab, 9 the last tab, Ctrl+Tab and
+// X copy then cut, D bookmark the page, T new tab, W close tab, 1-8 that tab, 9 the last tab, Ctrl+Tab and
 // Ctrl+Shift+Tab next and previous tab. Everything else goes to the page.
 
 pub const TOOLBAR_H: f32 = 36.0
 /// Everything above the page: the tab strip and the address bar.
 pub const CHROME_H: f32 = 66.0
+/// One omnibar suggestion row, shown under the address bar while editing.
+pub const SUGGEST_H: f32 = 26.0
+/// The bookmark star's width at the left of the address bar.
+const STAR_W: f32 = 30.0
 
 /// How long the window size must hold still before the page is resized to it.
 const RESIZE_SETTLE_NS: u64 = 150_000_000
@@ -31,6 +35,10 @@ pub struct Viewer {
     pub active_tab: u32 = 0,
     /// The window's width in points, which the tab strip divides between tabs.
     pub win_w: f32 = 1280.0,
+    pub bookmarked: bool = false,
+    /// Omnibar suggestions for the current draft, and the highlighted one (-1 for none).
+    pub suggestions: Vec<proto.Suggestion> = [],
+    pub selected: i64 = -1,
 }
 
 impl ui.App<Msg> for Viewer {
@@ -44,6 +52,9 @@ impl ui.App<Msg> for Viewer {
         let label_on: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xe8e8e8, 1.0)) })
         let label_off: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x8a8a8a, 1.0)) })
         let tw: f32 = tab_width(s.win_w, s.tabs.len())
+        let star_on: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xf2c94c, 1.0)) })
+        let sug_off: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1a1b1e, 1.0)), pad: ui.Insets.xy(12.0, 5.0) })
+        let sug_on: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2d4a7a, 1.0)), pad: ui.Insets.xy(12.0, 5.0) })
         v.col("root", ui.Box { gap: 0.0 }) { mut v =>
             v.row("strip", ui.Box { w: .Fill, h: .Fixed(TABBAR_H), gap: 0.0, style: strip }) { mut v =>
                 for i in 0..s.tabs.len() {
@@ -61,9 +72,21 @@ impl ui.App<Msg> for Viewer {
                 }
             }
             v.row("bar", ui.Box { w: .Fill, h: .Fixed(TOOLBAR_H), gap: 12.0, style: bar }) { mut v =>
+                v.text("star", if s.bookmarked { "★" } else { "☆" }, if s.bookmarked { star_on } else { stat })
                 let shown: str = if s.editing { "Go to: ${s.draft}|" } else { s.url.clone() }
                 v.text("addr", shown, addr)
                 v.text("status", s.status.clone(), stat)
+            }
+            if s.editing {
+                let max_chars: u64 = (s.win_w / 7.5).to_u64()
+                for i in 0..s.suggestions.len() {
+                    let it: proto.Suggestion = s.suggestions[i].clone()
+                    let on: bool = i.to_i64() == s.selected
+                    v.row("sug$i", ui.Box { w: .Fill, h: .Fixed(SUGGEST_H), gap: 10.0, style: if on { sug_on } else { sug_off } }) { mut v =>
+                        v.text("sugk$i", if it.bookmark { "★" } else { "·" }, if it.bookmark { star_on } else { stat })
+                        v.text("sugt$i", cut_text(if it.title != "" { "${it.title} — ${it.url}" } else { it.url.clone() }, max_chars), addr)
+                    }
+                }
             }
             if !s.frame.is_none() {
                 v.image("frame", ui.Size { w: s.fw, h: s.fh }, s.frame)
@@ -113,6 +136,8 @@ pub struct WinState {
     /// Why the last connection ended on purpose (BYE).
     pub bye: str = "",
     pub saves: Vec<Saving> = [],
+    /// A BOOKMARK was sent, so the next BOOKMARKED answers it (rather than reporting a new page).
+    pub bookmark_asked: bool = false,
     pub download_dir: str = "",
 }
 
@@ -261,8 +286,7 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
                     StripHit.Close(id) => st.outgoing.push(proto.ClientMsg.TabClose(id)),
                     StripHit.New => {
                         st.outgoing.push(proto.ClientMsg.TabNew(""))
-                        st.app.editing = true
-                        st.app.draft = ""
+                        start_editing(mut st)
                         dirty = true
                     },
                     StripHit.Nothing => {},
@@ -270,9 +294,24 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
                 continue
             }
             if y < CHROME_H {
-                // A click on the address bar edits it, as Cmd+L does.
-                st.app.editing = true
-                st.app.draft = ""
+                if x < STAR_W && !st.app.editing {
+                    st.outgoing.push(proto.ClientMsg.Bookmark)
+                    st.bookmark_asked = true
+                } else if !st.app.editing {
+                    // A click on the address bar edits it, as Cmd+L does.
+                    start_editing(mut st)
+                }
+                dirty = true
+                continue
+            }
+            if st.app.editing {
+                // A suggestion row opens it; anywhere else on the page stops editing.
+                let row: f32 = (y - CHROME_H) / SUGGEST_H
+                if row < st.app.suggestions.len().to_f64().to_f32() {
+                    let url: str = st.app.suggestions[row.to_u64()].url.clone()
+                    st.outgoing.push(proto.ClientMsg.Nav { kind: .Go, url })
+                }
+                stop_editing(mut st)
                 dirty = true
                 continue
             }
@@ -284,14 +323,41 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
             continue
         }
         if st.app.editing {
+            let n: i64 = st.app.suggestions.len().to_i64()
+            if e.kind == EV_KEY && (e.a == 63232 || e.a == 63233) {
+                // Up and Down walk the suggestions; past either end is back to the typed text.
+                let next: i64 = if e.a == 63233 { st.app.selected + 1 } else { st.app.selected - 1 }
+                st.app.selected = if next >= n { -1 } else if next < -1 { n - 1 } else { next }
+                dirty = true
+                continue
+            }
+            if e.kind == EV_KEY && e.a == 13 && st.app.selected >= 0 && st.app.selected < n {
+                let url: str = st.app.suggestions[st.app.selected.to_u64()].url.clone()
+                st.outgoing.push(proto.ClientMsg.Nav { kind: .Go, url })
+                stop_editing(mut st)
+                dirty = true
+                continue
+            }
+            let before: str = st.app.draft.clone()
             if edit_address(mut st.app, e) is .Some(url) { st.outgoing.push(proto.ClientMsg.Nav { kind: .Go, url }) }
+            if !st.app.editing {
+                stop_editing(mut st)
+            } else if st.app.draft != before {
+                st.app.selected = -1
+                st.outgoing.push(proto.ClientMsg.Suggest(st.app.draft.clone()))
+            }
             dirty = true
             continue
         }
         if (e.mods & MOD_CMD) != 0 && e.kind == EV_KEY {
             let handled: bool = match e.a {
                 // Like selecting the whole address in a browser: typing replaces it.
-                108 => { st.app.editing = true; st.app.draft = ""; dirty = true; true },
+                108 => { start_editing(mut st); dirty = true; true },
+                100 => {
+                    st.outgoing.push(proto.ClientMsg.Bookmark)
+                    st.bookmark_asked = true
+                    true
+                },
                 91 => { st.outgoing.push(proto.ClientMsg.Nav { kind: .Back, url: "" }); true },
                 93 => { st.outgoing.push(proto.ClientMsg.Nav { kind: .Forward, url: "" }); true },
                 114 => { st.outgoing.push(proto.ClientMsg.Nav { kind: .Reload, url: "" }); true },
@@ -306,8 +372,7 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
                 // New tab, address bar ready for typing, as in browsers.
                 116 => {
                     st.outgoing.push(proto.ClientMsg.TabNew(""))
-                    st.app.editing = true
-                    st.app.draft = ""
+                    start_editing(mut st)
                     dirty = true
                     true
                 },
@@ -408,6 +473,22 @@ fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bo
             set_notice(mut st, line, if line.starts_with("receiving") { 2_000_000_000 } else { 6_000_000_000 })
             true
         },
+        proto.ServerMsg.Bookmarked { url, on } => {
+            if url != st.app.url && st.app.url != "" { return false }
+            if st.bookmark_asked {
+                st.bookmark_asked = false
+                set_notice(mut st, if on { "bookmarked" } else { "bookmark removed" }, 2_000_000_000)
+            }
+            st.app.bookmarked = on
+            true
+        },
+        proto.ServerMsg.Suggestions { query, items } => {
+            // An answer to text since replaced is stale.
+            if !st.app.editing || query != st.app.draft { return false }
+            st.app.suggestions = items
+            st.app.selected = -1
+            true
+        },
         proto.ServerMsg.Tabs { active, tabs } => {
             st.app.active_tab = active
             st.app.tabs = tabs
@@ -419,6 +500,30 @@ fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bo
         },
         _ => false,
     }
+}
+
+/// Opens the address for typing (it starts empty, so typing replaces it) and asks for the
+/// suggestions an empty query gives: bookmarks and recent pages.
+fn start_editing(mut st: WinState) {
+    st.app.editing = true
+    st.app.draft = ""
+    st.app.selected = -1
+    st.app.suggestions = []
+    st.outgoing.push(proto.ClientMsg.Suggest(""))
+}
+
+fn stop_editing(mut st: WinState) {
+    st.app.editing = false
+    st.app.selected = -1
+    st.app.suggestions = []
+}
+
+/// `s` cut to `max` bytes (at a character boundary) with an ellipsis.
+fn cut_text(s: str, max: u64) -> str {
+    if s.len() <= max || max < 2 { return s.clone() }
+    let out: str = s[0..s.floor_char_boundary(max - 1)].clone()
+    out.push("…")
+    out
 }
 
 fn set_notice(mut st: WinState, text: str, for_ns: u64) needs { std.sys.Clock } {

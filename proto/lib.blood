@@ -23,6 +23,8 @@ pub const COPY: u8 = 9
 pub const TAB_NEW: u8 = 10
 pub const TAB_CLOSE: u8 = 11
 pub const TAB_SELECT: u8 = 12
+pub const BOOKMARK: u8 = 13
+pub const SUGGEST: u8 = 14
 
 // Daemon -> client.
 pub const WELCOME: u8 = 64
@@ -38,6 +40,8 @@ pub const BYE: u8 = 73
 pub const TABS: u8 = 74
 pub const DOWNLOAD: u8 = 75
 pub const FILE: u8 = 76
+pub const BOOKMARKED: u8 = 77
+pub const SUGGESTIONS: u8 = 78
 
 // Messages above this are refused, so a corrupt length cannot make a peer allocate gigabytes.
 pub const MAX_MESSAGE: u64 = 32 * 1024 * 1024
@@ -89,7 +93,19 @@ pub enum ClientMsg {
     TabClose(u32),
     /// Show the tab with this id.
     TabSelect(u32),
+    /// Bookmark the shown page, or remove its bookmark.
+    Bookmark,
+    /// Omnibar text being typed; answered with SUGGESTIONS.
+    Suggest(str),
     Unknown(u8),
+}
+
+/// One omnibar suggestion.
+@derive(Eq, Show)
+pub struct Suggestion {
+    pub url: str,
+    pub title: str,
+    pub bookmark: bool,
 }
 
 /// One tab as TABS lists it.
@@ -122,6 +138,10 @@ pub enum ServerMsg {
     /// Part of a fetched download's bytes, starting at `offset` of `total`; the chunk ending at
     /// `total` is the last. A new chunk at offset 0 restarts the file (after a reconnect).
     File { id: u32, offset: u64, total: u64, data: Vec<u8> },
+    /// Whether the shown page is bookmarked; sent when it changes and when the page does.
+    Bookmarked { url: str, on: bool },
+    /// Answers SUGGEST for `query`.
+    Suggestions { query: str, items: Vec<Suggestion> },
     Unknown(u8),
 }
 
@@ -251,6 +271,11 @@ pub fn encode_client(m: ClientMsg, mut out: std.bytes.Bytes) {
             out.push_u32_le(id)
             finish(mut out, at)
         },
+        ClientMsg.Bookmark => {
+            let at: u64 = begin(mut out, BOOKMARK)
+            finish(mut out, at)
+        },
+        ClientMsg.Suggest(q) => text_msg(mut out, SUGGEST, q),
         ClientMsg.Unknown(k) => {
             let at: u64 = begin(mut out, k)
             finish(mut out, at)
@@ -313,6 +338,23 @@ pub fn encode_server(m: ServerMsg, mut out: std.bytes.Bytes) {
             finish(mut out, at)
         },
         ServerMsg.File { id, offset, total, data } => encode_file(id, offset, total, data.view_of(), mut out),
+        ServerMsg.Bookmarked { url, on } => {
+            let at: u64 = begin(mut out, BOOKMARKED)
+            out.push_byte(if on { 1 } else { 0 })
+            put_str(mut out, url)
+            finish(mut out, at)
+        },
+        ServerMsg.Suggestions { query, items } => {
+            let at: u64 = begin(mut out, SUGGESTIONS)
+            put_str(mut out, query)
+            out.push_u32_le(items.len().to_u32())
+            for it in items {
+                out.push_byte(if it.bookmark { 1 } else { 0 })
+                put_str(mut out, it.url)
+                put_str(mut out, it.title)
+            }
+            finish(mut out, at)
+        },
         ServerMsg.Unknown(k) => {
             let at: u64 = begin(mut out, k)
             finish(mut out, at)
@@ -431,6 +473,8 @@ pub fn decode_client(m: Message) -> ClientMsg fails { Malformed } {
         TAB_NEW => ClientMsg.TabNew(r.str()?),
         TAB_CLOSE => ClientMsg.TabClose(r.u32()?),
         TAB_SELECT => ClientMsg.TabSelect(r.u32()?),
+        BOOKMARK => ClientMsg.Bookmark,
+        SUGGEST => ClientMsg.Suggest(r.str()?),
         k => ClientMsg.Unknown(k),
     }
 }
@@ -470,6 +514,21 @@ pub fn decode_server(m: Message) -> ServerMsg fails { Malformed } {
                         tabs.push(TabInfo { id, title: r.str()?, url: r.str()? })
                     }
                     ServerMsg.Tabs { active, tabs }
+                },
+                BOOKMARKED => {
+                    let on: bool = r.u8()? != 0
+                    ServerMsg.Bookmarked { url: r.str()?, on }
+                },
+                SUGGESTIONS => {
+                    let query: str = r.str()?
+                    let n: u32 = r.u32()?
+                    let items: Vec<Suggestion> = []
+                    for _ in 0..n.to_u64() {
+                        let bookmark: bool = r.u8()? != 0
+                        let url: str = r.str()?
+                        items.push(Suggestion { url, title: r.str()?, bookmark })
+                    }
+                    ServerMsg.Suggestions { query, items }
                 },
                 DOWNLOAD => {
                     let id: u32 = r.u32()?

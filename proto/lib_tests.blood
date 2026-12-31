@@ -29,6 +29,8 @@ test "round-trips every client message through a byte-at-a-time stream" {
         ClientMsg.TabNew("https://example.org/"),
         ClientMsg.TabClose(3),
         ClientMsg.TabSelect(4000000000),
+        ClientMsg.Bookmark,
+        ClientMsg.Suggest("blo"),
     ]
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for m in sent { encode_client(m, mut out) }
@@ -58,6 +60,8 @@ test "round-trips server messages, including a frame" {
         ServerMsg.File { id: 3, offset: 0, total: 5, data: [1u8, 2u8, 3u8] },
         ServerMsg.File { id: 3, offset: 3, total: 5, data: [4u8, 5u8] },
         ServerMsg.File { id: 4, offset: 0, total: 0, data: [] },
+        ServerMsg.Bookmarked { url: "https://a/", on: true },
+        ServerMsg.Suggestions { query: "a", items: [Suggestion { url: "https://a/", title: "A", bookmark: true }, Suggestion { url: "https://ab/", title: "", bookmark: false }] },
     ]
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for m in sent { encode_server(m, mut out) }
