@@ -1,28 +1,45 @@
 namespace elsewhered
 
-// elsewhered: runs Chromium headless and serves one Elsewhere client at a time over TCP.
+// elsewhered: runs Chromium headless and streams its page to one authenticated client over TCP.
 // Chromium outlives client connections, so a reconnecting client finds its page as it left it.
+//
+// One thread, one poll loop over the listener, the DevTools socket, the signal watcher and every
+// client socket. Client sockets are non-blocking with a send queue; a screencast frame is acked to
+// Chromium only once the queue has drained past it, so a slow link slows Chromium down instead
+// of piling up frames, and input is still read while a frame is on the wire.
 
 pub struct Config {
     pub listen: str = "127.0.0.1:7878",
     pub chrome: str = "chrome-headless-shell",
     pub profile: str = "",
+    pub token_file: str = "",
     pub width: u64 = 1280,
     pub height: u64 = 800,
     pub quality: u64 = 70,
+    pub adapt: bool = true,
+    /// 0 picks per platform: 2 on macOS, where the Mac mini renders on its GPU and the client
+    /// is a Retina MacBook; 1 elsewhere, since software rendering at 2x halves the frame rate.
+    pub device_scale: u64 = 0,
     pub start_url: str = "about:blank",
     pub no_sandbox: bool = false,
 }
 
-const USAGE: str = "usage: elsewhered [--listen HOST:PORT] [--chrome PATH] [--profile DIR] [--size WxH] [--quality 1-100] [--url URL] [--no-sandbox]\n"
+const USAGE: str = "usage: elsewhered [--listen HOST:PORT] [--chrome PATH] [--profile DIR] [--token-file PATH] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--no-sandbox]\n"
 
 pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
-    let c: Config = Config { profile: std.path.join(home, ".elsewhere/profile") }
+    let c: Config = Config {
+        profile: std.path.join(home, ".elsewhere/profile"),
+        token_file: std.path.join(home, ".elsewhere/token"),
+    }
     loop (i: u64 = 0) {
         if i >= args.len() { break }
         let a: str = args[i].clone()
         if a == "--no-sandbox" {
             c.no_sandbox = true
+            continue(i + 1)
+        }
+        if a == "--no-adapt" {
+            c.adapt = false
             continue(i + 1)
         }
         if i + 1 >= args.len() { fail DaemonError { why: "missing value for $a\n$USAGE" } }
@@ -31,8 +48,16 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
             "--listen" => c.listen = v,
             "--chrome" => c.chrome = v,
             "--profile" => c.profile = v,
+            "--token-file" => c.token_file = v,
             "--url" => c.start_url = normalize_url(v),
-            "--quality" => c.quality = std.num.parse_u64(v) catch { _ => fail DaemonError { why: "bad --quality" } },
+            "--quality" => {
+                c.quality = std.num.parse_u64(v) catch { _ => fail DaemonError { why: "bad --quality" } }
+                if c.quality < 1 || c.quality > 100 { fail DaemonError { why: "--quality must be 1..100" } }
+            },
+            "--device-scale" => {
+                c.device_scale = std.num.parse_u64(v) catch { _ => fail DaemonError { why: "bad --device-scale" } }
+                if c.device_scale < 1 || c.device_scale > 3 { fail DaemonError { why: "--device-scale must be 1..3" } }
+            },
             "--size" => {
                 let wh: Vec<str> = v.split("x")
                 if wh.len() != 2 { fail DaemonError { why: "--size takes WxH" } }
@@ -55,19 +80,22 @@ pub fn parse_listen(s: str) -> std.sys.SocketAddr fails { DaemonError } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.LiteralLookup } {
+    provide { std.sys.Host } {
         let msg: str = try {
             let home: str = std.os.env("HOME") ?? "."
             let cfg: Config = parse_args(std.os.args(), home)?
+            if cfg.device_scale == 0 { cfg.device_scale = if std.os.target() == .MacOs { 2 } else { 1 } }
             run(cfg)?
             ""
         } catch {
             DaemonError { why } => why,
             std.sys.IoError { kind, path } => "io error: ${std.text.show(kind)} $path",
-            http.WsConnError.Protocol(e) => "devtools websocket: ${std.text.show(e)}",
-            http.WsConnError.Transport(e) => "devtools websocket: ${std.text.show(e)}",
-            std.Malformed { .. } => "malformed utf-8 from chromium",
+            http.WsError.BadUpgrade { status, why } => "devtools websocket upgrade failed ($status): $why",
+            http.WsError.TooLarge { len, .. } => "devtools message too large ($len bytes)",
+            std.os.Errno { code } => "system error $code",
+            std.Malformed { .. } => "malformed utf-8",
             std.json.Bad { .. } => "malformed json from chromium",
+            e => "devtools websocket: ${std.text.show(e)}",
         }
         if msg != "" {
             std.sys.Stdio.eprintln("elsewhered: $msg")
@@ -81,229 +109,562 @@ fn log(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("elsewhered: $s")
 }
 
-fn run(cfg: Config) needs { std.sys.Host, http.HostLookup }
-    fails { DaemonError, std.sys.IoError, http.WsConnError, std.Malformed, std.json.Bad } {
+/// What persists across client connections.
+pub struct Session {
+    pub width: u64,
+    pub height: u64,
+    /// The client's display scale: frames are sent at this many device pixels per CSS pixel.
+    pub scale: u64 = 1,
+    /// What Chromium renders at (`--device-scale`); frames for a 1x client are downscaled.
+    pub device_scale: u64 = 1,
+    pub url: str,
+    pub title: str = "",
+    pub target_id: str = "",
+    /// When the oldest input not yet answered by a frame was dispatched (0 = none).
+    pub pending_input_ns: u64 = 0,
+    pub frames: u64 = 0,
+    pub input: InputState = InputState {},
+    /// The `Runtime.evaluate` answering the client's last COPY (0 = none).
+    pub copy_id: u64 = 0,
+    /// The once-a-second `Runtime.evaluate` reading URL and title (0 = none in flight).
+    pub title_id: u64 = 0,
+    pub streaming: bool = false,
+    /// Set when the viewport changed and the screencast must restart at the new size.
+    pub restart: bool = false,
+}
+
+/// A screencast frame waiting for the client queue to drain past `end` before it is acked.
+@derive(Copy)
+pub struct PendingAck {
+    pub end: u64,
+    pub sid: u64,
+}
+
+pub struct Client {
+    pub id: u64,
+    pub fd: std.os.Fd,
+    pub dec: proto.Decoder = proto.Decoder.new(),
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub out_at: u64 = 0,
+    pub acks: Vec<PendingAck> = [],
+    pub authed: bool = false,
+    pub since: u64,
+    /// When the send queue last went from empty to holding data (0 = empty).
+    pub busy_since: u64 = 0,
+    pub want_write: bool = false,
+    /// Whether the poller currently watches this socket for writability.
+    pub armed: bool = false,
+    pub dead: bool = false,
+    pub why: str = "",
+}
+
+const TOKEN_LISTENER: u64 = 1
+const TOKEN_CDP: u64 = 2
+const TOKEN_SIGNALS: u64 = 3
+/// Client tokens are their ids, which start here.
+const FIRST_CLIENT: u64 = 100
+const MAX_CLIENTS: u64 = 8
+const HANDSHAKE_NS: u64 = 5_000_000_000
+
+fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
+
+fn run(cfg: Config) needs { std.sys.Host }
+    fails { DaemonError, std.sys.IoError, http.WsError, std.os.Errno, std.Malformed, std.json.Bad } {
     let addr: std.sys.SocketAddr = parse_listen(cfg.listen)?
+    let token: str = load_or_create_token(cfg.token_file)?
     let chrome: Chrome = Chrome.launch(LaunchOptions {
         binary: cfg.chrome.clone(),
         profile: cfg.profile.clone(),
         width: cfg.width,
         height: cfg.height,
         no_sandbox: cfg.no_sandbox,
+        device_scale: cfg.device_scale,
     })?
     defer chrome.child.abort()
     log("chromium up at ${chrome.ws_url}")
     let cdp: Cdp = Cdp.connect(chrome.ws_url)?
+    cdp.trace = std.sys.Env.var("ELSEWHERED_TRACE_CDP") is .Some(_)
     defer cdp.close()
 
+    let s: Session = Session { width: cfg.width, height: cfg.height, url: cfg.start_url.clone(), device_scale: cfg.device_scale }
+    s.input.mac = std.os.target() == .MacOs
     let target: str = cdp.call("Target.createTarget", "{\"url\":\"about:blank\"}", false)?
-    let target_id: str = std.json.Cursor.new(std.bytes.of_str(target).view_of()).field("targetId")?.as_str()?
-    let attached: str = cdp.call("Target.attachToTarget", "{\"targetId\":\"$target_id\",\"flatten\":true}", false)?
+    s.target_id = std.json.Cursor.new(std.bytes.of_str(target).view_of()).field("targetId")?.as_str()?
+    let attached: str = cdp.call("Target.attachToTarget", "{\"targetId\":\"${s.target_id}\",\"flatten\":true}", false)?
     cdp.session = std.json.Cursor.new(std.bytes.of_str(attached).view_of()).field("sessionId")?.as_str()?
+    // Title and URL changes (including same-document navigations) arrive as targetInfoChanged.
+    let _ = cdp.call("Target.setDiscoverTargets", "{\"discover\":true}", false)?
     let _ = cdp.call("Page.enable", "{}", true)?
-    let _ = cdp.call("Emulation.setDeviceMetricsOverride", metrics_params(cfg.width, cfg.height), true)?
-    let nav: str = "{\"url\":"
-    nav.push(json_str(cfg.start_url))
-    nav.push("}")
-    let _ = cdp.call("Page.navigate", nav, true)?
+    let _ = cdp.call("Emulation.setDeviceMetricsOverride", metrics_params(s.width, s.height, s.device_scale), true)?
+    let _ = cdp.call(nav_call(.Go, cfg.start_url).method, nav_call(.Go, cfg.start_url).params, true)?
 
-    let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4 })?
+    let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 8 })?
     defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
     log("listening on ${cfg.listen}")
-    let s: Session = Session {
-        width: cfg.width,
-        height: cfg.height,
-        quality: cfg.quality,
-        url: cfg.start_url.clone(),
-        pending_input_ns: 0,
-        frames: 0,
-    }
     // launchd and Ctrl-C stop us with a signal; watching for it lets the defers above run, so
     // Chromium is shut down with us instead of being orphaned.
     let sig: std.sys.SignalWatcher = std.sys.Signals.open([.Term, .Int, .Hup])?
     defer std.sys.Signals.close(move sig) ?? ()
-    std.sys.Net.set_nonblocking(listener, true)?
-    let stopped: bool = loop {
-        if chrome.child.try_wait()? is .Some(_) { break false }
-        if std.sys.Signals.try_recv(sig)? is .Some(_) { break true }
-        let accepted: Option<std.os.Fd> = try {
-            .Some(std.sys.Net.accept(listener)?)
-        } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => .None,
-            _ => ?,
-        }
-        let .Some(fd) = move accepted else {
-            std.sys.Clock.sleep(std.time.millis(50))
-            continue
-        }
-        defer std.sys.Net.close_quiet(move fd)
-        // BSD sockets inherit O_NONBLOCK from the listener; sends rely on blocking.
-        std.sys.Net.set_nonblocking(fd, false)?
-        log("client connected")
-        let stop: bool = false
-        let why: str = try {
-            stop = serve(mut cdp, mut s, fd, sig)?
-            if stop { "stopping" } else { "client disconnected" }
-        } catch {
-            std.sys.IoError { kind, path } => "client dropped: ${std.text.show(kind)} $path",
-            proto.TooLarge { len } => "client sent an oversized message ($len bytes)",
-            _ => ?,
-        }
-        let _ = cdp.send("Page.stopScreencast", "{}", true)?
-        s.pending_input_ns = 0
-        log("$why after ${s.frames} frames")
-        if stop { break true }
+
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: TOKEN_LISTENER }, readable())?
+    std.sys.Poll.register(mut poller, cdp.fd.borrow().raw_fd(), std.sys.Token { raw: TOKEN_CDP }, readable())?
+    if std.sys.Signals.poll_fd(sig) is .Some(b) {
+        std.sys.Poll.register(mut poller, b.raw_fd(), std.sys.Token { raw: TOKEN_SIGNALS }, readable())?
     }
-    if stopped {
+
+    let adapt: Adapt = Adapt.new(cfg.quality, cfg.adapt)
+    let clients: Vec<Client> = []
+    let next_id: u64 = FIRST_CLIENT
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    let fatal: str = ""
+    let outcome: u8 = loop {
+        let r: u8 = try {
+            step(mut poller, listener, mut cdp, mut s, mut adapt, mut clients, mut next_id, mut events, sig, mut chrome, token)?
+        } catch {
+            DaemonError { why } => { fatal = why; 3 },
+            std.sys.IoError { kind, path } => { fatal = "io error: ${std.text.show(kind)} $path"; 3 },
+            std.os.Errno { code } => { fatal = "system error $code"; 3 },
+            std.Malformed { .. } => { fatal = "malformed utf-8 from chromium"; 3 },
+            std.json.Bad { .. } => { fatal = "malformed json from chromium"; 3 },
+            http.WsError.TooLarge { len, .. } => { fatal = "devtools message too large ($len bytes)"; 3 },
+            e => { fatal = "devtools websocket: ${std.text.show(e)}"; 3 },
+        }
+        if r != 0 { break r }
+    }
+    close_all(move clients)
+    if outcome == 1 {
         log("signal received, shutting down chromium")
         return
     }
-    fail DaemonError { why: "chromium exited; see ${cfg.profile}/chrome.log" }
+    if outcome == 2 { fail DaemonError { why: "chromium exited; see ${cfg.profile}/chrome.log" } }
+    fail DaemonError { why: fatal }
 }
 
-/// What persists across client connections.
-pub struct Session {
-    pub width: u64,
-    pub height: u64,
-    pub quality: u64,
-    pub url: str,
-    /// When the oldest input not yet answered by a frame was dispatched (0 = none).
-    pub pending_input_ns: u64,
-    pub frames: u64,
-}
-
-/// Streams to one client until it disconnects. Returns true when a stop signal arrived.
-fn serve(mut cdp: Cdp, mut s: Session, fd: std.os.Fd, sig: std.sys.SignalWatcher) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals }
-    fails { std.sys.IoError, proto.TooLarge, http.WsConnError, DaemonError, std.json.Bad, std.Malformed } {
-    s.frames = 0
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    proto.encode_text(proto.INFO, "url ${s.url}", mut out)
-    std.sys.Net.send(fd, out.view_of())?
-    let _ = cdp.send("Page.startScreencast", screencast_params(s.quality, s.width, s.height), true)?
-    let dec: proto.Decoder = proto.Decoder.new()
-    let inbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
-    loop {
-        if std.sys.Signals.try_recv(sig)? is .Some(_) { return true }
-        // Client -> Chromium. Non-blocking read; sends below stay blocking, so a slow client
-        // delays the screencast ack and Chromium slows down instead of queueing frames.
-        std.sys.Net.set_nonblocking(fd, true)?
-        let got: Option<u64> = try {
-            .Some(std.sys.Net.recv_upto(fd, mut inbuf, 65536)?)
-        } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => .None,
-            _ => ?,
-        }
-        std.sys.Net.set_nonblocking(fd, false)?
-        if got is .Some(n) {
-            if n == 0 { return false }
-            dec.push(inbuf.view_of())
-            inbuf.clear()
+/// One turn of the poll loop: 0 to keep going, 1 when a stop signal arrived, 2 when Chromium exited.
+fn step(
+    mut poller: std.sys.Poller,
+    listener: std.os.Fd,
+    mut cdp: Cdp,
+    mut s: Session,
+    mut adapt: Adapt,
+    mut clients: Vec<Client>,
+    mut next_id: u64,
+    mut events: Vec<std.sys.PollEvent>,
+    sig: std.sys.SignalWatcher,
+    mut chrome: Chrome,
+    token: str,
+) -> u8 needs { std.sys.Host }
+    fails { DaemonError, std.sys.IoError, http.WsError, std.os.Errno, std.Malformed, std.json.Bad } {
+    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(250_000_000))?
+    let stop: bool = false
+    let msgs: Vec<str> = []
+    for e in events {
+        let t: u64 = e.token.raw
+        if t == TOKEN_SIGNALS { stop = true }
+        if t == TOKEN_LISTENER {
             loop {
-                let .Some(m) = dec.next()? else { break }
-                if m.kind == proto.CMD {
-                    let line: str = std.text.from_utf8(m.payload) ?? ""
-                    command(mut cdp, mut s, fd, line)?
+                let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => .None,
+                    _ => ?,
                 }
+                let .Some(fd) = move accepted else { break }
+                if clients.len() >= MAX_CLIENTS {
+                    log("refusing connection: too many open connections")
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                let id: u64 = next_id
+                next_id += 1
+                clients.push(Client { id, fd, since: std.sys.Clock.now() })
+                let last: u64 = clients.len() - 1
+                std.sys.Net.set_nonblocking(clients[last].fd, true)?
+                std.sys.Poll.register(mut poller, clients[last].fd.borrow().raw_fd(), std.sys.Token { raw: id }, readable())?
             }
         }
-        // Chromium -> client. Wait briefly for the first event, then drain without waiting.
-        // Bounds how long client input can wait behind an idle CDP read; Phase 1 should poll both sockets.
-        let wait_ns: u64 = 500_000
-        loop (budget: u64 = wait_ns) {
-            let .Some(msg) = cdp.next(std.sys.Clock.now() + budget)? else { break }
-            event(mut cdp, mut s, fd, msg)?
-            continue(200_000)
+        if t == TOKEN_CDP {
+            msgs.clear()
+            cdp.pump(mut msgs)?
+            for m in msgs { on_cdp(mut cdp, mut s, mut adapt, mut clients, m)? }
+        }
+        if t >= FIRST_CLIENT {
+            for i in 0..clients.len() {
+                if clients[i].id != t || clients[i].dead { continue }
+                if e.readable || e.hangup || e.error {
+                    let authed: bool = on_readable(mut clients[i], mut cdp, mut s, token)?
+                    if authed { promote(mut cdp, mut s, mut adapt, mut clients, i)? }
+                }
+                if e.writable && !clients[i].dead { flush(mut clients[i], mut cdp, mut adapt)? }
+            }
         }
     }
+    // Replies queued while handling input (PONG, CLIPBOARD) go out now, not at the next tick.
+    for i in 0..clients.len() {
+        if !clients[i].dead && clients[i].out_at < clients[i].out.len() { flush(mut clients[i], mut cdp, mut adapt)? }
+    }
+    if stop || std.sys.Signals.try_recv(sig)? is .Some(_) { return 1 }
+    if chrome.child.try_wait()? is .Some(_) { return 2 }
+    let now: u64 = std.sys.Clock.now()
+    for c in mut clients {
+        if !c.authed && !c.dead && now - c.since > HANDSHAKE_NS {
+            c.dead = true
+            c.why = "no handshake within 5s"
+        }
+    }
+    if active(clients) is .Some(i) {
+        // A queue that stays full all second never drains; charge its busy time so far.
+        if clients[i].busy_since > 0 {
+            adapt.busy(now - clients[i].busy_since)
+            clients[i].busy_since = now
+        }
+        if adapt.tick(now) is .Some(w) {
+            // Headless Chromium reports script title changes nowhere else, so read them once a second.
+            if s.title_id == 0 {
+                let tc: CdpCall = title_call()
+                s.title_id = cdp.send(tc.method, tc.params, true)?
+            }
+            let msg: proto.ServerMsg = proto.ServerMsg.Stats { quality: w.quality.to_u8(), kbit_s: w.kbit_s.to_u32(), fps: w.fps.to_u16() }
+            proto.encode_server(msg, mut clients[i].out)
+            if w.changed {
+                log("link busy ${w.busy_permille / 10}% at ${w.kbit_s} kbit/s, ${w.fps} fps: quality now ${w.quality}")
+                restart_screencast(mut cdp, s, adapt.quality)?
+            }
+            flush(mut clients[i], mut cdp, mut adapt)?
+        }
+    }
+    if s.restart {
+        s.restart = false
+        if active(clients) is .Some(_) {
+            restart_screencast(mut cdp, s, adapt.quality)?
+            s.streaming = true
+        }
+    }
+    for c in mut clients {
+        if !c.dead && c.want_write != c.armed {
+            let interest: std.sys.Interest = if c.want_write { readable().with(.Writable) } else { readable() }
+            std.sys.Poll.modify(mut poller, c.fd.borrow().raw_fd(), std.sys.Token { raw: c.id }, interest)?
+            c.armed = c.want_write
+        }
+    }
+    // Mark-and-sweep: closing a client while iterating would shift indices under the loops above.
+    let had_active: bool = active(clients) is .Some(_)
+    let acks: Vec<u64> = []
+    for c in move std.mem.take(mut clients) {
+        if c.dead {
+            let _ = std.sys.Poll.deregister(mut poller, c.fd.borrow().raw_fd()) ?? ()
+            if c.authed { log("client ${c.id} gone: ${c.why} after ${s.frames} frames") } else if c.why != "" { log("connection ${c.id} closed: ${c.why}") }
+            for a in c.acks { acks.push(a.sid) }
+            std.sys.Net.close_quiet(move c.fd)
+        } else {
+            clients.push(c)
+        }
+    }
+    for sid in acks { let _ = cdp.send("Page.screencastFrameAck", "{\"sessionId\":$sid}", true)? }
+    if had_active && active(clients) is .None && s.streaming {
+        let _ = cdp.send("Page.stopScreencast", "{}", true)?
+        s.streaming = false
+        s.pending_input_ns = 0
+        s.input.buttons = 0
+    }
+    0
 }
 
-fn command(mut cdp: Cdp, mut s: Session, fd: std.os.Fd, line: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { std.sys.IoError, http.WsConnError } {
-    let action: Action = try { parse_command(line)? } catch {
-        BadCommand { why } => {
-            let out: std.bytes.Bytes = std.bytes.Bytes.new()
-            proto.encode_text(proto.INFO, "error $why", mut out)
-            std.sys.Net.send(fd, out.view_of())?
-            return
-        },
+fn close_all(move clients: Vec<Client>) needs { std.sys.Net } {
+    for c in move clients { std.sys.Net.close_quiet(move c.fd) }
+}
+
+/// The index of the authenticated client, if one is connected.
+fn active(clients: Vec<Client>) -> Option<u64> {
+    for i in 0..clients.len() {
+        if clients[i].authed && !clients[i].dead { return .Some(i) }
     }
-    match move action {
-        Action.Cdp { method, params, is_input } => {
-            if is_input && s.pending_input_ns == 0 { s.pending_input_ns = std.sys.Clock.now() }
-            let _ = cdp.send(method, params, true)?
+    .None
+}
+
+/// Makes client `i` the active one: older clients are dropped (newest wins, so a laptop that
+/// lost its network can reconnect without waiting for the dead socket to time out), and the
+/// screencast restarts for it.
+fn promote(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Client>, i: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    for j in 0..clients.len() {
+        if j != i && clients[j].authed && !clients[j].dead {
+            clients[j].dead = true
+            clients[j].why = "replaced by a newer client"
+            // Its unacked frames are acked when it is swept; none of them reach anyone now.
+        }
+    }
+    log("client ${clients[i].id} authenticated")
+    proto.encode_server(proto.ServerMsg.Welcome { version: proto.VERSION, width: s.width.to_u32(), height: s.height.to_u32(), scale: s.scale.to_u8(), url: s.url.clone() }, mut clients[i].out)
+    if s.title != "" { proto.encode_server(proto.ServerMsg.Title(s.title.clone()), mut clients[i].out) }
+    s.frames = 0
+    s.pending_input_ns = 0
+    s.input.buttons = 0
+    adapt.reset(std.sys.Clock.now())
+    restart_screencast(mut cdp, s, adapt.quality)?
+    s.streaming = true
+    flush(mut clients[i], mut cdp, mut adapt)?
+}
+
+fn restart_screencast(mut cdp: Cdp, s: Session, quality: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    if s.streaming { let _ = cdp.send("Page.stopScreencast", "{}", true)? }
+    let _ = cdp.send("Page.startScreencast", screencast_params(quality, s.width, s.height, s.scale), true)?
+}
+
+/// Reads what a client sent. Returns true when this read completed its handshake.
+fn on_readable(mut c: Client, mut cdp: Cdp, mut s: Session, token: str) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    loop {
+        rx.clear()
+        let n: u64 = try { std.sys.Net.recv_upto(c.fd, mut rx, 65536)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => break,
+            std.sys.IoError { kind, .. } => {
+                c.dead = true
+                c.why = "read failed: ${std.text.show(kind)}"
+                return false
+            },
+        }
+        if n == 0 {
+            c.dead = true
+            c.why = "disconnected"
+            return false
+        }
+        c.dec.push(rx.view_of())
+    }
+    let became_authed: bool = false
+    loop {
+        let next: Option<proto.Message> = try { c.dec.next()? } catch {
+            proto.TooLarge { len } => {
+                c.dead = true
+                c.why = "oversized message ($len bytes)"
+                return false
+            },
+        }
+        let .Some(m) = move next else { break }
+        let msg: proto.ClientMsg = try { proto.decode_client(m)? } catch {
+            std.Malformed { .. } => {
+                c.dead = true
+                c.why = "malformed message"
+                return false
+            },
+        }
+        if !c.authed {
+            let ok: bool = match msg {
+                proto.ClientMsg.Hello { version, token: got } => {
+                    if version != proto.VERSION {
+                        reject(mut c, "protocol version $version, daemon speaks ${proto.VERSION}")
+                        false
+                    } else if !proto.token_matches(token, got) {
+                        reject(mut c, "bad token")
+                        false
+                    } else {
+                        true
+                    }
+                },
+                _ => {
+                    reject(mut c, "expected HELLO")
+                    false
+                },
+            }
+            if !ok { return false }
+            c.authed = true
+            became_authed = true
+            continue
+        }
+        on_client(mut c, mut cdp, mut s, msg)?
+    }
+    became_authed
+}
+
+fn reject(mut c: Client, why: str) needs { std.sys.Net } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto.encode_server(proto.ServerMsg.Reject { why: why.clone() }, mut out)
+    // Best effort: the socket is fresh, so this small write fits its buffer.
+    let _ = std.sys.Net.send_from(c.fd, out, 0) ?? 0
+    c.dead = true
+    c.why = "rejected: $why"
+}
+
+fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    let call: Option<CdpCall> = match msg {
+        proto.ClientMsg.Mouse { action, x, y, button, clicks, mods } => .Some(mouse_call(mut s.input, action, x, y, button, clicks, mods)),
+        proto.ClientMsg.Wheel { x, y, dx, dy, mods } => .Some(wheel_call(s.input, x, y, dx, dy, mods)),
+        proto.ClientMsg.Key { down, key, code, vk, text, mods } => .Some(key_call(s.input, down, key, code, vk, text, mods)),
+        proto.ClientMsg.Text(t) => .Some(text_call(t)),
+        proto.ClientMsg.Nav { kind, url } => .Some(nav_call(kind, url)),
+        proto.ClientMsg.Ping(t) => {
+            proto.encode_server(proto.ServerMsg.Pong(t), mut c.out)
+            .None
         },
-        Action.Pong(t) => {
-            let out: std.bytes.Bytes = std.bytes.Bytes.new()
-            proto.encode_u64(proto.PONG, t, mut out)
-            std.sys.Net.send(fd, out.view_of())?
+        proto.ClientMsg.Copy => {
+            let cc: CdpCall = copy_call()
+            s.copy_id = cdp.send(cc.method, cc.params, true)?
+            .None
         },
-        Action.Resize { width, height } => {
-            s.width = width
-            s.height = height
-            let _ = cdp.send("Emulation.setDeviceMetricsOverride", metrics_params(width, height), true)?
-            let _ = cdp.send("Page.stopScreencast", "{}", true)?
-            let _ = cdp.send("Page.startScreencast", screencast_params(s.quality, width, height), true)?
+        proto.ClientMsg.Viewport { width, height, scale } => {
+            let w: u64 = std.num.clamp(width.to_u64(), 100, 8192)
+            let h: u64 = std.num.clamp(height.to_u64(), 100, 8192)
+            let sc: u64 = std.num.clamp(scale.to_u64(), 1, 3)
+            if w != s.width || h != s.height || sc != s.scale {
+                s.width = w
+                s.height = h
+                s.scale = sc
+                let _ = cdp.send("Emulation.setDeviceMetricsOverride", metrics_params(w, h, s.device_scale), true)?
+                s.restart = true
+            }
+            .None
         },
-        Action.Quality(q) => {
-            s.quality = q
-            let _ = cdp.send("Page.stopScreencast", "{}", true)?
-            let _ = cdp.send("Page.startScreencast", screencast_params(q, s.width, s.height), true)?
-        },
+        _ => .None,
+    }
+    if call is .Some(cc) {
+        if cc.is_input && s.pending_input_ns == 0 { s.pending_input_ns = std.sys.Clock.now() }
+        let _ = cdp.send(cc.method, cc.params, true)?
     }
 }
 
-fn event(mut cdp: Cdp, mut s: Session, fd: std.os.Fd, msg: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { std.sys.IoError, http.WsConnError, std.json.Bad, std.Malformed } {
+/// Writes as much of the client's send queue as its socket takes, acking frames that are now
+/// fully handed over. Arms write-readiness while bytes remain.
+fn flush(mut c: Client, mut cdp: Cdp, mut adapt: Adapt)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    loop {
+        if c.out_at >= c.out.len() { break }
+        let n: u64 = try { std.sys.Net.send_from(c.fd, c.out, c.out_at)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => break,
+            std.sys.IoError { kind, .. } => {
+                c.dead = true
+                c.why = "write failed: ${std.text.show(kind)}"
+                return
+            },
+        }
+        if n == 0 { break }
+        c.out_at += n
+    }
+    let keep: Vec<PendingAck> = []
+    for a in c.acks {
+        if a.end <= c.out_at {
+            let _ = cdp.send("Page.screencastFrameAck", "{\"sessionId\":${a.sid}}", true)?
+        } else {
+            keep.push(a)
+        }
+    }
+    c.acks = keep
+    let now: u64 = std.sys.Clock.now()
+    if c.out_at >= c.out.len() {
+        c.out.clear()
+        c.out_at = 0
+        if c.busy_since > 0 {
+            adapt.busy(now - c.busy_since)
+            c.busy_since = 0
+        }
+        c.want_write = false
+    } else {
+        if c.busy_since == 0 { c.busy_since = now }
+        c.want_write = true
+    }
+}
+
+fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Client>, msg: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno, std.json.Bad, std.Malformed } {
     let raw: Vec<u8> = std.bytes.of_str(msg)
     let cur: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    let target: Option<u64> = active(clients)
     let .Some(method) = cur.opt_str("method")? else {
-        if cur.opt_field("error")? is .Some(e) { log("cdp error: ${e.opt_str("message")? ?? "?"}") }
+        let id: u64 = cur.opt_u64("id")? ?? 0
+        if cur.opt_field("error")? is .Some(e) {
+            log("cdp error: ${e.opt_str("message")? ?? "?"}")
+            return
+        }
+        if id != 0 && id == s.title_id {
+            s.title_id = 0
+            let v: str = cur.field("result")?.field("result")?.opt_str("value")? ?? ""
+            let nl: u64 = v.find("\n") ?? v.len()
+            let url: str = v[0..nl].clone()
+            let title: str = if nl < v.len() { v[nl + 1..v.len()].clone() } else { "" }
+            if target is .Some(i) {
+                if url != "" && url != s.url {
+                    s.url = url.clone()
+                    proto.encode_server(proto.ServerMsg.Url(url), mut clients[i].out)
+                }
+                if title != s.title {
+                    s.title = title.clone()
+                    proto.encode_server(proto.ServerMsg.Title(title), mut clients[i].out)
+                }
+            }
+            return
+        }
+        if id != 0 && id == s.copy_id {
+            s.copy_id = 0
+            let value: str = cur.field("result")?.field("result")?.opt_str("value")? ?? ""
+            if target is .Some(i) {
+                proto.encode_server(proto.ServerMsg.Clipboard(value), mut clients[i].out)
+                flush(mut clients[i], mut cdp, mut adapt)?
+            }
+        }
         return
     }
     let params: std.json.Cursor = cur.field("params")?
     match method {
         "Page.screencastFrame" => {
+            let sid: u64 = params.field("sessionId")?.as_u64()?
+            let .Some(i) = target else {
+                let _ = cdp.send("Page.screencastFrameAck", "{\"sessionId\":$sid}", true)?
+                return
+            }
             let now: u64 = std.sys.Clock.now()
-            let data: [u8] = params.field("data")?.as_str_raw()?
-            let jpeg: Vec<u8> = std.enc.base64_decode_vec(data, .Standard)?
+            let jpeg: Vec<u8> = std.enc.base64_decode_vec(params.field("data")?.as_str_raw()?, .Standard)?
             let meta: std.json.Cursor = params.field("metadata")?
             let input_ns: u64 = if s.pending_input_ns > 0 { now - s.pending_input_ns } else { 0 }
             s.pending_input_ns = 0
-            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(jpeg.len() + 64)
             proto.encode_frame(proto.FrameHeader {
                 t_ns: now,
                 input_ns,
-                width: meta.f64_or("deviceWidth", 0.0)?.to_u64().to_u32(),
-                height: meta.f64_or("deviceHeight", 0.0)?.to_u64().to_u32(),
-            }, jpeg.view_of(), mut out)
-            std.sys.Net.send(fd, out.view_of())?
+                width: (meta.f64_or("deviceWidth", 0.0)? * s.scale.to_f64()).to_u64().to_u32(),
+                height: (meta.f64_or("deviceHeight", 0.0)? * s.scale.to_f64()).to_u64().to_u32(),
+            }, jpeg.view_of(), mut clients[i].out)
+            let end: u64 = clients[i].out.len()
+            clients[i].acks.push(PendingAck { end, sid })
+            adapt.frame(jpeg.len())
             s.frames += 1
-            let ack: u64 = params.field("sessionId")?.as_u64()?
-            let _ = cdp.send("Page.screencastFrameAck", "{\"sessionId\":$ack}", true)?
+            flush(mut clients[i], mut cdp, mut adapt)?
         },
-        "Page.frameNavigated" => {
-            let frame: std.json.Cursor = params.field("frame")?
-            if frame.opt_field("parentId")? is .None {
-                s.url = frame.opt_str("url")? ?? ""
-                let out: std.bytes.Bytes = std.bytes.Bytes.new()
-                proto.encode_text(proto.INFO, "url ${s.url}", mut out)
-                std.sys.Net.send(fd, out.view_of())?
+        "Target.targetInfoChanged" => {
+            let info: std.json.Cursor = params.field("targetInfo")?
+            if (info.opt_str("targetId")? ?? "") != s.target_id { return }
+            let url: str = info.opt_str("url")? ?? ""
+            let title: str = info.opt_str("title")? ?? ""
+            let .Some(i) = target else {
+                s.url = url
+                s.title = title
+                return
             }
+            if url != s.url {
+                s.url = url.clone()
+                proto.encode_server(proto.ServerMsg.Url(url), mut clients[i].out)
+            }
+            if title != s.title {
+                s.title = title.clone()
+                proto.encode_server(proto.ServerMsg.Title(title), mut clients[i].out)
+            }
+            flush(mut clients[i], mut cdp, mut adapt)?
         },
-        "Inspector.targetCrashed" => {
-            let out: std.bytes.Bytes = std.bytes.Bytes.new()
-            proto.encode_text(proto.INFO, "error page crashed", mut out)
-            std.sys.Net.send(fd, out.view_of())?
+        "Target.targetCrashed" => {
+            if (params.opt_str("targetId")? ?? "") != s.target_id { return }
+            log("page crashed")
+            if target is .Some(i) {
+                proto.encode_server(proto.ServerMsg.Error("page crashed; reload to recover"), mut clients[i].out)
+                flush(mut clients[i], mut cdp, mut adapt)?
+            }
         },
         _ => {},
     }
-}
-
-fn json_str(s: str) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    std.json.push_str(mut b, s)
-    b.to_str() ?? "\"\""
 }

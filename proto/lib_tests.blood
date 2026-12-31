@@ -1,13 +1,7 @@
 namespace proto
 
-test "round-trips text, u64 and frame messages through a split stream" {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    encode_text(CMD, "nav https://example.com", mut out)
-    encode_u64(PONG, 1234567890123, mut out)
-    encode_frame(FrameHeader { t_ns: 7, input_ns: 9, width: 1280, height: 800 }, [0xffu8, 0xd8u8, 0xd9u8], mut out)
-    let all: Vec<u8> = std.bytes.Bytes.into_vec(move out)
-
-    // Feed one byte at a time: the decoder must reassemble across arbitrary splits.
+/// Encodes `msgs`, feeds the bytes back one at a time, and returns what came out.
+fn wire_messages(all: Vec<u8>) -> Vec<Message> fails { TooLarge } {
     let d: Decoder = Decoder.new()
     let got: Vec<Message> = []
     for i in 0..all.len() {
@@ -17,19 +11,69 @@ test "round-trips text, u64 and frame messages through a split stream" {
             got.push(m)
         }
     }
-    assert got.len() == 3
-    assert got[0].kind == CMD
-    assert std.text.from_utf8(got[0].payload.clone())? == "nav https://example.com"
-    assert got[1].kind == PONG && read_u64_le(got[1].payload.view_of(), 0) == 1234567890123
-    assert got[2].kind == FRAME
-    let .Some(h) = frame_header(got[2].payload.view_of()) else { assert false; return }
-    assert h.t_ns == 7 && h.input_ns == 9 && h.width == 1280 && h.height == 800
-    assert got[2].payload.len() == FRAME_HEADER_LEN + 3
+    got
 }
 
-test "refuses absurd lengths" {
+test "round-trips every client message through a byte-at-a-time stream" {
+    let sent: Vec<ClientMsg> = [
+        ClientMsg.Hello { version: VERSION, token: "s3cret" },
+        ClientMsg.Mouse { action: .Down, x: -5, y: 700, button: .Right, clicks: 2, mods: MOD_SHIFT | MOD_META },
+        ClientMsg.Wheel { x: 10, y: 20, dx: 0, dy: -120, mods: 0 },
+        ClientMsg.Key { down: true, key: "a", code: "KeyA", vk: 65, text: "a", mods: MOD_CTRL },
+        ClientMsg.Text("héllo wörld"),
+        ClientMsg.Nav { kind: .Go, url: "https://example.com/?q=1" },
+        ClientMsg.Nav { kind: .Back, url: "" },
+        ClientMsg.Viewport { width: 1440, height: 900, scale: 2 },
+        ClientMsg.Ping(1234567890123),
+        ClientMsg.Copy,
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for m in sent { encode_client(m, mut out) }
+    let got: Vec<Message> = wire_messages(std.bytes.Bytes.into_vec(move out))?
+    assert got.len() == sent.len()
+    for i in 0..sent.len() {
+        assert decode_client(got[i])? == sent[i]
+    }
+}
+
+test "round-trips server messages, including a frame" {
+    let sent: Vec<ServerMsg> = [
+        ServerMsg.Welcome { version: VERSION, width: 1280, height: 800, scale: 2, url: "about:blank" },
+        ServerMsg.Reject { why: "bad token" },
+        ServerMsg.Frame(FrameHeader { t_ns: 7, input_ns: 9, width: 2560, height: 1600 }, [0xffu8, 0xd8u8, 0xd9u8]),
+        ServerMsg.Url("https://example.com/"),
+        ServerMsg.Title("Example Domain"),
+        ServerMsg.Error("page crashed"),
+        ServerMsg.Pong(42),
+        ServerMsg.Clipboard("copied text"),
+        ServerMsg.Stats { quality: 55, kbit_s: 18000, fps: 30 },
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for m in sent { encode_server(m, mut out) }
+    let got: Vec<Message> = wire_messages(std.bytes.Bytes.into_vec(move out))?
+    assert got.len() == sent.len()
+    for i in 0..sent.len() {
+        assert decode_server(got[i])? == sent[i]
+    }
+}
+
+test "skips unknown kinds and refuses truncated or oversized messages" {
+    assert decode_client(Message { kind: 200, payload: [1u8, 2u8] })? == ClientMsg.Unknown(200)
+    // A MOUSE body cut short.
+    let short: bool = try { let _ = decode_client(Message { kind: MOUSE, payload: [1u8, 0u8] })?; false } catch { Malformed { .. } => true }
+    assert short
+    // A string length pointing past the end.
+    let long_str: bool = try { let _ = decode_client(Message { kind: TEXT, payload: [9u8, 0u8, 0u8, 0u8, 104u8] })?; false } catch { Malformed { .. } => true }
+    assert long_str
     let d: Decoder = Decoder.new()
     d.push([0xffu8, 0xffu8, 0xffu8, 0x7fu8, 1u8])
     let refused: bool = try { let _ = d.next()?; false } catch { TooLarge { .. } => true }
     assert refused
+}
+
+test "compares tokens exactly" {
+    assert token_matches("abc123", "abc123")
+    assert !token_matches("abc123", "abc124")
+    assert !token_matches("abc123", "abc12")
+    assert !token_matches("abc123", "")
 }

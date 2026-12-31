@@ -1,37 +1,93 @@
 namespace proto
 
-// Wire format between the Elsewhere client and elsewhered, over one TCP stream.
+// Elsewhere wire protocol, version 1. One TCP stream, client <-> elsewhered.
 //
-//   message = len: u32 LE (kind + payload) | kind: u8 | payload: [u8]
+//   message = len: u32 LE (kind + body) | kind: u8 | body
 //
-// Server -> client:
-//   FRAME: t_ns u64 | input_ns u64 | width u32 | height u32 | jpeg bytes
-//          input_ns is the time from the daemon dispatching the oldest unanswered input
-//          to Chromium delivering this frame (0 when no input was pending).
-//   INFO:  UTF-8 text, "url <url>" or "error <text>"
-//   PONG:  echo u64 (the client's PING payload, unchanged)
-// Client -> server:
-//   CMD:   one UTF-8 command line (see elsewhered/input.blood for the grammar)
+// Bodies are fixed fields in little-endian, strings as u32 length + UTF-8. The client's first
+// message must be HELLO; the daemon answers WELCOME (then streams) or REJECT (then closes).
+// Unknown kinds are skipped by both sides, so either can add messages without a version bump.
 
-pub const FRAME: u8 = 1
-pub const INFO: u8 = 2
-pub const PONG: u8 = 3
-pub const CMD: u8 = 10
+pub const VERSION: u16 = 1
+
+// Client -> daemon.
+pub const HELLO: u8 = 1
+pub const MOUSE: u8 = 2
+pub const WHEEL: u8 = 3
+pub const KEY: u8 = 4
+pub const TEXT: u8 = 5
+pub const NAV: u8 = 6
+pub const VIEWPORT: u8 = 7
+pub const PING: u8 = 8
+pub const COPY: u8 = 9
+
+// Daemon -> client.
+pub const WELCOME: u8 = 64
+pub const REJECT: u8 = 65
+pub const FRAME: u8 = 66
+pub const URL: u8 = 67
+pub const TITLE: u8 = 68
+pub const ERROR: u8 = 69
+pub const PONG: u8 = 70
+pub const CLIPBOARD: u8 = 71
+pub const STATS: u8 = 72
 
 // Messages above this are refused, so a corrupt length cannot make a peer allocate gigabytes.
 pub const MAX_MESSAGE: u64 = 32 * 1024 * 1024
 
-pub struct Message {
-    pub kind: u8,
-    pub payload: Vec<u8>,
+// Modifier bits, shared by MOUSE, WHEEL and KEY. Values match CDP's `modifiers`.
+pub const MOD_ALT: u8 = 1
+pub const MOD_CTRL: u8 = 2
+pub const MOD_META: u8 = 4
+pub const MOD_SHIFT: u8 = 8
+/// The platform's shortcut key, whatever the client pressed for it (Cmd on macOS, Ctrl on
+/// Linux). The daemon turns it into Meta or Ctrl for the platform Chromium runs on.
+pub const MOD_PRIMARY: u8 = 16
+
+@derive(Copy, Eq, Show)
+pub enum MouseAction { Move, Down, Up }
+
+@derive(Copy, Eq, Show)
+pub enum Button { None, Left, Middle, Right }
+
+@derive(Copy, Eq, Show)
+pub enum Nav { Go, Back, Forward, Reload, Stop }
+
+@derive(Eq, Show)
+pub enum ClientMsg {
+    Hello { version: u16, token: str },
+    Mouse { action: MouseAction, x: i32, y: i32, button: Button, clicks: u8, mods: u8 },
+    Wheel { x: i32, y: i32, dx: i32, dy: i32, mods: u8 },
+    /// `key` and `code` are DOM names; `text` is what the key types ("" for none).
+    Key { down: bool, key: str, code: str, vk: u32, text: str, mods: u8 },
+    Text(str),
+    Nav { kind: Nav, url: str },
+    /// Viewport in CSS pixels and the device pixel ratio the client displays at (1 or 2).
+    Viewport { width: u32, height: u32, scale: u8 },
+    Ping(u64),
+    /// Copy the page's current selection; answered with CLIPBOARD.
+    Copy,
+    Unknown(u8),
 }
 
-@derive(Copy)
-pub struct TooLarge {
-    pub len: u64,
+@derive(Eq, Show)
+pub enum ServerMsg {
+    Welcome { version: u16, width: u32, height: u32, scale: u8, url: str },
+    Reject { why: str },
+    Frame(FrameHeader, Vec<u8>),
+    Url(str),
+    Title(str),
+    Error(str),
+    Pong(u64),
+    Clipboard(str),
+    /// What the daemon's adaptive encoder is doing: JPEG quality and measured throughput.
+    Stats { quality: u8, kbit_s: u32, fps: u16 },
+    Unknown(u8),
 }
 
-@derive(Copy)
+/// `t_ns`: daemon clock when the frame arrived. `input_ns`: time from the daemon dispatching the
+/// oldest input not yet answered to this frame (0 when none). Width and height are device pixels.
+@derive(Copy, Eq, Show)
 pub struct FrameHeader {
     pub t_ns: u64,
     pub input_ns: u64,
@@ -39,17 +95,162 @@ pub struct FrameHeader {
     pub height: u32,
 }
 
-pub const FRAME_HEADER_LEN: u64 = 24
-
-/// Appends one framed message to `out`.
-pub fn encode(kind: u8, payload: [u8], mut out: std.bytes.Bytes) {
-    out.push_u32_le((payload.len() + 1).to_u32())
-    out.push_byte(kind)
-    out.push_bytes(payload)
+@derive(Copy)
+pub struct TooLarge {
+    pub len: u64,
 }
 
-pub fn encode_text(kind: u8, text: str, mut out: std.bytes.Bytes) {
-    encode(kind, std.bytes.of_str(text), mut out)
+// ---- encoding ----
+
+priv fn put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn begin(mut out: std.bytes.Bytes, kind: u8) -> u64 {
+    let at: u64 = out.len()
+    out.push_u32_le(0)
+    out.push_byte(kind)
+    at
+}
+
+priv fn finish(mut out: std.bytes.Bytes, at: u64) {
+    let len: u32 = (out.len() - at - 4).to_u32()
+    let b: [u8] = out.slice_mut(at, at + 4)
+    b[0] = (len & 0xff).to_u8()
+    b[1] = ((len >> 8) & 0xff).to_u8()
+    b[2] = ((len >> 16) & 0xff).to_u8()
+    b[3] = ((len >> 24) & 0xff).to_u8()
+}
+
+priv fn mouse_action_code(a: MouseAction) -> u8 {
+    match a { MouseAction.Move => 0, MouseAction.Down => 1, MouseAction.Up => 2 }
+}
+
+priv fn button_code(b: Button) -> u8 {
+    match b { Button.None => 0, Button.Left => 1, Button.Middle => 2, Button.Right => 3 }
+}
+
+priv fn nav_code(n: Nav) -> u8 {
+    match n { Nav.Go => 0, Nav.Back => 1, Nav.Forward => 2, Nav.Reload => 3, Nav.Stop => 4 }
+}
+
+/// Appends one framed client message to `out`.
+pub fn encode_client(m: ClientMsg, mut out: std.bytes.Bytes) {
+    match m {
+        ClientMsg.Hello { version, token } => {
+            let at: u64 = begin(mut out, HELLO)
+            out.push_u16_le(version)
+            put_str(mut out, token)
+            finish(mut out, at)
+        },
+        ClientMsg.Mouse { action, x, y, button, clicks, mods } => {
+            let at: u64 = begin(mut out, MOUSE)
+            out.push_byte(mouse_action_code(action))
+            out.push_u32_le(x.cast_unsigned())
+            out.push_u32_le(y.cast_unsigned())
+            out.push_byte(button_code(button))
+            out.push_byte(clicks)
+            out.push_byte(mods)
+            finish(mut out, at)
+        },
+        ClientMsg.Wheel { x, y, dx, dy, mods } => {
+            let at: u64 = begin(mut out, WHEEL)
+            out.push_u32_le(x.cast_unsigned())
+            out.push_u32_le(y.cast_unsigned())
+            out.push_u32_le(dx.cast_unsigned())
+            out.push_u32_le(dy.cast_unsigned())
+            out.push_byte(mods)
+            finish(mut out, at)
+        },
+        ClientMsg.Key { down, key, code, vk, text, mods } => {
+            let at: u64 = begin(mut out, KEY)
+            out.push_byte(if down { 1 } else { 0 })
+            out.push_byte(mods)
+            out.push_u32_le(vk)
+            put_str(mut out, key)
+            put_str(mut out, code)
+            put_str(mut out, text)
+            finish(mut out, at)
+        },
+        ClientMsg.Text(t) => {
+            let at: u64 = begin(mut out, TEXT)
+            put_str(mut out, t)
+            finish(mut out, at)
+        },
+        ClientMsg.Nav { kind, url } => {
+            let at: u64 = begin(mut out, NAV)
+            out.push_byte(nav_code(kind))
+            put_str(mut out, url)
+            finish(mut out, at)
+        },
+        ClientMsg.Viewport { width, height, scale } => {
+            let at: u64 = begin(mut out, VIEWPORT)
+            out.push_u32_le(width)
+            out.push_u32_le(height)
+            out.push_byte(scale)
+            finish(mut out, at)
+        },
+        ClientMsg.Ping(t) => {
+            let at: u64 = begin(mut out, PING)
+            out.push_u64_le(t)
+            finish(mut out, at)
+        },
+        ClientMsg.Copy => {
+            let at: u64 = begin(mut out, COPY)
+            finish(mut out, at)
+        },
+        ClientMsg.Unknown(k) => {
+            let at: u64 = begin(mut out, k)
+            finish(mut out, at)
+        },
+    }
+}
+
+pub const FRAME_HEADER_LEN: u64 = 24
+
+/// Appends one framed daemon message to `out`. Frames are written with `encode_frame` instead,
+/// which avoids copying the JPEG into a `ServerMsg` first.
+pub fn encode_server(m: ServerMsg, mut out: std.bytes.Bytes) {
+    match m {
+        ServerMsg.Welcome { version, width, height, scale, url } => {
+            let at: u64 = begin(mut out, WELCOME)
+            out.push_u16_le(version)
+            out.push_u32_le(width)
+            out.push_u32_le(height)
+            out.push_byte(scale)
+            put_str(mut out, url)
+            finish(mut out, at)
+        },
+        ServerMsg.Reject { why } => text_msg(mut out, REJECT, why),
+        ServerMsg.Frame(h, jpeg) => encode_frame(h, jpeg.view_of(), mut out),
+        ServerMsg.Url(u) => text_msg(mut out, URL, u),
+        ServerMsg.Title(t) => text_msg(mut out, TITLE, t),
+        ServerMsg.Error(e) => text_msg(mut out, ERROR, e),
+        ServerMsg.Pong(t) => {
+            let at: u64 = begin(mut out, PONG)
+            out.push_u64_le(t)
+            finish(mut out, at)
+        },
+        ServerMsg.Clipboard(t) => text_msg(mut out, CLIPBOARD, t),
+        ServerMsg.Stats { quality, kbit_s, fps } => {
+            let at: u64 = begin(mut out, STATS)
+            out.push_byte(quality)
+            out.push_u32_le(kbit_s)
+            out.push_u16_le(fps)
+            finish(mut out, at)
+        },
+        ServerMsg.Unknown(k) => {
+            let at: u64 = begin(mut out, k)
+            finish(mut out, at)
+        },
+    }
+}
+
+priv fn text_msg(mut out: std.bytes.Bytes, kind: u8, s: str) {
+    let at: u64 = begin(mut out, kind)
+    put_str(mut out, s)
+    finish(mut out, at)
 }
 
 pub fn encode_frame(h: FrameHeader, jpeg: [u8], mut out: std.bytes.Bytes) {
@@ -62,10 +263,113 @@ pub fn encode_frame(h: FrameHeader, jpeg: [u8], mut out: std.bytes.Bytes) {
     out.push_bytes(jpeg)
 }
 
-pub fn encode_u64(kind: u8, v: u64, mut out: std.bytes.Bytes) {
-    out.push_u32_le(9)
-    out.push_byte(kind)
-    out.push_u64_le(v)
+// ---- decoding ----
+
+/// Reads fields from one message body; every read fails `Malformed` past the end.
+pub struct Reader {
+    priv b: Vec<u8>,
+    priv at: u64,
+}
+
+pub fn Reader.new(move body: Vec<u8>) -> Reader {
+    Reader { b: body, at: 0 }
+}
+
+pub fn Reader.u8(mut r: Reader) -> u8 fails { Malformed } {
+    if r.at + 1 > r.b.len() { fail Malformed { at: r.at } }
+    r.at += 1
+    r.b[r.at - 1]
+}
+
+pub fn Reader.u16(mut r: Reader) -> u16 fails { Malformed } {
+    let lo: u16 = r.u8()?.to_u16()
+    let hi: u16 = r.u8()?.to_u16()
+    lo | (hi << 8)
+}
+
+pub fn Reader.u32(mut r: Reader) -> u32 fails { Malformed } {
+    if r.at + 4 > r.b.len() { fail Malformed { at: r.at } }
+    let v: u32 = read_u32_le(r.b.view_of(), r.at)
+    r.at += 4
+    v
+}
+
+pub fn Reader.i32(mut r: Reader) -> i32 fails { Malformed } {
+    let v: u32 = r.u32()?
+    v.cast_signed()
+}
+
+pub fn Reader.u64(mut r: Reader) -> u64 fails { Malformed } {
+    if r.at + 8 > r.b.len() { fail Malformed { at: r.at } }
+    let v: u64 = read_u64_le(r.b.view_of(), r.at)
+    r.at += 8
+    v
+}
+
+pub fn Reader.str(mut r: Reader) -> str fails { Malformed } {
+    let n: u64 = r.u32()?.to_u64()
+    if r.at + n > r.b.len() { fail Malformed { at: r.at } }
+    let s: str = std.text.from_utf8_slice(r.b.view_of()[r.at..r.at + n])?
+    r.at += n
+    s
+}
+
+/// The bytes not yet read.
+pub fn Reader.rest(move r: Reader) -> Vec<u8> {
+    r.b.slice(r.at, r.b.len())
+}
+
+pub fn decode_client(m: Message) -> ClientMsg fails { Malformed } {
+    let r: Reader = Reader.new(m.payload.clone())
+    match m.kind {
+        HELLO => ClientMsg.Hello { version: r.u16()?, token: r.str()? },
+        MOUSE => {
+            let action: MouseAction = match r.u8()? { 0 => .Move, 1 => .Down, 2 => .Up, _ => fail Malformed { at: 0 } }
+            let x: i32 = r.i32()?
+            let y: i32 = r.i32()?
+            let button: Button = match r.u8()? { 0 => .None, 1 => .Left, 2 => .Middle, 3 => .Right, _ => fail Malformed { at: 9 } }
+            ClientMsg.Mouse { action, x, y, button, clicks: r.u8()?, mods: r.u8()? }
+        },
+        WHEEL => ClientMsg.Wheel { x: r.i32()?, y: r.i32()?, dx: r.i32()?, dy: r.i32()?, mods: r.u8()? },
+        KEY => {
+            let down: bool = r.u8()? != 0
+            let mods: u8 = r.u8()?
+            let vk: u32 = r.u32()?
+            ClientMsg.Key { down, key: r.str()?, code: r.str()?, vk, text: r.str()?, mods }
+        },
+        TEXT => ClientMsg.Text(r.str()?),
+        NAV => {
+            let kind: Nav = match r.u8()? { 0 => .Go, 1 => .Back, 2 => .Forward, 3 => .Reload, 4 => .Stop, _ => fail Malformed { at: 0 } }
+            ClientMsg.Nav { kind, url: r.str()? }
+        },
+        VIEWPORT => ClientMsg.Viewport { width: r.u32()?, height: r.u32()?, scale: r.u8()? },
+        PING => ClientMsg.Ping(r.u64()?),
+        COPY => ClientMsg.Copy,
+        k => ClientMsg.Unknown(k),
+    }
+}
+
+pub fn decode_server(m: Message) -> ServerMsg fails { Malformed } {
+    match m.kind {
+        FRAME => {
+            let .Some(h) = frame_header(m.payload.view_of()) else { fail Malformed { at: 0 } }
+            ServerMsg.Frame(h, m.payload.slice(FRAME_HEADER_LEN, m.payload.len()))
+        },
+        _ => {
+            let r: Reader = Reader.new(m.payload.clone())
+            match m.kind {
+                WELCOME => ServerMsg.Welcome { version: r.u16()?, width: r.u32()?, height: r.u32()?, scale: r.u8()?, url: r.str()? },
+                REJECT => ServerMsg.Reject { why: r.str()? },
+                URL => ServerMsg.Url(r.str()?),
+                TITLE => ServerMsg.Title(r.str()?),
+                ERROR => ServerMsg.Error(r.str()?),
+                PONG => ServerMsg.Pong(r.u64()?),
+                CLIPBOARD => ServerMsg.Clipboard(r.str()?),
+                STATS => ServerMsg.Stats { quality: r.u8()?, kbit_s: r.u32()?, fps: r.u16()? },
+                k => ServerMsg.Unknown(k),
+            }
+        },
+    }
 }
 
 pub fn read_u32_le(b: [u8], at: u64) -> u32 {
@@ -76,7 +380,7 @@ pub fn read_u64_le(b: [u8], at: u64) -> u64 {
     read_u32_le(b, at).to_u64() | (read_u32_le(b, at + 4).to_u64() << 32)
 }
 
-/// Reads a FRAME payload's header; `.None` when the payload is too short.
+/// Reads a FRAME body's header; `.None` when the body is too short.
 pub fn frame_header(payload: [u8]) -> Option<FrameHeader> {
     if payload.len() < FRAME_HEADER_LEN { return .None }
     .Some(FrameHeader {
@@ -85,6 +389,14 @@ pub fn frame_header(payload: [u8]) -> Option<FrameHeader> {
         width: read_u32_le(payload, 16),
         height: read_u32_le(payload, 20),
     })
+}
+
+// ---- framing ----
+
+/// One message as it came off the wire: its kind and undecoded body.
+pub struct Message {
+    pub kind: u8,
+    pub payload: Vec<u8>,
 }
 
 /// Splits a byte stream back into messages. Push bytes as they arrive, then call `next`
@@ -120,4 +432,11 @@ pub fn Decoder.next(mut d: Decoder) -> Option<Message> fails { TooLarge } {
         d.start = 0
     }
     .Some(Message { kind, payload })
+}
+
+// ---- auth ----
+
+/// Whether a HELLO's token matches the daemon's, in time that does not depend on where they differ.
+pub fn token_matches(expected: str, got: str) -> bool {
+    std.crypto.ct_eq(std.bytes.of_str(expected).view_of(), std.bytes.of_str(got).view_of())
 }

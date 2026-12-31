@@ -1,6 +1,6 @@
 namespace elsewhere
 
-/// The client's end of the daemon connection: framed messages in and out.
+/// The client's end of the daemon connection: typed messages in and out.
 pub struct Link {
     pub fd: std.os.Fd,
     priv dec: proto.Decoder,
@@ -13,7 +13,28 @@ pub struct LinkError {
     pub why: str,
 }
 
-pub fn Link.connect(addr: str) -> Link needs { std.sys.Net } fails { LinkError } {
+/// What the daemon said when it accepted us.
+pub struct Welcome {
+    pub width: u32,
+    pub height: u32,
+    pub scale: u8,
+    pub url: str,
+}
+
+/// The token to present: `$ELSEWHERE_TOKEN`, else the file at `path` (the daemon's
+/// `~/.elsewhere/token`, copied over).
+pub fn load_token(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { LinkError } {
+    if std.sys.Env.var("ELSEWHERE_TOKEN") is .Some(t) { return t.trim() }
+    let t: str = std.sys.Fs.read_text(path) catch {
+        _ => fail LinkError { why: "no token: set ELSEWHERE_TOKEN or copy the daemon's ~/.elsewhere/token to $path" },
+    }
+    t.trim()
+}
+
+/// Connects and authenticates. Fails with the daemon's reason when it refuses.
+pub fn Link.connect(addr: str, token: str) -> (Link, Welcome)
+    needs { std.sys.Net, std.sys.Clock }
+    fails { LinkError, std.sys.IoError, proto.TooLarge } {
     let colon: u64 = addr.find(":") catch { NotFound { .. } => fail LinkError { why: "address must be HOST:PORT" } }
     let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(addr[0..colon].clone()) catch { _ => fail LinkError { why: "host must be an IPv4 address (use the Tailscale IP)" } }
     let port: u64 = std.num.parse_u64(addr[colon + 1..addr.len()].clone()) catch { _ => fail LinkError { why: "bad port" } }
@@ -21,26 +42,42 @@ pub fn Link.connect(addr: str) -> Link needs { std.sys.Net } fails { LinkError }
     let fd: std.os.Fd = std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch {
         std.sys.IoError { kind, .. } => fail LinkError { why: "cannot reach elsewhered at $addr: ${std.text.show(kind)}" },
     }
-    Link { fd, dec: proto.Decoder.new(), buf: std.bytes.Bytes.with_capacity(1 << 20), out: std.bytes.Bytes.new(), bytes_in: 0 }
+    let l: Link = Link { fd, dec: proto.Decoder.new(), buf: std.bytes.Bytes.with_capacity(1 << 20), out: std.bytes.Bytes.new(), bytes_in: 0 }
+    errdefer l.close()
+    l.send(proto.ClientMsg.Hello { version: proto.VERSION, token: token.clone() })?
+    let deadline: u64 = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        match l.next(deadline)? {
+            .Some(proto.ServerMsg.Welcome { width, height, scale, url, .. }) => return (l, Welcome { width, height, scale, url }),
+            .Some(proto.ServerMsg.Reject { why }) => fail LinkError { why: "elsewhered refused the connection: $why" },
+            .Some(_) => {},
+            .None => fail LinkError { why: "elsewhered did not answer the handshake" },
+        }
+    }
 }
 
 pub fn Link.close(move l: Link) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move l.fd)
 }
 
-pub fn Link.send(mut l: Link, cmd: str) needs { std.sys.Net } fails { std.sys.IoError } {
+pub fn Link.send(mut l: Link, m: proto.ClientMsg) needs { std.sys.Net } fails { std.sys.IoError } {
     l.out.clear()
-    proto.encode_text(proto.CMD, cmd, mut l.out)
+    proto.encode_client(m, mut l.out)
     std.sys.Net.send(l.fd, l.out.view_of())?
 }
 
 /// The next message, or `.None` if none arrives before `deadline` (a `Clock.now()` value).
 /// `deadline == 0` only returns what has already arrived.
-pub fn Link.next(mut l: Link, deadline: u64) -> Option<proto.Message>
+pub fn Link.next(mut l: Link, deadline: u64) -> Option<proto.ServerMsg>
     needs { std.sys.Net, std.sys.Clock }
     fails { std.sys.IoError, proto.TooLarge, LinkError } {
     loop {
-        if l.dec.next()? is .Some(m) { return .Some(m) }
+        if l.dec.next()? is .Some(m) {
+            let msg: proto.ServerMsg = proto.decode_server(m) catch {
+                std.Malformed { .. } => fail LinkError { why: "elsewhered sent a malformed message" },
+            }
+            return .Some(msg)
+        }
         std.sys.Net.set_nonblocking(l.fd, true)?
         let got: Option<u64> = try {
             .Some(std.sys.Net.recv_upto(l.fd, mut l.buf, 1 << 20)?)

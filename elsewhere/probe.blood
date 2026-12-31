@@ -12,9 +12,9 @@ pub struct ProbeConfig {
     pub addr: str = "127.0.0.1:7878",
     pub out: str = "elsewhere-probe",
     pub sites: Vec<str> = [],
+    pub token_file: str = "",
     pub clicks: u64 = 40,
-    /// JPEG quality to ask the daemon for (0 keeps the daemon's setting).
-    pub quality: u64 = 0,
+    pub scroll_secs: u64 = 3,
 }
 
 @derive(Copy)
@@ -58,8 +58,7 @@ pub fn data_url(html: str) -> str {
 
 /// Mean RGB brightness 0..255 of the centre pixel of a JPEG frame payload; 999 when the
 /// frame does not decode (counted as "not the expected colour" by the caller).
-pub fn centre_brightness(payload: [u8]) -> u64 {
-    let jpeg: [u8] = payload[proto.FRAME_HEADER_LEN..payload.len()]
+pub fn centre_brightness(jpeg: [u8]) -> u64 {
     // Scale is in eighths: 1/8 size is plenty for one pixel and much faster.
     let img: image.Image = image.jpeg_decode(jpeg, image.Caps.default(), 1) catch { e => { dbg(e); return 999 } }
     if img.w == 0 || img.h == 0 { return 999 }
@@ -70,27 +69,23 @@ pub fn centre_brightness(payload: [u8]) -> u64 {
 }
 
 pub fn probe(cfg: ProbeConfig) -> str
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env }
     fails { std.sys.IoError, proto.TooLarge, LinkError } {
-    let r: str = "# Elsewhere Phase 0 probe\n\ndaemon: ${cfg.addr}\n\n"
-    let l: Link = Link.connect(cfg.addr)?
+    let r: str = "# Elsewhere probe\n\ndaemon: ${cfg.addr}\n\n"
+    let (l, _) = Link.connect(cfg.addr, load_token(cfg.token_file)?)?
     defer l.close()
     std.sys.Fs.make_dir_all(cfg.out)?
-    l.send("size 1280 800")?
-    if cfg.quality > 0 {
-        l.send("quality ${cfg.quality}")?
-        r.push("jpeg quality: ${cfg.quality}\n\n")
-    }
+    l.send(proto.ClientMsg.Viewport { width: 1280, height: 800, scale: 1 })?
     settle(mut l, 300_000_000, 3_000_000_000)?
 
     // 1. Network round trip through the daemon, no Chromium involved.
     let rtts: Vec<u64> = []
     for i in 0u64..50 {
         let t0: u64 = std.sys.Clock.now()
-        l.send("ping $i")?
+        l.send(proto.ClientMsg.Ping(i))?
         loop {
             let .Some(m) = l.next(t0 + 2_000_000_000)? else { break }
-            if m.kind == proto.PONG && proto.read_u64_le(m.payload.view_of(), 0) == i {
+            if m == proto.ServerMsg.Pong(i) {
                 rtts.push(std.sys.Clock.now() - t0)
                 break
             }
@@ -101,7 +96,7 @@ pub fn probe(cfg: ProbeConfig) -> str
 
     // 2. Click to changed frame. The page flips black/white on mousedown; the probe decodes
     //    each answering frame and checks the centre pixel actually flipped.
-    l.send("nav ${data_url(CLICK_PAGE)}")?
+    l.send(nav(data_url(CLICK_PAGE)))?
     settle(mut l, 500_000_000, 5_000_000_000)?
     let click_total: Vec<u64> = []
     let click_chrome: Vec<u64> = []
@@ -111,15 +106,14 @@ pub fn probe(cfg: ProbeConfig) -> str
         if i >= cfg.clicks { break }
         drain(mut l)?
         let t0: u64 = std.sys.Clock.now()
-        l.send("down 640 400 left 1")?
-        l.send("up 640 400 left 1")?
+        l.send(proto.ClientMsg.Mouse { action: .Down, x: 640, y: 400, button: .Left, clicks: 1, mods: 0 })?
+        l.send(proto.ClientMsg.Mouse { action: .Up, x: 640, y: 400, button: .Left, clicks: 1, mods: 0 })?
         let answered: bool = loop {
             let .Some(m) = l.next(t0 + 2_000_000_000)? else { break false }
-            if m.kind != proto.FRAME { continue }
+            let proto.ServerMsg.Frame(h, jpeg) = m else { continue }
             click_total.push(std.sys.Clock.now() - t0)
-            let .Some(h) = proto.frame_header(m.payload.view_of()) else { break true }
             if h.input_ns > 0 { click_chrome.push(h.input_ns) }
-            let b: u64 = centre_brightness(m.payload.view_of())
+            let b: u64 = centre_brightness(jpeg.view_of())
             if (expect_white && b > 200 && b <= 255) || (!expect_white && b < 55) { flipped += 1 }
             break true
         }
@@ -134,16 +128,17 @@ pub fn probe(cfg: ProbeConfig) -> str
     r.push("frames showing the expected colour: $flipped/${cfg.clicks}, no frame within 2 s: $timeouts\n\n")
 
     // 3. Typing into a focused text field.
-    l.send("nav ${data_url(TYPE_PAGE)}")?
+    l.send(nav(data_url(TYPE_PAGE)))?
     settle(mut l, 500_000_000, 5_000_000_000)?
     let typed: Vec<u64> = []
     for _ in 0u64..20 {
         drain(mut l)?
         let t0: u64 = std.sys.Clock.now()
-        l.send("text a")?
+        l.send(proto.ClientMsg.Key { down: true, key: "a", code: "KeyA", vk: 65, text: "a", mods: 0 })?
+        l.send(proto.ClientMsg.Key { down: false, key: "a", code: "KeyA", vk: 65, text: "", mods: 0 })?
         loop {
             let .Some(m) = l.next(t0 + 2_000_000_000)? else { break }
-            if m.kind == proto.FRAME {
+            if m is proto.ServerMsg.Frame(_, _) {
                 typed.push(std.sys.Clock.now() - t0)
                 break
             }
@@ -154,28 +149,28 @@ pub fn probe(cfg: ProbeConfig) -> str
     r.push("## Keystroke to frame\n\nn=${ts.n}/20 p50=${ms(ts.p50)} ms p95=${ms(ts.p95)} ms max=${ms(ts.max)} ms\n\n")
     save_last(mut l, std.path.join(cfg.out, "typing.jpg"))?
 
-    // 4. Sustained scrolling: one wheel event per 16 ms for 3 s.
-    l.send("nav ${data_url(SCROLL_PAGE)}")?
+    // 4. Sustained scrolling: one wheel event per 16 ms.
+    l.send(nav(data_url(SCROLL_PAGE)))?
     settle(mut l, 800_000_000, 8_000_000_000)?
     drain(mut l)?
     let bytes0: u64 = l.bytes_in
     let t0: u64 = std.sys.Clock.now()
     let frames: u64 = loop (sent: u64 = 0, frames: u64 = 0) {
         let now: u64 = std.sys.Clock.now()
-        if now - t0 >= 3_000_000_000 { break frames }
+        if now - t0 >= cfg.scroll_secs * 1_000_000_000 { break frames }
         let due: u64 = (now - t0) / 16_000_000
-        if sent <= due { l.send("wheel 640 400 0 60")? }
+        if sent <= due { l.send(proto.ClientMsg.Wheel { x: 640, y: 400, dx: 0, dy: 60, mods: 0 })? }
         let next_send: u64 = if sent <= due { sent + 1 } else { sent }
         let got: u64 = loop (n: u64 = 0) {
             let .Some(m) = l.next(0)? else { break n }
-            continue(if m.kind == proto.FRAME { n + 1 } else { n })
+            continue(if m is proto.ServerMsg.Frame(_, _) { n + 1 } else { n })
         }
         std.sys.Clock.sleep(std.time.nanos(500_000))
         continue(next_send, frames + got)
     }
     let secs10: u64 = (std.sys.Clock.now() - t0) / 100_000_000
     let mbits10: u64 = ((l.bytes_in - bytes0) * 8 * 10) / (secs10 * 100_000)
-    r.push("## Scrolling (wheel every 16 ms for 3 s)\n\nframes=$frames fps=${(frames * 10) / secs10} bandwidth=${mbits10 / 10}.${mbits10 % 10} Mbit/s avg frame=${if frames > 0 { (l.bytes_in - bytes0) / frames / 1024 } else { 0 }} KiB\n\n")
+    r.push("## Scrolling (wheel every 16 ms for ${cfg.scroll_secs} s)\n\nframes=$frames fps=${(frames * 10) / secs10} bandwidth=${mbits10 / 10}.${mbits10 % 10} Mbit/s avg frame=${if frames > 0 { (l.bytes_in - bytes0) / frames / 1024 } else { 0 }} KiB\n\n")
     save_last(mut l, std.path.join(cfg.out, "scroll.jpg"))?
 
     // 5. Real sites: time to first frame and to a quiet page; last frame saved.
@@ -186,7 +181,7 @@ pub fn probe(cfg: ProbeConfig) -> str
         let site: str = cfg.sites[i].clone()
         drain(mut l)?
         let t0: u64 = std.sys.Clock.now()
-        l.send("nav $site")?
+        l.send(nav(site))?
         let first: u64 = 0
         let last_frame_at: u64 = 0
         let last: Vec<u8> = []
@@ -196,21 +191,23 @@ pub fn probe(cfg: ProbeConfig) -> str
             // Quiet for 2 s after at least one frame, or 20 s in all.
             if (last_frame_at > 0 && now - last_frame_at > 2_000_000_000) || now - t0 > 20_000_000_000 { break }
             let .Some(m) = l.next(now + 100_000_000)? else { continue }
-            if m.kind != proto.FRAME { continue }
+            let proto.ServerMsg.Frame(_, jpeg) = m else { continue }
             let at: u64 = std.sys.Clock.now()
             if first == 0 { first = at - t0 }
             last_frame_at = at
             n += 1
-            last = m.payload
+            last = jpeg
         }
         let file: str = std.path.join(cfg.out, "site-$i.jpg")
-        if last.len() > proto.FRAME_HEADER_LEN {
-            std.sys.Fs.write(file, last.slice(proto.FRAME_HEADER_LEN, last.len()))?
-        }
+        if !last.is_empty() { std.sys.Fs.write(file, last)? }
         let settled: str = if last_frame_at > 0 { "${ms(last_frame_at - t0)} ms" } else { "-" }
         r.push("| $site | ${if first > 0 { "${ms(first)} ms" } else { "no frame" }} | $settled | $n | $file |\n")
     }
     r
+}
+
+fn nav(url: str) -> proto.ClientMsg {
+    proto.ClientMsg.Nav { kind: .Go, url: url.clone() }
 }
 
 /// Reads frames until none arrive for `quiet` ns (or `limit` ns pass).
@@ -221,7 +218,7 @@ fn settle(mut l: Link, quiet: u64, limit: u64)
     loop (last: u64 = start) {
         let now: u64 = std.sys.Clock.now()
         if now - last > quiet || now - start > limit { break }
-        let got: Option<proto.Message> = l.next(now + 50_000_000)?
+        let got: Option<proto.ServerMsg> = l.next(now + 50_000_000)?
         continue(if got is .Some(_) { std.sys.Clock.now() } else { last })
     }
 }
@@ -237,12 +234,12 @@ fn save_last(mut l: Link, path: str)
     needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
     fails { std.sys.IoError, proto.TooLarge, LinkError } {
     drain(mut l)?
-    l.send("wheel 640 400 0 1")?
+    l.send(proto.ClientMsg.Wheel { x: 640, y: 400, dx: 0, dy: 1, mods: 0 })?
     let t0: u64 = std.sys.Clock.now()
     loop {
         let .Some(m) = l.next(t0 + 2_000_000_000)? else { break }
-        if m.kind == proto.FRAME {
-            std.sys.Fs.write(path, m.payload.slice(proto.FRAME_HEADER_LEN, m.payload.len()))?
+        if m is proto.ServerMsg.Frame(_, jpeg) {
+            std.sys.Fs.write(path, jpeg)?
             break
         }
     }

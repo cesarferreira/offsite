@@ -1,26 +1,38 @@
-# Elsewhere: Phase 0 spike
+# Elsewhere
 
 A browser on one computer, viewed and driven from another. The Chromium engine runs on the
 server (the Mac mini), inside `elsewhered`. The client (`elsewhere`) receives JPEG frames and sends
 mouse and keyboard input back. Both are written in [Blood](https://github.com/anomalyco/blood).
 
-This is a feasibility spike, not a product. It answers one question: is Blood plus Chromium over
-CDP good enough to build on?
+Status: Phase 1, a working single-tab remote browser. Phase 0 (the feasibility spike) results
+are kept below.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `proto/` | Wire format shared by both sides: length-prefixed messages, frame header, stream decoder |
-| `elsewhered/` | Daemon: launches Chromium, speaks CDP over WebSocket, screencasts to one TCP client, translates input |
-| `elsewhere/` | Client: `probe` (headless measurement harness) and `connect` (native window via `pkg/ui`) |
+| `proto/` | Wire protocol v1 shared by both sides: typed client and daemon messages, framing, handshake |
+| `elsewhered/` | Daemon: launches Chromium, speaks CDP over WebSocket, screencasts to one authenticated client, translates input, adapts JPEG quality |
+| `elsewhere/` | Client: `connect` (native window via `pkg/ui`) and `probe` (headless measurement harness) |
+| `scripts/build.sh` | Builds both binaries into `bin/` and runs the unit tests |
 
 ```
-elsewhere (client)  --TCP: CMD lines-->  elsewhered  --CDP/WebSocket-->  Chromium (headless)
-                    <--FRAME / INFO / PONG--         <--screencastFrame--
+elsewhere (client)  --TCP: HELLO, MOUSE, KEY, NAV, VIEWPORT...-->  elsewhered  --CDP/WebSocket-->  Chromium (headless)
+                    <--WELCOME, FRAME, URL, TITLE, CLIPBOARD, STATS--       <--screencastFrame--
 ```
+
+Every message is `u32 length | u8 kind | body`, with little-endian fields and length-prefixed
+UTF-8 strings (`proto/lib.blood`). The client's first message must be HELLO with the protocol
+version and the token. The daemon answers WELCOME, or REJECT and closes. Unknown kinds are
+skipped, so either side can add messages.
+
+The daemon is one thread with one poll loop over the listener, the DevTools socket, signals and
+every client socket. Client sockets are non-blocking with a send queue. A screencast frame is
+acked to Chromium only once the queue has handed it to the kernel, so a slow link slows Chromium
+down instead of piling up frames, and input is still read while a frame is on the wire.
 
 Chromium outlives client connections, so a reconnecting client finds the page as it left it. The
+newest authenticated client wins, so a laptop that lost its network can reconnect at once. The
 profile directory (default `~/.elsewhere/profile`) keeps cookies and logins between daemon runs.
 
 ## Build
@@ -29,10 +41,10 @@ You need Blood 0.0.19 and Clang 20 or newer. Clang 17 fails: Blood's IR uses int
 declaring them.
 
 ```sh
-export BLOOD_CC=/path/to/clang-20
-(cd elsewhered && blood build -o ../bin/elsewhered)
-(cd elsewhere  && blood build -o ../bin/elsewhere)
-blood test --engine vm          # 9 unit tests: wire format, input -> CDP, host events -> commands
+export BLOOD_CC=/path/to/clang-20   # on macOS, build.sh defaults to the Xcode clang
+scripts/build.sh                    # both binaries + 16 unit tests
+scripts/build.sh daemon             # only bin/elsewhered (all the Mac mini needs)
+scripts/build.sh client             # only bin/elsewhere
 ```
 
 On Linux the window client also needs desktop headers and wgpu-native v29, plus one compiler
@@ -54,27 +66,103 @@ bin/elsewhered --chrome "/Applications/Google Chrome.app/Contents/MacOS/Google C
                --listen 100.x.y.z:7878          # the Mac mini's Tailscale IP
 ```
 
-Flags: `--listen HOST:PORT` (default `127.0.0.1:7878`), `--chrome PATH`
-(default `chrome-headless-shell` on `PATH`), `--profile DIR`, `--size WxH` (default 1280x800),
-`--quality 1-100` (JPEG, default 70), `--url URL`, `--no-sandbox` (containers only; see below).
-SIGTERM or Ctrl-C shuts Chromium down with the daemon.
+On first run the daemon writes a random token to `~/.elsewhere/token` (mode 0600). Copy that
+file to the same path on the client, or put its contents in `$ELSEWHERE_TOKEN` there.
+
+Daemon flags:
+
+| Flag | Default | What |
+|---|---|---|
+| `--listen HOST:PORT` | `127.0.0.1:7878` | Address to accept clients on |
+| `--chrome PATH` | `chrome-headless-shell` on `PATH` | Chromium binary |
+| `--profile DIR` | `~/.elsewhere/profile` | Chromium profile (cookies, logins) |
+| `--token-file PATH` | `~/.elsewhere/token` | Shared secret; created when missing |
+| `--size WxH` | `1280x800` | Viewport until a client sends its own |
+| `--quality 1-100` | `70` | Starting and highest JPEG quality |
+| `--no-adapt` | off | Hold JPEG quality fixed (for measurements) |
+| `--device-scale 1\|2` | 2 on macOS, 1 elsewhere | Pixel density Chromium renders at |
+| `--url URL` | `about:blank` | Page to open at startup |
+| `--no-sandbox` | off | Containers only; never on the Mac |
+
+SIGTERM or Ctrl-C shuts Chromium down with the daemon. `ELSEWHERED_TRACE_CDP=1` logs every CDP
+command sent.
 
 On the client:
 
 ```sh
-bin/elsewhere connect 100.x.y.z:7878              # native window
-bin/elsewhere probe --addr 100.x.y.z:7878 [--quality Q] [--out DIR] https://example.com ...
+bin/elsewhere connect 100.x.y.z:7878 [--token-file PATH]
+bin/elsewhere probe --addr 100.x.y.z:7878 [--out DIR] [--clicks N] [--scroll-secs N] https://example.com ...
 ```
 
-Window shortcuts (Cmd on macOS, Ctrl on Linux): **L** edit the address (Enter goes, Escape
-cancels), **[** back, **]** forward, **R** reload.
+`ELSEWHERE_TRACE_EVENTS=1` logs the window's raw host events.
 
-The connection is plain TCP with no authentication. Bind it only to a Tailscale or loopback
-address.
+Window shortcuts (Cmd on macOS, Ctrl on Linux):
+
+| Keys | Action |
+|---|---|
+| L | Edit the address (Enter goes, Escape cancels) |
+| [ / ] / R | Back / forward / reload |
+| C | Copy the page's selection to this machine's clipboard |
+| V | Paste this machine's clipboard into the page |
+| X | Copy the selection here, then cut it in the page |
+
+Every other key and chord goes to the page. Cmd is sent as the platform's shortcut key: Meta when
+Chromium runs on macOS, Ctrl elsewhere. On macOS the daemon also sends the editing command
+(select all, undo, word and line movement) that headless Chromium would otherwise take from the
+missing menu bar.
+
+### Security
+
+The token keeps other machines on the network out. Tokens are compared in constant time,
+connections that don't complete the handshake within 5 s are dropped, and oversized or malformed
+messages close the connection. There is no encryption of Elsewhere's own: listen only on a
+Tailscale or loopback address.
+
+## Phase 1 results
+
+Same machine and setup as Phase 0 below (Linux VM, loopback, Chrome for Testing 159 headless
+shell, 1280x800, quality 70, 1x render).
+
+| Measure | Phase 1 | Phase 0 |
+|---|---|---|
+| Round trip through the daemon (ping) | p50 0.2 ms | p50 0.6 ms (daemon polled CDP for 0.5 ms each turn) |
+| Click to changed frame | p50 13.0 ms, p95 14.1 ms; 40/40 colour checks | p50 13.3 ms, p95 14.7 ms |
+| Keystroke to frame | p50 14.6 ms, p95 17.6 ms | p50 14.8 ms |
+| Sustained scroll | 59 fps, 76 Mbit/s | 59 fps, 76 Mbit/s |
+| Idle daemon CPU | about 0% (blocked in poll) | a 0.5 ms wait loop |
+
+**Adaptive quality, through a 10 Mbit/s userspace throttling proxy** (15 s of continuous
+scrolling): the send queue was busy 80–100% of each second, so quality stepped 70 → 55 → 40 → 25.
+Frames shrank from 155 KiB to 94 KiB on average and the frame rate rose from 7 fps (fixed quality)
+to 12 fps, ramp-up included. Clicks still answered in 18.7 ms p50. After three calm seconds
+quality climbs back 5 points at a time. Unthrottled loopback never lowered it.
+
+**Retina.** With `--device-scale 2`, a client asking for scale 2 got 2400x1400 frames for a
+1200x700 viewport, and a scale-1 client got 1200x700 from the same render. Rendering at 2x costs
+this GPU-less VM half its throughput (click 28 ms, scroll 30 fps), so 2x is the default only on
+macOS, where Chromium renders on the GPU. Not yet measured on a Mac.
+
+**Window input (X11 on Xvfb, driven by `xdotool`, checked through a test page that reports its
+own state):**
+
+| Check | Result |
+|---|---|
+| Typing `Hi you` | Field shows it; the page saw keydown for every key (`H,i, ,y,o,u`) |
+| Ctrl+A, then typing | Selected all, then replaced it |
+| Double-click a word | Selected `charlie`; page counted one dblclick |
+| Ctrl+C | `charlie` on the client's X clipboard |
+| Ctrl+V with `PASTED` on the client clipboard | Inserted at the caret |
+| Drag across text | Selected `alpha bravo` |
+| Ctrl+X | Selection on the client clipboard |
+| Arrow keys, Backspace, End, non-ASCII text | Arrive as key events |
+| Resize the window to 1000x700 | Page viewport became 1000x664 (window minus toolbar) |
+| Wrong token / no token / HTTP request to the port | Refused with a reason / clear error / dropped |
+| Second client connects | First is told to go; page state kept |
+| SIGTERM | Daemon exits, no Chromium processes left |
 
 ## Phase 0 results
 
-Measured on a Linux x86-64 VM (8 cores), with daemon, Chromium and client all on one host
+The original spike, kept for reference. Measured on a Linux x86-64 VM (8 cores), with daemon, Chromium and client all on one host
 (loopback), Chrome for Testing 159 headless shell, 1280x800, JPEG quality 70.
 
 | Measure | Result |
@@ -143,18 +231,23 @@ instead of replacing it.
 ## Known gaps
 
 - **No audio.** Screencast has no sound.
-- **Retina.** Frames are 1x CSS pixels; on a Retina display they are upscaled and soft. Pass
-  `deviceScaleFactor: 2` and size the frames for it.
-- **The daemon loop polls.** It waits up to 0.5 ms on the CDP socket, then checks the client
-  socket. Phase 1 should wait on both at once: `http.WsClient` is sans-I/O, so the daemon can own
-  the socket and poll both file descriptors.
-- **Input is basic.** Single clicks only (no double-click counting), named keys plus text, no
-  modifier keys sent to the page, no IME composition, no clipboard, no window resizing. Ctrl/Cmd
-  chords other than the four shortcuts are swallowed, so copy, paste and select-all don't reach
-  the page.
-- **No reconnect.** The client exits when the connection drops (Phase 2).
-- **One tab, one client at a time.** A second client waits until the first disconnects.
-- **No authentication or encryption** of its own. It relies on Tailscale.
+- **Bandwidth.** Adaptive quality helps, but CDP screencast still sends a full JPEG per changed
+  frame. Scrolling needs roughly 10–20 Mbit/s even at quality 25. Damage regions or a video codec
+  remain the real fix.
+- **Kernel buffering.** The send queue only sees backpressure once the kernel's socket buffers are
+  full, so quality reacts a second or two late and a burst of frames can queue behind input on a
+  slow link. TCP_NODELAY is not set either (Blood's std has no `setsockopt`); small input messages
+  could wait on Nagle over a real network.
+- **Not tested on macOS.** Retina, the macOS editing commands, trackpad momentum and IME
+  composition are written but unverified; Xvfb can't produce them. Typing uses a US key layout
+  for DOM `code`s.
+- **Linux hosts send printable keys as text only**, so the client synthesizes keydown/keyup for
+  them; key repeat therefore shows as repeated presses.
+- **Titles are polled** once a second, because headless Chromium does not report script title
+  changes.
+- **No reconnect.** The client exits when the connection drops or a newer client takes over
+  (Phase 2).
+- **One tab.** No tabs, downloads, bookmarks or persistence beyond the Chromium profile yet.
 
 ## Toolchain notes (Blood 0.0.19 on Linux)
 

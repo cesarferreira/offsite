@@ -11,6 +11,9 @@ pub struct LaunchOptions {
     pub width: u64,
     pub height: u64,
     pub no_sandbox: bool,
+    /// Device pixels per CSS pixel Chromium renders at. The headless screencast captures at the
+    /// window's own scale, not an emulated one, so Retina frames need this at launch.
+    pub device_scale: u64 = 1,
 }
 
 /// Starts Chromium headless with a DevTools port of its choosing and waits for it to write
@@ -35,6 +38,7 @@ pub fn Chrome.launch(o: LaunchOptions) -> Chrome
     ]
     // Containers often forbid the user namespaces Chromium's sandbox needs. Opt-in only.
     if o.no_sandbox { cmd.args.push("--no-sandbox") }
+    if o.device_scale > 1 { cmd.args.push("--force-device-scale-factor=${o.device_scale}") }
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
     opts.stdin = .Null
     opts.stdout = .Null

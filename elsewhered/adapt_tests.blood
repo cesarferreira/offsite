@@ -1,0 +1,39 @@
+namespace elsewhered
+
+const SEC: u64 = 1_000_000_000
+
+test "drops quality when the link is the bottleneck and recovers after calm seconds" {
+    let a: Adapt = Adapt.new(70, true)
+    a.reset(SEC)
+    assert a.tick(SEC + SEC / 2) is .None
+    // 90% busy: a big step down.
+    a.busy(SEC * 9 / 10)
+    a.frame(100_000)
+    let w: Window = a.tick(2 * SEC) ?? Window { kbit_s: 0, fps: 0, busy_permille: 0, quality: 0, changed: false }
+    assert w == Window { kbit_s: 800, fps: 1, busy_permille: 900, quality: 55, changed: true }
+    // 60% busy: a smaller step.
+    a.busy(SEC * 6 / 10)
+    assert (a.tick(3 * SEC) ?? w).quality == 45
+    // Never below the floor.
+    for i in 0u64..10 {
+        a.busy(SEC)
+        let _ = a.tick((4 + i) * SEC)
+    }
+    assert a.quality == 25
+    // Three calm seconds per +5 step.
+    let _ = a.tick(14 * SEC)
+    let _ = a.tick(15 * SEC)
+    assert a.quality == 25
+    assert (a.tick(16 * SEC) ?? w).changed
+    assert a.quality == 30
+}
+
+test "holds quality when disabled" {
+    let a: Adapt = Adapt.new(70, false)
+    a.reset(SEC)
+    a.busy(SEC)
+    let w: Window = a.tick(2 * SEC) ?? Window { kbit_s: 0, fps: 0, busy_permille: 0, quality: 0, changed: true }
+    assert w.quality == 70
+    assert !w.changed
+    assert w.busy_permille == 1000
+}

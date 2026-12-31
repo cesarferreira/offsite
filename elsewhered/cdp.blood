@@ -4,78 +4,156 @@ pub struct DaemonError {
     pub why: str,
 }
 
-/// One CDP connection to the browser endpoint. Page commands go through a flattened
+/// One CDP connection to the browser endpoint, driven by the caller's poll loop: the socket is
+/// non-blocking and `pump` reads whatever has arrived. Page commands go through a flattened
 /// session (`sessionId` on each message), so one WebSocket carries everything.
 pub struct Cdp {
-    priv conn: http.WsConn,
+    pub fd: std.os.Fd,
+    priv ws: http.WsClient,
+    priv rx: std.bytes.Bytes,
+    priv events: Vec<http.WsEvent>,
     priv next_id: u64,
     pub session: str,
+    /// Log every command sent (ELSEWHERED_TRACE_CDP=1).
+    pub trace: bool = false,
+}
+
+/// Splits `ws://HOST:PORT/PATH` into the socket address, the Host header and the request target.
+pub fn parse_ws_url(url: str) -> (std.sys.SocketAddr, str, str) fails { DaemonError } {
+    if !url.starts_with("ws://") { fail DaemonError { why: "unexpected DevTools URL $url" } }
+    let rest: str = url[5..url.len()].clone()
+    let slash: u64 = rest.find("/") ?? rest.len()
+    let hostport: str = rest[0..slash].clone()
+    let target: str = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
+    let colon: u64 = hostport.find(":") catch { NotFound { .. } => fail DaemonError { why: "DevTools URL has no port: $url" } }
+    let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(hostport[0..colon].clone()) catch { _ => fail DaemonError { why: "DevTools host is not IPv4: $url" } }
+    let port: u64 = std.num.parse_u64(hostport[colon + 1..hostport.len()].clone()) catch { _ => fail DaemonError { why: "bad DevTools port: $url" } }
+    (std.sys.SocketAddr.V4 { ip, port: port.to_u16() }, hostport, target)
+}
+
+priv fn mask() -> [u8; 4] needs { std.sys.Random } fails { std.os.Errno } {
+    let r: Vec<u8> = std.sys.Random.bytes(4)?
+    [r[0], r[1], r[2], r[3]]
 }
 
 pub fn Cdp.connect(url: str) -> Cdp
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
-    fails { http.WsConnError } {
-    let cfg: http.WsDialConfig = http.WsDialConfig {
-        allow_insecure: true,
-        allow_private_ips: true,
-        connect_timeout_ms: 5_000,
-        // Screencast frames arrive as one base64 text message; 4K frames can pass 4 MiB.
-        client: http.WsClientConfig { max_frame_bytes: 32 * 1024 * 1024, max_message_bytes: 32 * 1024 * 1024 },
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { DaemonError, std.sys.IoError, http.WsError, std.os.Errno } {
+    let (addr, host, target) = parse_ws_url(url)?
+    let r: Vec<u8> = std.sys.Random.bytes(16)?
+    let nonce: [u8; 16] = [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]]
+    // Screencast frames arrive as one base64 text message; 4K frames can pass 4 MiB.
+    let cfg: http.WsClientConfig = http.WsClientConfig { max_frame_bytes: 32 * 1024 * 1024, max_message_bytes: 32 * 1024 * 1024 }
+    let ws: http.WsClient = http.WsClient.connect(host, target, nonce, [], .None, cfg)?
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    let c: Cdp = Cdp { fd, ws, rx: std.bytes.Bytes.with_capacity(1 << 20), events: [], next_id: 1, session: "" }
+    errdefer c.close()
+    std.sys.Net.set_nonblocking(c.fd, true)?
+    c.flush()?
+    let deadline: u64 = std.sys.Clock.now() + 5_000_000_000
+    let sink: Vec<str> = []
+    loop {
+        if c.ws.phase() is .Open { break }
+        c.pump(mut sink)?
+        if c.ws.phase() is .Open { break }
+        if std.sys.Clock.now() > deadline { fail DaemonError { why: "DevTools handshake timed out" } }
+        std.sys.Clock.sleep(std.time.millis(1))
     }
-    Cdp { conn: http.WsConn.connect(url, [], .None, cfg)?, next_id: 1, session: "" }
+    c
 }
 
-pub fn Cdp.close(move c: Cdp) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    c.conn.abort()
+pub fn Cdp.close(move c: Cdp) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move c.fd)
+}
+
+/// Writes everything the WebSocket client has queued. Commands are small, so a full socket
+/// buffer (Chromium not reading) is waited out briefly rather than queued.
+priv fn Cdp.flush(mut c: Cdp) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, DaemonError } {
+    let deadline: u64 = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        if !c.ws.has_tx() { return }
+        let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+        tx.push_bytes(c.ws.tx_view())
+        let n: u64 = try { std.sys.Net.send_from(c.fd, tx, 0)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0,
+            _ => ?,
+        }
+        c.ws.consume_tx(n)
+        if n == 0 {
+            if std.sys.Clock.now() > deadline { fail DaemonError { why: "chromium stopped reading DevTools commands" } }
+            std.sys.Clock.sleep(std.time.nanos(100_000))
+        }
+    }
 }
 
 /// Sends a command, to the page session when `page` is true. Returns its id.
 pub fn Cdp.send(mut c: Cdp, method: str, params: str, page: bool) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { http.WsConnError } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
     let id: u64 = c.next_id
     c.next_id += 1
     let m: str = "{\"id\":$id,\"method\":\"$method\""
     if page { m.push(",\"sessionId\":\"${c.session}\"") }
     m.push(",\"params\":$params}")
-    c.conn.send_text(m, http.read_deadline(std.sys.Clock.now(), 5_000))?
+    if c.trace { std.sys.Stdio.eprintln("elsewhered: cdp> $method $params") }
+    c.ws.send_text(m, mask()?)?
+    c.flush()?
     id
 }
 
-/// The next CDP message as JSON text, or `.None` when nothing arrived before `deadline`.
-pub fn Cdp.next(mut c: Cdp, deadline: u64) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { http.WsConnError, DaemonError } {
+/// Reads whatever has arrived without blocking and appends each complete CDP message (JSON
+/// text) to `out`. Fails when Chromium closes the connection.
+pub fn Cdp.pump(mut c: Cdp, mut out: Vec<str>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
     loop {
-        let ev: Option<http.WsEvent> = try {
-            c.conn.next_event(deadline)?
-        } catch {
-            http.WsConnError.Transport(http.FetchError.Timeout { .. }) => return .None,
+        c.rx.clear()
+        let n: u64 = try { std.sys.Net.recv_upto(c.fd, mut c.rx, 4 << 20)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => break,
             _ => ?,
         }
-        match move ev {
-            .None => fail DaemonError { why: "chromium closed the DevTools connection" },
-            .Some(.Message(.Text(t))) => return .Some(t),
-            .Some(.Closed(_)) => fail DaemonError { why: "chromium closed the DevTools connection" },
-            .Some(_) => {},
+        if n == 0 {
+            c.ws.on_eof(mut c.events)
+        } else {
+            c.ws.receive(c.rx.view_of(), mut c.events)?
         }
+        for ev in move std.mem.take(mut c.events) {
+            match move ev {
+                .Message(.Text(t)) => out.push(t),
+                .Closed(_) => fail DaemonError { why: "chromium closed the DevTools connection" },
+                _ => {},
+            }
+        }
+        if n == 0 { fail DaemonError { why: "chromium closed the DevTools connection" } }
     }
+    // Pongs for Chromium's pings.
+    loop {
+        if !c.ws.has_pending_reply() { break }
+        let _ = c.ws.encode_next_reply(mask()?)
+    }
+    c.flush()?
 }
 
 /// Sends a command and waits for its response, dropping events that arrive meanwhile.
-/// Use only when no client is attached. Returns the response's `result` object as JSON.
+/// Use only during setup. Returns the response's `result` object as JSON.
 pub fn Cdp.call(mut c: Cdp, method: str, params: str, page: bool) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { http.WsConnError, DaemonError, std.json.Bad, std.Malformed } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno, std.json.Bad, std.Malformed } {
     let id: u64 = c.send(method, params, page)?
-    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 15_000)
+    let deadline: u64 = std.sys.Clock.now() + 15_000_000_000
+    let got: Vec<str> = []
     loop {
-        let .Some(t) = c.next(deadline)? else { fail DaemonError { why: "$method timed out" } }
-        let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(t).view_of())
-        if cur.opt_u64("id")? != .Some(id) { continue }
-        if cur.opt_field("error")? is .Some(e) {
-            fail DaemonError { why: "$method: ${e.opt_str("message")? ?? "error"}" }
+        got.clear()
+        c.pump(mut got)?
+        for t in got {
+            let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(t).view_of())
+            if cur.opt_u64("id")? != .Some(id) { continue }
+            if cur.opt_field("error")? is .Some(e) {
+                fail DaemonError { why: "$method: ${e.opt_str("message")? ?? "error"}" }
+            }
+            return std.text.from_utf8_slice(cur.field("result")?.raw()?)?
         }
-        return std.text.from_utf8_slice(cur.field("result")?.raw()?)?
+        if std.sys.Clock.now() > deadline { fail DaemonError { why: "$method timed out" } }
+        std.sys.Clock.sleep(std.time.millis(1))
     }
 }

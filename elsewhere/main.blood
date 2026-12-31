@@ -1,15 +1,15 @@
 namespace elsewhere
 
-const USAGE: str = "usage:\n  elsewhere connect [HOST:PORT] [--screenshot PNG]   open the browser window\n  elsewhere probe [--addr HOST:PORT] [--out DIR] [--clicks N] [--quality Q] [SITE...]   measure latency and fps\n"
+const USAGE: str = "usage:\n  elsewhere connect [HOST:PORT] [--token-file PATH] [--screenshot PNG]   open the browser window\n  elsewhere probe [--addr HOST:PORT] [--token-file PATH] [--out DIR] [--clicks N] [--scroll-secs N] [SITE...]   measure latency and fps\n\nThe token is $$ELSEWHERE_TOKEN, else the file (default ~/.elsewhere/token) copied from the daemon.\n"
 
-pub fn parse_window_args(args: Vec<str>) -> WindowConfig fails { LinkError } {
-    let c: WindowConfig = WindowConfig {}
+pub fn parse_window_args(args: Vec<str>, home: str) -> WindowConfig fails { LinkError } {
+    let c: WindowConfig = WindowConfig { token_file: std.path.join(home, ".elsewhere/token") }
     loop (i: u64 = 1) {
         if i >= args.len() { break }
         let a: str = args[i].clone()
-        if a == "--screenshot" {
-            if i + 1 >= args.len() { fail LinkError { why: "missing value for --screenshot" } }
-            c.screenshot = args[i + 1].clone()
+        if a == "--screenshot" || a == "--token-file" {
+            if i + 1 >= args.len() { fail LinkError { why: "missing value for $a" } }
+            if a == "--screenshot" { c.screenshot = args[i + 1].clone() } else { c.token_file = args[i + 1].clone() }
             continue(i + 2)
         }
         if a.starts_with("--") { fail LinkError { why: "unknown flag $a\n$USAGE" } }
@@ -19,8 +19,8 @@ pub fn parse_window_args(args: Vec<str>) -> WindowConfig fails { LinkError } {
     c
 }
 
-pub fn parse_probe_args(args: Vec<str>) -> ProbeConfig fails { LinkError } {
-    let c: ProbeConfig = ProbeConfig {}
+pub fn parse_probe_args(args: Vec<str>, home: str) -> ProbeConfig fails { LinkError } {
+    let c: ProbeConfig = ProbeConfig { token_file: std.path.join(home, ".elsewhere/token") }
     loop (i: u64 = 1) {
         if i >= args.len() { break }
         let a: str = args[i].clone()
@@ -34,7 +34,8 @@ pub fn parse_probe_args(args: Vec<str>) -> ProbeConfig fails { LinkError } {
             "--addr" => c.addr = v,
             "--out" => c.out = v,
             "--clicks" => c.clicks = std.num.parse_u64(v) catch { _ => fail LinkError { why: "bad --clicks" } },
-            "--quality" => c.quality = std.num.parse_u64(v) catch { _ => fail LinkError { why: "bad --quality" } },
+            "--token-file" => c.token_file = v,
+            "--scroll-secs" => c.scroll_secs = std.num.parse_u64(v) catch { _ => fail LinkError { why: "bad --scroll-secs" } },
             _ => fail LinkError { why: "unknown flag $a\n$USAGE" },
         }
         continue(i + 2)
@@ -49,12 +50,13 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln(USAGE)
             return 2
         }
+        let home: str = std.os.env("HOME") ?? "."
         let msg: str = try {
             if args[0] == "connect" {
-                let status: u8 = run_window(parse_window_args(args)?)?
+                let status: u8 = run_window(parse_window_args(args, home)?)?
                 if status != 0 { return status }
             } else {
-                let report: str = probe(parse_probe_args(args)?)?
+                let report: str = probe(parse_probe_args(args, home)?)?
                 std.sys.Stdio.write_out(std.bytes.of_str(report).view_of())?
             }
             ""

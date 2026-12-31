@@ -1,8 +1,9 @@
 namespace elsewhere
 
-// Translates the native window's raw host events into elsewhered commands. Kept pure (no
-// window, no socket) so it is tested without a display.
+// Translates the native window's raw host events into protocol messages. Kept pure (no window,
+// no socket) so it is tested without a display.
 
+pub const EV_RESIZE: u32 = 2
 pub const EV_MOVE: u32 = 3
 pub const EV_DOWN: u32 = 4
 pub const EV_UP: u32 = 5
@@ -11,17 +12,32 @@ pub const EV_KEY: u32 = 7
 pub const EV_TEXT: u32 = 8
 pub const EV_KEY_UP: u32 = 18
 
+// pkg/ui modifier bits.
 pub const MOD_CMD: u32 = 1
+pub const MOD_SHIFT: u32 = 2
+pub const MOD_ALT: u32 = 4
 pub const MOD_CTRL: u32 = 8
 
+const DOUBLE_CLICK_NS: u64 = 500_000_000
+const DOUBLE_CLICK_SLOP: i32 = 4
+
+/// Host modifiers as protocol modifiers. Cmd (which pkg/ui also reports for Ctrl on Linux) is
+/// the platform-neutral primary key; the daemon picks Meta or Ctrl for where Chromium runs.
+pub fn proto_mods(mods: u32) -> u8 {
+    let m: u8 = 0
+    if (mods & MOD_CMD) != 0 { m = m | proto.MOD_PRIMARY } else if (mods & MOD_CTRL) != 0 { m = m | proto.MOD_CTRL }
+    if (mods & MOD_SHIFT) != 0 { m = m | proto.MOD_SHIFT }
+    if (mods & MOD_ALT) != 0 { m = m | proto.MOD_ALT }
+    m
+}
+
 /// The DOM key, DOM code and Windows virtual key code for a named host key, or `.None` for keys
-/// that arrive as text instead.
-pub fn named_key(host_code: i32) -> Option<(str, str, u64)> {
+/// that type characters.
+pub fn named_key(host_code: i32) -> Option<(str, str, u32)> {
     match host_code {
         13 => .Some(("Enter", "Enter", 13)),
-        // Hosts send Space as a named key, not text. "Space" stands in for the DOM key " " because
-        // the command line is space-separated; elsewhered maps it back.
-        32 => .Some(("Space", "Space", 32)),
+        // Hosts send Space as a named key with no text event.
+        32 => .Some((" ", "Space", 32)),
         9 => .Some(("Tab", "Tab", 9)),
         27 => .Some(("Escape", "Escape", 27)),
         127 => .Some(("Backspace", "Backspace", 8)),
@@ -38,49 +54,178 @@ pub fn named_key(host_code: i32) -> Option<(str, str, u64)> {
     }
 }
 
-fn button_name(mods: u32) -> str {
-    // pkg/ui packs the button into bits 4..5 of `mods` on EV_DOWN/EV_UP: 1 right, 2 middle.
-    match (mods >> 4) & 3 {
-        1 => "right",
-        2 => "middle",
-        _ => "left",
+/// The DOM code and virtual key code of the US-layout key that types `c` unshifted.
+pub fn key_code(c: i32) -> (str, u32) {
+    if c >= 97 && c <= 122 {
+        return ("Key${char_str(c - 32)}", (c - 32).cast_unsigned())
+    }
+    if c >= 65 && c <= 90 { return key_code(c + 32) }
+    if c >= 48 && c <= 57 { return ("Digit${c - 48}", c.cast_unsigned()) }
+    match c {
+        45 => ("Minus", 189),
+        61 => ("Equal", 187),
+        91 => ("BracketLeft", 219),
+        93 => ("BracketRight", 221),
+        92 => ("Backslash", 220),
+        59 => ("Semicolon", 186),
+        39 => ("Quote", 222),
+        44 => ("Comma", 188),
+        46 => ("Period", 190),
+        47 => ("Slash", 191),
+        96 => ("Backquote", 192),
+        _ => ("", 0),
     }
 }
 
-/// One host event as a daemon command. `top` is the height of the client's own toolbar, in
-/// points, above the remote page; `(px, py)` is the last pointer position in page coordinates,
-/// which wheel events need so Chromium scrolls the element under the pointer. Points map 1:1 to
-/// CSS pixels in this spike.
-pub fn host_to_command(kind: u32, mods: u32, a: i32, b: i32, top: f32, px: i64, py: i64) -> Option<str> {
-    let x: i64 = (a.to_f32() / 16.0).to_i64()
-    let y: i64 = (b.to_f32() / 16.0 - top).to_i64()
-    if kind == EV_MOVE {
-        if y < 0 { return .None }
-        return .Some("move $x $y")
+fn char_str(c: i32) -> str {
+    let s: str = ""
+    if c >= 0 && std.text.Char.check(c.cast_unsigned()) is .Some(ch) { std.text.push_char(mut s, ch) }
+    s
+}
+
+fn lower(c: i32) -> i32 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+fn host_button(mods: u32) -> proto.Button {
+    // pkg/ui packs the button into bits 4..5 of `mods` on EV_DOWN/EV_UP: 1 right, 2 middle.
+    match (mods >> 4) & 3 {
+        1 => .Right,
+        2 => .Middle,
+        _ => .Left,
     }
-    if kind == EV_DOWN || kind == EV_UP {
-        if y < 0 { return .None }
-        let verb: str = if kind == EV_DOWN { "down" } else { "up" }
-        return .Some("$verb $x $y ${button_name(mods)} 1")
+}
+
+fn bit(b: proto.Button) -> u8 {
+    match b { proto.Button.Left => 1, proto.Button.Right => 2, proto.Button.Middle => 4, proto.Button.None => 0 }
+}
+
+fn abs_diff(a: i32, b: i32) -> i32 {
+    if a > b { a - b } else { b - a }
+}
+
+/// Host event -> protocol state: pointer position, click counting, held keys, and a printable
+/// keydown waiting for the text event that says what it typed.
+pub struct Mapper {
+    /// The client toolbar's height in points, above the page.
+    pub top: f32,
+    pub px: i32 = 0,
+    pub py: i32 = 0,
+    priv last_down_ns: u64 = 0,
+    priv last_down_x: i32 = 0,
+    priv last_down_y: i32 = 0,
+    priv last_button: u8 = 0,
+    priv clicks: u8 = 0,
+    priv buttons_down: u8 = 0,
+    /// Host code of a printable key pressed without Cmd/Ctrl whose text has not arrived yet.
+    priv pending_key: i32 = 0,
+    priv pending_mods: u8 = 0,
+    /// Host codes whose keydown was sent, so keyups for intercepted shortcuts are not.
+    priv keys_down: Vec<i32> = [],
+}
+
+/// Converts one host event, appending what to send to `out`.
+pub fn Mapper.event(mut m: Mapper, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64, mut out: Vec<proto.ClientMsg>) {
+    let pm: u8 = proto_mods(mods)
+    if kind == EV_MOVE || kind == EV_DOWN || kind == EV_UP {
+        let x: i32 = (a.to_f32() / 16.0).to_i32()
+        let y: i32 = (b.to_f32() / 16.0 - m.top).to_i32()
+        if kind == EV_MOVE {
+            m.px = x
+            m.py = y
+            // Over the toolbar: not the page's business unless a drag started on the page.
+            if y < 0 && m.buttons_down == 0 { return }
+            out.push(proto.ClientMsg.Mouse { action: .Move, x, y, button: .None, clicks: 0, mods: pm })
+            return
+        }
+        let button: proto.Button = host_button(mods)
+        if kind == EV_DOWN {
+            if y < 0 { return }
+            let near: bool = abs_diff(x, m.last_down_x) <= DOUBLE_CLICK_SLOP && abs_diff(y, m.last_down_y) <= DOUBLE_CLICK_SLOP
+            let again: bool = m.clicks > 0 && bit(button) == m.last_button && near && t_ns - m.last_down_ns <= DOUBLE_CLICK_NS
+            m.clicks = if again { std.num.min(m.clicks + 1, 3) } else { 1 }
+            m.last_down_ns = t_ns
+            m.last_down_x = x
+            m.last_down_y = y
+            m.last_button = bit(button)
+            m.buttons_down = m.buttons_down | bit(button)
+            out.push(proto.ClientMsg.Mouse { action: .Down, x, y, button, clicks: m.clicks, mods: pm })
+            return
+        }
+        if (m.buttons_down & bit(button)) == 0 { return }
+        m.buttons_down = m.buttons_down & (0xff ^ bit(button))
+        out.push(proto.ClientMsg.Mouse { action: .Up, x, y, button, clicks: m.clicks, mods: pm })
+        return
     }
     if kind == EV_SCROLL {
         // Host deltas use content-motion sign in 1/16 pt; CDP wants viewport motion in px.
-        let dx: i64 = (0.0 - a.to_f32() / 16.0).to_i64()
-        let dy: i64 = (0.0 - b.to_f32() / 16.0).to_i64()
-        if dx == 0 && dy == 0 { return .None }
-        return .Some("wheel $px $py $dx $dy")
+        let dx: i32 = (0.0 - a.to_f32() / 16.0).to_i32()
+        let dy: i32 = (0.0 - b.to_f32() / 16.0).to_i32()
+        if dx == 0 && dy == 0 { return }
+        out.push(proto.ClientMsg.Wheel { x: m.px, y: m.py, dx, dy, mods: pm })
+        return
     }
-    if kind == EV_KEY || kind == EV_KEY_UP {
-        let .Some((key, code, vk)) = named_key(a) else { return .None }
-        let verb: str = if kind == EV_KEY { "keydown" } else { "keyup" }
-        return .Some("$verb $key $code $vk")
+    if kind == EV_KEY {
+        m.flush_pending(mut out)
+        let shortcut: bool = (pm & (proto.MOD_PRIMARY | proto.MOD_CTRL)) != 0
+        if named_key(a) is .Some((key, code, vk)) {
+            // Space types a space unless it is part of a shortcut; Enter's "\r" is added by the daemon.
+            let text: str = if a == 32 && !shortcut { " " } else { "" }
+            m.keys_down.push(a)
+            out.push(proto.ClientMsg.Key { down: true, key, code, vk, text, mods: pm })
+            return
+        }
+        if a < 32 { return }
+        if shortcut {
+            let (code, vk) = key_code(a)
+            m.keys_down.push(a)
+            out.push(proto.ClientMsg.Key { down: true, key: char_str(lower(a)), code, vk, text: "", mods: pm })
+            return
+        }
+        m.pending_key = a
+        m.pending_mods = pm
+        return
     }
     if kind == EV_TEXT {
-        if (mods & (MOD_CMD | MOD_CTRL)) != 0 || b < 32 || b == 127 { return .None }
-        let .Some(c) = std.text.Char.check(b.to_u32()) else { return .None }
-        let s: str = ""
-        std.text.push_char(mut s, c)
-        return .Some("text $s")
+        if (mods & (MOD_CMD | MOD_CTRL)) != 0 || b < 32 || b == 127 { return }
+        let text: str = char_str(b)
+        if text == "" { return }
+        if m.pending_key != 0 {
+            let (code, vk) = key_code(m.pending_key)
+            m.keys_down.push(m.pending_key)
+            out.push(proto.ClientMsg.Key { down: true, key: text.clone(), code, vk, text, mods: m.pending_mods })
+            m.pending_key = 0
+            return
+        }
+        // No keydown to pair with: pkg/ui on Linux sends printable keys as text alone, and input
+        // methods do too. A press and release that types the character gives the page its
+        // keydown/keypress/keyup as a real keystroke would.
+        let (code, vk) = key_code(lower(b))
+        out.push(proto.ClientMsg.Key { down: true, key: text.clone(), code: code.clone(), vk, text: text.clone(), mods: pm })
+        out.push(proto.ClientMsg.Key { down: false, key: text, code, vk, text: "", mods: pm })
+        return
     }
-    .None
+    if kind == EV_KEY_UP {
+        m.flush_pending(mut out)
+        if !m.keys_down.contains(a) { return }
+        let keep: Vec<i32> = []
+        for k in m.keys_down { if k != a { keep.push(k) } }
+        m.keys_down = keep
+        if named_key(a) is .Some((key, code, vk)) {
+            out.push(proto.ClientMsg.Key { down: false, key, code, vk, text: "", mods: pm })
+            return
+        }
+        let (code, vk) = key_code(a)
+        out.push(proto.ClientMsg.Key { down: false, key: char_str(lower(a)), code, vk, text: "", mods: pm })
+    }
+}
+
+/// Sends a printable keydown whose text never came (as with Alt on some layouts) as a raw keydown.
+/// Call after each batch of host events.
+pub fn Mapper.flush_pending(mut m: Mapper, mut out: Vec<proto.ClientMsg>) {
+    if m.pending_key == 0 { return }
+    let (code, vk) = key_code(m.pending_key)
+    m.keys_down.push(m.pending_key)
+    out.push(proto.ClientMsg.Key { down: true, key: char_str(lower(m.pending_key)), code, vk, text: "", mods: m.pending_mods })
+    m.pending_key = 0
 }

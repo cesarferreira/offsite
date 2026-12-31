@@ -1,103 +1,189 @@
 namespace elsewhered
 
-// Client command grammar (one command per CMD message, fields separated by single spaces):
-//
-//   move X Y                     mouse moved (not timed: hover rarely repaints)
-//   down X Y BUTTON CLICKS       mouse pressed  (BUTTON: left | middle | right)
-//   up X Y BUTTON CLICKS         mouse released
-//   wheel X Y DX DY              wheel / trackpad scroll, CSS pixels
-//   keydown KEY CODE VK          key pressed  (DOM key, DOM code, Windows virtual key code)
-//   keyup KEY CODE VK            key released
-//   text STRING                  insert text (everything after "text ")
-//   nav URL                      navigate
-//   back | forward | reload
-//   size W H                     viewport size in CSS pixels
-//   quality Q                    JPEG quality 1..100 (restarts the screencast)
-//   ping T                       answered with PONG T by the daemon itself
-//
-// Coordinates are integers in viewport CSS pixels.
+// Client messages -> CDP commands. Pure (no sockets) so every mapping is unit-tested.
 
-pub enum Action {
-    /// A CDP command for the page session: method and its params as a JSON object.
-    Cdp { method: str, params: str, is_input: bool },
-    Pong(u64),
-    Resize { width: u64, height: u64 },
-    Quality(u64),
+/// A CDP command for the page session: method and params as a JSON object. `is_input` marks
+/// commands whose next frame counts towards input latency.
+pub struct CdpCall {
+    pub method: str,
+    pub params: str,
+    pub is_input: bool,
 }
 
-pub struct BadCommand {
-    pub why: str,
+/// What the mapping needs to remember between messages.
+@derive(Copy)
+pub struct InputState {
+    /// Mouse buttons held, as CDP's `buttons` bitmask (1 left, 2 right, 4 middle), so moves while
+    /// a button is down are drags and select text.
+    pub buttons: u8 = 0,
+    /// Chromium on macOS takes editing shortcuts from the menu bar, which headless lacks, so they
+    /// are sent as explicit editing `commands` there.
+    pub mac: bool = false,
 }
 
-pub fn parse_command(line: str) -> Action fails { BadCommand } {
-    let parts: Vec<str> = line.split(" ")
-    let verb: str = parts[0].clone()
-    match verb {
-        "move" => mouse(parts, "mouseMoved")?,
-        "down" => mouse(parts, "mousePressed")?,
-        "up" => mouse(parts, "mouseReleased")?,
-        "wheel" => {
-            need(parts, 5)?
-            let p: std.bytes.Bytes = std.bytes.Bytes.new()
-            p.push_str("{\"type\":\"mouseWheel\",\"x\":")
-            p.push_i64(int(parts, 1)?)
-            p.push_str(",\"y\":")
-            p.push_i64(int(parts, 2)?)
-            p.push_str(",\"deltaX\":")
-            p.push_i64(int(parts, 3)?)
-            p.push_str(",\"deltaY\":")
-            p.push_i64(int(parts, 4)?)
-            p.push_str("}")
-            Action.Cdp { method: "Input.dispatchMouseEvent", params: to_str(move p), is_input: true }
-        },
-        "keydown" => key(parts, "rawKeyDown")?,
-        "keyup" => key(parts, "keyUp")?,
-        "text" => {
-            if line.len() <= 5 { fail BadCommand { why: "text needs a string" } }
-            let p: std.bytes.Bytes = std.bytes.Bytes.new()
-            p.push_str("{\"text\":")
-            std.json.push_str(mut p, line[5..line.len()].clone())
-            p.push_str("}")
-            Action.Cdp { method: "Input.insertText", params: to_str(move p), is_input: true }
-        },
-        "nav" => {
-            need(parts, 2)?
+/// Turns the protocol's platform-neutral "primary" modifier into CDP modifier bits: Meta on
+/// macOS, Ctrl elsewhere.
+pub fn cdp_mods(mods: u8, mac: bool) -> u8 {
+    let m: u8 = mods & (proto.MOD_ALT | proto.MOD_CTRL | proto.MOD_META | proto.MOD_SHIFT)
+    if (mods & proto.MOD_PRIMARY) == 0 { return m }
+    if mac { m | proto.MOD_META } else { m | proto.MOD_CTRL }
+}
+
+fn button_name(b: proto.Button) -> str {
+    match b {
+        proto.Button.None => "none",
+        proto.Button.Left => "left",
+        proto.Button.Middle => "middle",
+        proto.Button.Right => "right",
+    }
+}
+
+fn button_bit(b: proto.Button) -> u8 {
+    match b {
+        proto.Button.None => 0,
+        proto.Button.Left => 1,
+        proto.Button.Right => 2,
+        proto.Button.Middle => 4,
+    }
+}
+
+fn held_button(buttons: u8) -> str {
+    if (buttons & 1) != 0 { return "left" }
+    if (buttons & 2) != 0 { return "right" }
+    if (buttons & 4) != 0 { return "middle" }
+    "none"
+}
+
+pub fn mouse_call(mut st: InputState, action: proto.MouseAction, x: i32, y: i32, button: proto.Button, clicks: u8, mods: u8) -> CdpCall {
+    let moving: bool = action == proto.MouseAction.Move
+    let kind: str = match action {
+        proto.MouseAction.Move => "mouseMoved",
+        proto.MouseAction.Down => "mousePressed",
+        proto.MouseAction.Up => "mouseReleased",
+    }
+    match action {
+        proto.MouseAction.Down => st.buttons = st.buttons | button_bit(button),
+        proto.MouseAction.Up => st.buttons = st.buttons & (0xff ^ button_bit(button)),
+        proto.MouseAction.Move => {},
+    }
+    let b: str = if moving { held_button(st.buttons) } else { button_name(button) }
+    let p: str = "{\"type\":\"$kind\",\"x\":$x,\"y\":$y,\"button\":\"$b\",\"buttons\":${st.buttons},\"modifiers\":${cdp_mods(mods, st.mac)}"
+    if !moving { p.push(",\"clickCount\":$clicks") }
+    p.push("}")
+    // Hover rarely repaints, so moves are timed only while they drag.
+    CdpCall { method: "Input.dispatchMouseEvent", params: p, is_input: !moving || st.buttons != 0 }
+}
+
+pub fn wheel_call(st: InputState, x: i32, y: i32, dx: i32, dy: i32, mods: u8) -> CdpCall {
+    CdpCall {
+        method: "Input.dispatchMouseEvent",
+        params: "{\"type\":\"mouseWheel\",\"x\":$x,\"y\":$y,\"deltaX\":$dx,\"deltaY\":$dy,\"modifiers\":${cdp_mods(mods, st.mac)}}",
+        is_input: true,
+    }
+}
+
+/// The editing command Chromium on macOS would take from the menu bar for this shortcut, or "".
+pub fn mac_command(key: str, mods: u8) -> str {
+    let primary: bool = (mods & proto.MOD_PRIMARY) != 0
+    let alt: bool = (mods & proto.MOD_ALT) != 0
+    let shift: bool = (mods & proto.MOD_SHIFT) != 0
+    let sel: str = if shift { "AndModifySelection" } else { "" }
+    if primary {
+        return match key {
+            "a" => "selectAll",
+            "x" => "cut",
+            "z" => if shift { "redo" } else { "undo" },
+            "ArrowLeft" => "moveToBeginningOfLine$sel",
+            "ArrowRight" => "moveToEndOfLine$sel",
+            "ArrowUp" => "moveToBeginningOfDocument$sel",
+            "ArrowDown" => "moveToEndOfDocument$sel",
+            "Backspace" => "deleteToBeginningOfLine",
+            _ => "",
+        }
+    }
+    if alt {
+        return match key {
+            "ArrowLeft" => "moveWordLeft$sel",
+            "ArrowRight" => "moveWordRight$sel",
+            "Backspace" => "deleteWordBackward",
+            _ => "",
+        }
+    }
+    ""
+}
+
+pub fn key_call(st: InputState, down: bool, key: str, code: str, vk: u32, text: str, mods: u8) -> CdpCall {
+    // A keydown with text types it (and fires keypress); without, it is a raw keydown. Enter
+    // types "\r", or forms never submit.
+    let typed: str = if !down { "" } else if key == "Enter" { "\r" } else { text.clone() }
+    let kind: str = if !down { "keyUp" } else if typed != "" { "keyDown" } else { "rawKeyDown" }
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_str("{\"type\":\"$kind\",\"key\":")
+    std.json.push_str(mut p, key)
+    p.push_str(",\"code\":")
+    std.json.push_str(mut p, code)
+    p.push_str(",\"windowsVirtualKeyCode\":$vk,\"modifiers\":${cdp_mods(mods, st.mac)}")
+    if typed != "" {
+        p.push_str(",\"text\":")
+        std.json.push_str(mut p, typed)
+        p.push_str(",\"unmodifiedText\":")
+        std.json.push_str(mut p, typed)
+    }
+    if down && st.mac {
+        let c: str = mac_command(key, mods)
+        if c != "" { p.push_str(",\"commands\":[\"$c\"]") }
+    }
+    p.push_str("}")
+    CdpCall { method: "Input.dispatchKeyEvent", params: to_str(move p), is_input: true }
+}
+
+pub fn text_call(t: str) -> CdpCall {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_str("{\"text\":")
+    std.json.push_str(mut p, t)
+    p.push_str("}")
+    CdpCall { method: "Input.insertText", params: to_str(move p), is_input: true }
+}
+
+pub fn nav_call(kind: proto.Nav, url: str) -> CdpCall {
+    match kind {
+        proto.Nav.Go => {
             let p: std.bytes.Bytes = std.bytes.Bytes.new()
             p.push_str("{\"url\":")
-            std.json.push_str(mut p, normalize_url(parts[1]))
+            std.json.push_str(mut p, normalize_url(url))
             p.push_str("}")
-            Action.Cdp { method: "Page.navigate", params: to_str(move p), is_input: false }
+            CdpCall { method: "Page.navigate", params: to_str(move p), is_input: false }
         },
-        "back" => eval("history.back()"),
-        "forward" => eval("history.forward()"),
-        "reload" => Action.Cdp { method: "Page.reload", params: "{}", is_input: false },
-        "size" => {
-            need(parts, 3)?
-            let w: i64 = int(parts, 1)?
-            let h: i64 = int(parts, 2)?
-            if w < 100 || h < 100 || w > 8192 || h > 8192 { fail BadCommand { why: "size out of range" } }
-            Action.Resize { width: w.to_u64(), height: h.to_u64() }
-        },
-        "quality" => {
-            need(parts, 2)?
-            let q: i64 = int(parts, 1)?
-            if q < 1 || q > 100 { fail BadCommand { why: "quality must be 1..100" } }
-            Action.Quality(q.to_u64())
-        },
-        "ping" => {
-            need(parts, 2)?
-            let t: u64 = std.num.parse_u64(parts[1]) catch { _ => fail BadCommand { why: "bad ping" } }
-            Action.Pong(t)
-        },
-        _ => fail BadCommand { why: "unknown command: $verb" },
+        proto.Nav.Back => eval("history.back()"),
+        proto.Nav.Forward => eval("history.forward()"),
+        proto.Nav.Reload => CdpCall { method: "Page.reload", params: "{}", is_input: false },
+        proto.Nav.Stop => CdpCall { method: "Page.stopLoading", params: "{}", is_input: false },
     }
+}
+
+/// The page's selected text: inside a focused text field when there is one, else the document
+/// selection. Answered by `Runtime.evaluate` with `returnByValue`.
+pub const COPY_EXPR: str = "(() => { const e = document.activeElement; if (e && (e.tagName === 'INPUT' || e.tagName === 'TEXTAREA') && typeof e.selectionStart === 'number') return e.value.substring(e.selectionStart, e.selectionEnd); return String(window.getSelection()); })()"
+
+pub fn copy_call() -> CdpCall {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_str("{\"expression\":")
+    std.json.push_str(mut p, COPY_EXPR)
+    p.push_str(",\"returnByValue\":true}")
+    CdpCall { method: "Runtime.evaluate", params: to_str(move p), is_input: false }
+}
+
+/// Reads the page's URL and title as "URL\nTITLE".
+pub fn title_call() -> CdpCall {
+    CdpCall { method: "Runtime.evaluate", params: "{\"expression\":\"location.href + '\\\\n' + document.title\",\"returnByValue\":true}", is_input: false }
 }
 
 /// Adds a scheme to bare hosts so typing `example.com` in the omnibar works: `http://` for
 /// `localhost` and IPv4 literals (local dev servers rarely speak TLS), `https://` otherwise.
-pub fn normalize_url(u: str) -> str {
+pub fn normalize_url(raw: str) -> str {
+    let u: str = raw.trim()
     if u.contains("://") || u.starts_with("about:") || u.starts_with("data:") {
-        return u.clone()
+        return u
     }
     let host_end: u64 = u.find("/") ?? u.len()
     let hostport: str = u[0..host_end].clone()
@@ -112,74 +198,23 @@ pub fn normalize_url(u: str) -> str {
     if host == "localhost" || ipv4 { "http://$u" } else { "https://$u" }
 }
 
-/// Params for `Emulation.setDeviceMetricsOverride`.
-pub fn metrics_params(width: u64, height: u64) -> str {
-    "{\"width\":$width,\"height\":$height,\"deviceScaleFactor\":1,\"mobile\":false}"
+/// Params for `Emulation.setDeviceMetricsOverride`: a CSS-pixel viewport, `scale` device pixels each.
+pub fn metrics_params(width: u64, height: u64, scale: u64) -> str {
+    "{\"width\":$width,\"height\":$height,\"deviceScaleFactor\":$scale,\"mobile\":false}"
 }
 
-/// Params for `Page.startScreencast`.
-pub fn screencast_params(quality: u64, width: u64, height: u64) -> str {
-    "{\"format\":\"jpeg\",\"quality\":$quality,\"maxWidth\":$width,\"maxHeight\":$height,\"everyNthFrame\":1}"
+/// Params for `Page.startScreencast`. The limits are device pixels, so Retina frames come at
+/// full density.
+pub fn screencast_params(quality: u64, width: u64, height: u64, scale: u64) -> str {
+    "{\"format\":\"jpeg\",\"quality\":$quality,\"maxWidth\":${width * scale},\"maxHeight\":${height * scale},\"everyNthFrame\":1}"
 }
 
-fn mouse(parts: Vec<str>, kind: str) -> Action fails { BadCommand } {
-    let p: std.bytes.Bytes = std.bytes.Bytes.new()
-    p.push_str("{\"type\":\"$kind\",\"x\":")
-    if kind == "mouseMoved" {
-        need(parts, 3)?
-        p.push_i64(int(parts, 1)?)
-        p.push_str(",\"y\":")
-        p.push_i64(int(parts, 2)?)
-        p.push_str(",\"button\":\"none\"}")
-    } else {
-        need(parts, 5)?
-        let button: str = parts[3].clone()
-        if button != "left" && button != "middle" && button != "right" {
-            fail BadCommand { why: "bad button: $button" }
-        }
-        p.push_i64(int(parts, 1)?)
-        p.push_str(",\"y\":")
-        p.push_i64(int(parts, 2)?)
-        p.push_str(",\"button\":\"$button\",\"clickCount\":")
-        p.push_i64(int(parts, 4)?)
-        p.push_str("}")
-    }
-    Action.Cdp { method: "Input.dispatchMouseEvent", params: to_str(move p), is_input: kind != "mouseMoved" }
-}
-
-fn key(parts: Vec<str>, kind: str) -> Action fails { BadCommand } {
-    need(parts, 4)?
-    let p: std.bytes.Bytes = std.bytes.Bytes.new()
-    // Enter and Space must carry text, or Chromium never fires keypress: forms do not submit and
-    // no space is typed. "Space" is the wire name for the DOM key " ".
-    let space: bool = parts[1] == "Space"
-    let text: str = if kind != "rawKeyDown" { "" } else if parts[1] == "Enter" { "\\r" } else if space { " " } else { "" }
-    let t: str = if text != "" { "keyDown" } else { kind.clone() }
-    p.push_str("{\"type\":\"$t\",\"key\":")
-    std.json.push_str(mut p, if space { " " } else { parts[1].clone() })
-    p.push_str(",\"code\":")
-    std.json.push_str(mut p, parts[2])
-    p.push_str(",\"windowsVirtualKeyCode\":")
-    p.push_i64(int(parts, 3)?)
-    if text != "" { p.push_str(",\"text\":\"$text\"") }
-    p.push_str("}")
-    Action.Cdp { method: "Input.dispatchKeyEvent", params: to_str(move p), is_input: true }
-}
-
-fn eval(expr: str) -> Action {
+fn eval(expr: str) -> CdpCall {
     let p: std.bytes.Bytes = std.bytes.Bytes.new()
     p.push_str("{\"expression\":")
     std.json.push_str(mut p, expr)
     p.push_str("}")
-    Action.Cdp { method: "Runtime.evaluate", params: to_str(move p), is_input: false }
-}
-
-fn need(parts: Vec<str>, n: u64) fails { BadCommand } {
-    if parts.len() != n { fail BadCommand { why: "${parts[0]} takes ${n - 1} arguments" } }
-}
-
-fn int(parts: Vec<str>, i: u64) -> i64 fails { BadCommand } {
-    std.num.parse_i64(parts[i]) catch { _ => fail BadCommand { why: "not a number: ${parts[i]}" } }
+    CdpCall { method: "Runtime.evaluate", params: to_str(move p), is_input: false }
 }
 
 fn to_str(move b: std.bytes.Bytes) -> str {
