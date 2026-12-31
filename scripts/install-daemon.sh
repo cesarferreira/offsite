@@ -156,4 +156,5 @@ else
     systemctl --user enable --now elsewhered.service
 fi
 echo "elsewhered installed at $bin, listening on $listen; log: $log"
-echo "copy ~/.elsewhere/token to the client's ~/.elsewhere/token once the daemon has created it"
+echo "check it with: $bin doctor && $bin status"
+echo "then on the client: elsewhere connect ssh:<this host> (it fetches the token over ssh)"

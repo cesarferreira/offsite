@@ -52,9 +52,20 @@ pub struct Config {
     /// Minutes with no client before the live pages are freed (0 = never). Their addresses are
     /// kept and reopened when a client next connects.
     pub idle_minutes: u64 = 120,
+    /// The config file the settings came from ("" when none was read).
+    pub config_file: str = "",
+    /// Where `start` sends the daemon's output, and what `logs` reads.
+    pub log_file: str = "",
+    /// Holds the running daemon's pid, for `stop` and `status`.
+    pub pid_file: str = "",
 }
 
-const USAGE: str = "usage: elsewhered [--engine blood|chromium] [--blood-browser PATH] [--engine-port N] [--engine-arg ARG]... [--frames screencast|screenshot] [--chrome PATH] [--listen HOST:PORT] [--allow-remote-listen] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--allow-private] [--allow-downloads] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--search URL-WITH-%s] [--max-tabs N] [--idle-timeout MINUTES] [--no-sandbox]\n"
+/// The engine process exited under a running daemon: `run_supervised` starts it again.
+pub struct EngineExited {
+    pub why: str,
+}
+
+const USAGE: str = "usage: elsewhered [COMMAND] [--config PATH] [FLAGS]\n\ncommands:\n  run            run in the foreground (the default)\n  start          run in the background, output to the log\n  stop           stop the background daemon (and its engine)\n  status         is it running, and with what\n  doctor         check the setup; changes nothing\n  token rotate   replace the client token\n  logs [-n N] [-f]  show the log\n\nThe config file (default ~/.elsewhere/config.json) is a JSON object of these flags without their dashes, e.g. {\"engine\": \"chromium\", \"max-tabs\": 5}; flags override it.\n\nflags: [--engine blood|chromium] [--blood-browser PATH] [--engine-port N] [--engine-arg ARG]... [--frames screencast|screenshot] [--chrome PATH] [--listen HOST:PORT] [--allow-remote-listen] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--allow-private] [--allow-downloads] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--search URL-WITH-%s] [--max-tabs N] [--idle-timeout MINUTES] [--no-sandbox]\n"
 
 pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
     let c: Config = Config {
@@ -62,6 +73,8 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
         token_file: std.path.join(home, ".elsewhere/token"),
         db_file: std.path.join(home, ".elsewhere/elsewhere.db"),
         download_dir: std.path.join(home, ".elsewhere/downloads"),
+        log_file: std.path.join(home, ".elsewhere/elsewhered.log"),
+        pid_file: std.path.join(home, ".elsewhere/elsewhered.pid"),
     }
     loop (i: u64 = 0) {
         if i >= args.len() { break }
@@ -112,6 +125,8 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
             },
             "--profile" => c.profile = v,
             "--token-file" => c.token_file = v,
+            "--log" => c.log_file = v,
+            "--pid-file" => c.pid_file = v,
             "--db" => c.db_file = v,
             "--downloads" => c.download_dir = v,
             "--url" => c.start_url = normalize_url(v),
@@ -159,11 +174,46 @@ pub fn parse_listen(s: str) -> std.sys.SocketAddr fails { DaemonError } {
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        let home: str = std.os.env("HOME") ?? "."
+        let args: Vec<str> = std.os.args()
+        // A bare flag list (as the installed service passes) means `run`.
+        let command: str = if args.is_empty() || args[0].starts_with("-") { "run" } else { args[0].clone() }
+        let rest: Vec<str> = if args.is_empty() || args[0].starts_with("-") { args.clone() } else { args.slice(1, args.len()) }
+        if command == "help" || command == "--help" || command == "-h" {
+            std.sys.Stdio.eprintln(USAGE)
+            return 0
+        }
+        // `token` and `logs` take their own arguments; the rest are daemon flags.
+        let own: Vec<str> = []
+        let flags: Vec<str> = rest.clone()
+        if command == "token" || command == "logs" {
+            flags = []
+            loop (i: u64 = 0) {
+                if i >= rest.len() { break }
+                if rest[i] == "--config" && i + 1 < rest.len() {
+                    flags.push(rest[i].clone())
+                    flags.push(rest[i + 1].clone())
+                    continue(i + 2)
+                }
+                own.push(rest[i].clone())
+                continue(i + 1)
+            }
+        }
         let msg: str = try {
-            let home: str = std.os.env("HOME") ?? "."
-            let cfg: Config = parse_args(std.os.args(), home)?
-            if cfg.device_scale == 0 { cfg.device_scale = if std.os.target() == .MacOs { 2 } else { 1 } }
-            run(cfg)?
+            let cfg: Config = load_config(flags, home)?
+            match command {
+                "run" => run_supervised(cfg)?,
+                "start" => return cmd_start(cfg, flags, home),
+                "stop" => return cmd_stop(cfg, home),
+                "status" => return cmd_status(cfg, home),
+                "doctor" => return cmd_doctor(cfg, home),
+                "token" => return cmd_token(cfg, own),
+                "logs" => return cmd_logs(cfg, own),
+                _ => {
+                    std.sys.Stdio.eprintln("elsewhered: unknown command $command\n$USAGE")
+                    return 2
+                },
+            }
             ""
         } catch {
             DaemonError { why } => why,
@@ -172,7 +222,7 @@ pub fn main() -> u8 {
             http.WsError.TooLarge { len, .. } => "devtools message too large ($len bytes)",
             std.os.Errno { code } => "system error $code",
             std.Malformed { .. } => "malformed utf-8",
-            std.json.Bad { .. } => "malformed json from chromium",
+            std.json.Bad { .. } => "malformed json from the engine",
             e => "devtools websocket: ${std.text.show(e)}",
         }
         if msg != "" {
@@ -181,6 +231,44 @@ pub fn main() -> u8 {
         }
     }
     0
+}
+
+/// Runs the daemon, starting the engine again when it exits: after 1 s, doubling up to 30 s, and
+/// giving up after 5 exits within 10 minutes. Tabs come back from the saved list; connected
+/// clients reconnect on their own and are told why.
+fn run_supervised(cfg: Config) needs { std.sys.Host }
+    fails { DaemonError, std.sys.IoError, http.WsError, std.os.Errno, std.Malformed, std.json.Bad } {
+    let other: u64 = running_pid(cfg.pid_file)
+    if other != 0 && other != std.os.current_pid().to_u64() { fail DaemonError { why: "already running (pid $other); see `elsewhered status`" } }
+    std.sys.Fs.make_dir_all(std.path.parent(cfg.pid_file) ?? ".")?
+    std.sys.write_text(cfg.pid_file, "${std.os.current_pid()}\n")?
+    defer std.sys.Fs.remove(cfg.pid_file) ?? ()
+    let exits: Vec<u64> = []
+    let notice: str = ""
+    let c: Config = cfg.clone()
+    loop {
+        let why: str = try {
+            run(c, notice)?
+            return
+        } catch {
+            EngineExited { why } => why,
+            _ => ?,
+        }
+        let now: u64 = std.sys.Clock.now()
+        let recent: Vec<u64> = []
+        for t in exits {
+            if now - t < 600_000_000_000 { recent.push(t) }
+        }
+        recent.push(now)
+        exits = recent
+        if exits.len() >= 5 { fail DaemonError { why: "$why; it exited ${exits.len()} times in 10 minutes, giving up" } }
+        let wait_s: u64 = std.num.min(1u64 << (exits.len() - 1), 30)
+        log("$why; restarting it in $wait_s s")
+        notice = "the engine exited and was restarted; tabs were reopened from their saved addresses"
+        // A restart brings the tabs back, whatever --fresh said about the first start.
+        c.fresh = false
+        std.sys.Clock.sleep(std.time.nanos(wait_s * 1_000_000_000))
+    }
 }
 
 fn log(s: str) needs { std.sys.Stdio } {
@@ -249,6 +337,10 @@ pub struct Session {
     pub last_client_ns: u64 = 0,
     /// The tabs freed after the idle timeout, reopened when a client connects ([] = none).
     pub parked: Vec<SavedTab> = [],
+    /// Told to the next client once (why the daemon restarted its engine).
+    pub notice: str = "",
+    /// Re-read at each new connection, so `token rotate` applies without a restart.
+    pub token_file: str = "",
     /// The `Page.navigate` the client asked for last, answered with an error text when it failed.
     pub nav_id: u64 = 0,
 }
@@ -299,8 +391,8 @@ const SHOT_SLOW_NS: u64 = 500_000_000
 
 fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
 
-fn run(cfg: Config) needs { std.sys.Host }
-    fails { DaemonError, std.sys.IoError, http.WsError, std.os.Errno, std.Malformed, std.json.Bad } {
+fn run(cfg: Config, notice: str) needs { std.sys.Host }
+    fails { EngineExited, DaemonError, std.sys.IoError, http.WsError, std.os.Errno, std.Malformed, std.json.Bad } {
     let addr: std.sys.SocketAddr = parse_listen(cfg.listen)?
     if !cfg.listen.starts_with("127.") && !cfg.allow_remote_listen {
         fail DaemonError { why: "refusing to listen on ${cfg.listen}: clients reach elsewhered through an ssh tunnel to its loopback port, so it listens on 127.0.0.1 (pass --allow-remote-listen to override, at your own risk)" }
@@ -326,7 +418,7 @@ fn run(cfg: Config) needs { std.sys.Host }
     cdp.trace = std.sys.Env.var("ELSEWHERED_TRACE_CDP") is .Some(_)
     defer cdp.close()
 
-    let s: Session = Session { width: cfg.width, height: cfg.height, start_url: cfg.start_url.clone(), device_scale: cfg.device_scale, download_dir: cfg.download_dir.clone(), allow_private: cfg.allow_private, allow_downloads: cfg.allow_downloads, engine: cfg.engine, search: cfg.search.clone(), max_tabs: cfg.max_tabs, idle_ns: cfg.idle_minutes * 60_000_000_000, last_client_ns: std.sys.Clock.now() }
+    let s: Session = Session { width: cfg.width, height: cfg.height, start_url: cfg.start_url.clone(), device_scale: cfg.device_scale, download_dir: cfg.download_dir.clone(), allow_private: cfg.allow_private, allow_downloads: cfg.allow_downloads, engine: cfg.engine, search: cfg.search.clone(), notice: notice.clone(), token_file: cfg.token_file.clone(), max_tabs: cfg.max_tabs, idle_ns: cfg.idle_minutes * 60_000_000_000, last_client_ns: std.sys.Clock.now() }
     s.input.mac = std.os.target() == .MacOs
     // What the engine actually does is probed here: a refused command turns its capability off.
     let existing: str = cdp.call("Target.getTargets", "{}", false) catch {
@@ -427,7 +519,7 @@ fn run(cfg: Config) needs { std.sys.Host }
     let fatal: str = ""
     let outcome: u8 = loop {
         let r: u8 = try {
-            step(mut poller, listener, mut cdp, mut s, mut adapt, mut clients, mut next_id, mut events, sig, mut chrome, token, mut db)?
+            step(mut poller, listener, mut cdp, mut s, mut adapt, mut clients, mut next_id, mut events, sig, mut chrome, mut token, mut db)?
         } catch {
             DaemonError { why } => { fatal = why; 3 },
             std.sys.IoError { kind, path } => { fatal = "io error: ${std.text.show(kind)} $path"; 3 },
@@ -439,6 +531,21 @@ fn run(cfg: Config) needs { std.sys.Host }
         }
         if r != 0 { break r }
     }
+    // An engine that dies usually shows up first as its DevTools socket closing: if the process
+    // is gone too (give it a moment), this is an engine exit, which the supervisor restarts.
+    if outcome == 3 {
+        let deadline: u64 = std.sys.Clock.now() + 2_000_000_000
+        let gone: bool = loop {
+            let exit: Option<std.sys.Exit> = chrome.child.try_wait() catch { _ => .None }
+            if exit is .Some(_) { break true }
+            if std.sys.Clock.now() >= deadline { break false }
+            std.sys.Clock.sleep(std.time.nanos(50_000_000))
+        }
+        if gone {
+            log(fatal)
+            outcome = 2
+        }
+    }
     close_all(move clients)
     // Chromium dying takes its tabs' targets with it, but not our record of them.
     save_now(mut db, mut s)
@@ -446,7 +553,7 @@ fn run(cfg: Config) needs { std.sys.Host }
         log("signal received, shutting down chromium")
         return
     }
-    if outcome == 2 { fail DaemonError { why: "chromium exited; see ${cfg.profile}/chrome.log" } }
+    if outcome == 2 { fail EngineExited { why: "${engine_name(cfg.engine)} exited (see its log in ${cfg.profile})" } }
     fail DaemonError { why: fatal }
 }
 
@@ -462,7 +569,7 @@ fn step(
     mut events: Vec<std.sys.PollEvent>,
     sig: std.sys.SignalWatcher,
     mut chrome: Chrome,
-    token: str,
+    mut token: str,
     mut db: bsqlite.Database,
 ) -> u8 needs { std.sys.Host }
     fails { DaemonError, std.sys.IoError, http.WsError, std.os.Errno, std.Malformed, std.json.Bad } {
@@ -485,6 +592,8 @@ fn step(
                     std.sys.Net.close_quiet(move fd)
                     continue
                 }
+                // `token rotate` rewrites the file; a new connection is checked against what it holds now.
+                if reload_token(s.token_file) is .Some(t) { token = t }
                 let id: u64 = next_id
                 next_id += 1
                 clients.push(Client { id, fd, since: std.sys.Clock.now() })
@@ -589,7 +698,7 @@ fn step(
     for c in move std.mem.take(mut clients) {
         if c.dead {
             let _ = std.sys.Poll.deregister(mut poller, c.fd.borrow().raw_fd()) ?? ()
-            if c.authed { log("client ${c.id} gone: ${c.why} after ${s.frames} frames") } else if c.why != "" { log("connection ${c.id} closed: ${c.why}") }
+            if c.authed { log("client ${c.id} gone: ${c.why} after ${s.frames} frames") } else if c.why != "" && c.why != "disconnected" { log("connection ${c.id} closed: ${c.why}") }
             for a in c.acks { acks.push(a.sid) }
             std.sys.Net.close_quiet(move c.fd)
         } else {
@@ -660,6 +769,9 @@ fn promote(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clie
     if title != "" { proto.encode_server(proto.ServerMsg.Title(title), mut clients[i].out) }
     proto.encode_server(proto.ServerMsg.Engine { name: engine_name(s.engine), experimental: s.caps.experimental, limits: capability_limits(s.caps) }, mut clients[i].out)
     proto.encode_server(tabs_msg(s.tabs, s.active), mut clients[i].out)
+    if s.notice != "" {
+        proto.encode_server(proto.ServerMsg.Error(std.mem.take(mut s.notice)), mut clients[i].out)
+    }
     s.bookmark_check = true
     // A new client hears of every download; one being sent to the old client waits for a new EXPORT.
     for d in mut s.downloads {
@@ -951,6 +1063,9 @@ fn save_now(mut db: bsqlite.Database, mut s: Session) needs { std.sys.Fs, std.sy
     if !s.parked.is_empty() { list = s.parked.clone() }
     s.tabs_dirty = false
     s.saved_at = std.sys.Clock.now()
+    // Never an empty list: the last tab closing opens the start page, so an empty list only means
+    // the engine is going away with its tabs, which should come back with it.
+    if list.is_empty() { return }
     save_tabs(mut db, list) catch { DaemonError { why } => log(why) }
 }
 

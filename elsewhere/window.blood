@@ -234,12 +234,21 @@ pub fn run_window(cfg: WindowConfig) -> u8
     }
     for _ in 0u64..64 { st.ev.push(ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }) }
     let backoff: u64 = RECONNECT_MIN_NS
+    // After `elsewhered token rotate` the saved token is refused; over ssh the new one is fetched
+    // once, as on first use.
+    let refetched: bool = false
     loop {
         let connected_at: u64 = std.sys.Clock.now()
         let outcome: Outcome = if cfg.ssh == "" { serve(mut st, mut sh, mut w, cfg, token) } else { serve_tunnelled(mut st, mut sh, mut w, cfg, token) }
         match outcome {
             Outcome.Quit => return 0,
             Outcome.Ended(why) => {
+                if why.ends_with("bad token") && cfg.ssh != "" && !refetched {
+                    refetched = true
+                    std.sys.Stdio.eprintln("elsewhere: the token was refused; fetching the current one from ${cfg.ssh} over ssh")
+                    token = fetch_token(cfg.ssh, cfg.token_file)?
+                    continue
+                }
                 std.sys.Stdio.eprintln("elsewhere: $why")
                 return 1
             },

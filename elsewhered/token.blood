@@ -26,3 +26,10 @@ pub fn load_or_create_token(path: str) -> str
     std.sys.Stdio.eprintln("elsewhered: created a new token in $path; copy that file to the client's ~/.elsewhere/token")
     t
 }
+
+/// The token now in `path`, if it can be read and is long enough.
+pub fn reload_token(path: str) -> Option<str> needs { std.sys.Fs } {
+    let t: str = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let trimmed: str = t.trim()
+    if trimmed.len() < 32 { .None } else { .Some(trimmed) }
+}

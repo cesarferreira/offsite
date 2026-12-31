@@ -8,6 +8,92 @@ mouse and keyboard input back. Both are written in [Blood](https://github.com/an
 Status: the PRD's browser features are in: tabs, reconnect, search, loading and stop, honest
 errors, tab and idle limits, explicit downloads, a destination policy and an engine adapter. Phase 0 (the feasibility spike) results are kept below.
 
+## Quick start
+
+Two machines: the **server** runs the browser engine (for example a Mac mini at home), the
+**client** shows it (your MacBook). They talk over SSH, so the client needs key-based SSH access to
+the server, for example over Tailscale. Both need Blood 0.0.19 and Clang 20+ to build (see
+[Build](#build); on macOS the Xcode clang works).
+
+### 1. Install on the server
+
+With the installer (it clones into `~/.local/src/elsewhere`, builds, and installs the service):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/cesarferreira/elsewhere/main/scripts/install.sh | sh -s -- server --chrome PATH
+```
+
+Or by hand:
+
+```sh
+git clone https://github.com/cesarferreira/elsewhere && cd elsewhere
+make daemon                                   # builds bin/elsewhered
+```
+
+Get an engine. Chromium is the tested one: download `chrome-headless-shell` for your platform from
+[Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) and unzip it.
+Blood Browser (`blood-browser`) also works, as an experimental engine for controlled test pages.
+
+Install the daemon as a login service, naming the engine:
+
+```sh
+make install-daemon ARGS="--chrome $HOME/chrome-headless-shell-mac-arm64/chrome-headless-shell"
+# or: make install-daemon ARGS="--blood-browser $HOME/bin/blood-browser"
+```
+
+This copies `elsewhered` to `~/.local/bin`, starts it now and at every login, and restarts it if
+it exits. It listens on 127.0.0.1:7330 only. Then:
+
+- turn on **Remote Login** for your account (System Settings → General → Sharing → Remote Login),
+  and allow only your own keys and devices (SSH keys, tailnet ACLs);
+- check the setup: `~/.local/bin/elsewhered doctor`, then `~/.local/bin/elsewhered status`.
+
+To try it without installing a service, `bin/elsewhered start --engine chromium --chrome PATH`
+runs it in the background (`bin/elsewhered stop` stops it), or `bin/elsewhered run ...` in the
+foreground.
+
+### 2. Connect from the client
+
+With the installer (builds `~/.local/bin/elsewhere`; on macOS also `~/Applications/Elsewhere.app`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/cesarferreira/elsewhere/main/scripts/install.sh | sh -s -- client --host mini
+```
+
+Or by hand:
+
+```sh
+ssh mini true                                 # once: accept the host key and check that keys work
+git clone https://github.com/cesarferreira/elsewhere && cd elsewhere
+make client                                   # builds bin/elsewhere
+bin/elsewhere connect ssh:mini
+```
+
+The installer builds from source, so Blood 0.0.19 and Clang 20+ must already be installed. While
+the repository is private, `raw.githubusercontent.com` needs credentials: fetch the script with
+`gh api repos/cesarferreira/elsewhere/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh -s -- client --host mini`
+instead (git then clones with your GitHub credentials).
+
+`mini` is whatever `ssh` reaches without a password prompt: an alias in `~/.ssh/config`, a
+MagicDNS name or a Tailscale IP. On first connect the client fetches the daemon's token over SSH
+(`~/.elsewhere/token`, mode 0600), opens a tunnel to the daemon's loopback port, and shows the
+browser window. It reconnects by itself if the link drops.
+
+On macOS, make it an app you can open from the Dock:
+
+```sh
+make app ARGS="--addr ssh:mini"               # writes dist/Elsewhere.app and ~/.elsewhere/address
+cp -R dist/Elsewhere.app /Applications/
+```
+
+### 3. If something is wrong
+
+- On the server: `elsewhered doctor` (setup), `elsewhered status`, `elsewhered logs -f`.
+- "elsewhered refused the connection: bad token": after `elsewhered token rotate`, clients using
+  `ssh:HOST` fetch the new token on their own; otherwise copy `~/.elsewhere/token` again.
+- "cannot reach elsewhered": check `ssh mini true` works without a prompt and the daemon is running.
+- Page addresses on your local network are blocked by design (see [Destination policy](#destination-policy)).
+
 ## Layout
 
 | Path | What |
@@ -153,6 +239,38 @@ It listens on 127.0.0.1:7330 and refuses a non-loopback `--listen` unless also g
 `--allow-remote-listen`. On first run it writes a random token to `~/.elsewhere/token` (mode
 0600); the client fetches it over SSH, or you can copy it, or set `$ELSEWHERE_TOKEN` on the client.
 
+Commands (`elsewhered help` lists them; with none, or with only flags, it runs in the foreground,
+which is how the installed service starts it):
+
+| Command | What |
+|---|---|
+| `elsewhered run [FLAGS]` | Run in the foreground |
+| `elsewhered start [FLAGS]` | Run in the background (detached, own session), output appended to `~/.elsewhere/elsewhered.log`; returns once it accepts connections |
+| `elsewhered stop` | SIGTERM the running daemon and wait for it (it shuts its engine down) |
+| `elsewhered status` | Running or not (exit 0 / 3), listen address, engine binary, config, log, installed service |
+| `elsewhered doctor` | Check the setup without changing anything: listen address, engine binary, token and profile permissions, state database, port conflicts; exit 1 on a failure |
+| `elsewhered token rotate` | Write a new token (mode 0600). New connections need it at once; clients using `ssh:HOST` fetch it on their next connection |
+| `elsewhered logs [-n N] [-f]` | The end of the log; `-f` follows it |
+
+The running daemon's pid is in `~/.elsewhere/elsewhered.pid` (`--pid-file`); a second `run` refuses
+to start while it is alive. When the engine exits under it, the daemon starts it again after 1 s
+(doubling up to 30 s), reopens the saved tabs and tells the next client why; after 5 exits in 10
+minutes it gives up and exits (the service manager may then restart the whole daemon).
+
+Settings can live in a config file, `~/.elsewhere/config.json` or `--config PATH`: one JSON object
+whose keys are the flag names without dashes. Switches take `true`/`false`, `engine-arg` a list.
+Flags given on the command line override it; an unknown key or wrong type is refused.
+
+```json
+{
+  "engine": "chromium",
+  "chrome": "/Applications/chrome-headless-shell/chrome-headless-shell",
+  "max-tabs": 5,
+  "idle-timeout": 120,
+  "allow-downloads": false
+}
+```
+
 Daemon flags:
 
 | Flag | Default | What |
@@ -181,6 +299,9 @@ Daemon flags:
 | `--max-tabs N` | `5` | Most tabs open at once (1–50) |
 | `--idle-timeout MIN` | `120` | Free live pages after this long with no client, reopening them on connect (0 = never) |
 | `--no-sandbox` | off | Containers only; never on the Mac |
+| `--config PATH` | `~/.elsewhere/config.json` if present | Read settings from this JSON file first |
+| `--log PATH` | `~/.elsewhere/elsewhered.log` | Where `start` writes output and `logs` reads |
+| `--pid-file PATH` | `~/.elsewhere/elsewhered.pid` | The running daemon's pid, for `stop` and `status` |
 
 SIGTERM or Ctrl-C shuts Chromium down with the daemon. `ELSEWHERED_TRACE_CDP=1` logs every CDP
 command sent (with URLs: for debugging only).
