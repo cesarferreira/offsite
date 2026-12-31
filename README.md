@@ -1,7 +1,8 @@
 # Elsewhere
 
-A browser on one computer, viewed and driven from another. The Chromium engine runs on the
-server (the Mac mini), inside `elsewhered`. The client (`elsewhere`) receives JPEG frames and sends
+A browser on one computer, viewed and driven from another. The browser engine runs on the
+server (the Mac mini), under `elsewhered`: Context.dev's Blood Browser by default (experimental),
+or Chromium when chosen with `--engine chromium`. The client (`elsewhere`) receives JPEG frames and sends
 mouse and keyboard input back. Both are written in [Blood](https://github.com/anomalyco/blood).
 
 Status: Phase 2 in progress: tabs and automatic reconnect work on top of the Phase 1 remote
@@ -94,6 +95,7 @@ sudo apt install libxkbcommon-dev libwayland-dev libxcb-randr0-dev libfontconfig
 On the Mac mini, after `scripts/build.sh daemon`:
 
 ```sh
+scripts/install-daemon.sh --blood-browser ~/bin/blood-browser          # experimental engine
 scripts/install-daemon.sh --chrome ~/chrome/chrome-headless-shell-mac-arm64/chrome-headless-shell
 ```
 
@@ -125,8 +127,15 @@ connect` with no address, which reads `~/.elsewhere/address`.
 On the server:
 
 ```sh
-bin/elsewhered --chrome ~/chrome/chrome-headless-shell-mac-arm64/chrome-headless-shell
+bin/elsewhered --blood-browser ~/bin/blood-browser      # experimental, test pages only
+bin/elsewhered --engine chromium --chrome ~/chrome/chrome-headless-shell-mac-arm64/chrome-headless-shell
 ```
+
+The engine is chosen by name and never switched or substituted: `--chrome` without
+`--engine chromium` is an error. What each engine supports, how the daemon probes it at startup,
+and what is still unverified for Blood Browser is in
+[docs/engine-capabilities.md](docs/engine-capabilities.md). The client's status line names the
+engine (`blood (experimental)`), and its limits appear as a notice on connect.
 
 It listens on 127.0.0.1:7330 and refuses a non-loopback `--listen` unless also given
 `--allow-remote-listen`. On first run it writes a random token to `~/.elsewhere/token` (mode
@@ -138,7 +147,12 @@ Daemon flags:
 |---|---|---|
 | `--listen HOST:PORT` | `127.0.0.1:7330` | Address to accept clients on (loopback only) |
 | `--allow-remote-listen` | off | Permit a non-loopback `--listen` |
-| `--chrome PATH` | `chrome-headless-shell` on `PATH` | Chromium binary |
+| `--engine blood\|chromium` | `blood` | Which engine renders pages |
+| `--blood-browser PATH` | `blood-browser` on `PATH` | Blood Browser binary |
+| `--engine-port N` | `9222` | Loopback port of Blood Browser's CDP server |
+| `--engine-arg ARG` | none | Extra argument for `blood-browser serve --cdp` (repeatable) |
+| `--frames screencast\|screenshot` | per engine | How frames are captured (Blood: screenshot until screencast is verified) |
+| `--chrome PATH` | `chrome-headless-shell` on `PATH` | Chromium binary (needs `--engine chromium`) |
 | `--profile DIR` | `~/.elsewhere/profile` | Chromium profile (cookies, logins) |
 | `--token-file PATH` | `~/.elsewhere/token` | Shared secret; created when missing |
 | `--db PATH` | `~/.elsewhere/elsewhere.db` | State database: open tabs, history, bookmarks |

@@ -1,0 +1,34 @@
+namespace elsewhered
+
+test "parses the engine choice" {
+    assert parse_engine("blood") == .Some(.Blood)
+    assert parse_engine("chromium") == .Some(.Chromium)
+    assert parse_engine("Chrome") == .None
+    assert engine_name(.Blood) == "blood"
+}
+
+test "describes what an engine lacks" {
+    assert capability_limits(documented_capabilities(.Chromium)) == ""
+    assert capability_limits(documented_capabilities(.Blood)) == "experimental: controlled test pages only; frames by screenshot; no downloads"
+    let c: Capabilities = documented_capabilities(.Chromium)
+    c.request_policy = false
+    c.target_events = false
+    assert capability_limits(c) == "no popups or tab events; destination policy covers typed URLs only"
+}
+
+test "reads the DevTools endpoint from /json/version" {
+    let resp: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"Browser\":\"blood\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:9222/devtools/browser/x\"}"
+    let body: str = http_body(resp) ?? ""
+    assert ws_debugger_url(body) == "ws://127.0.0.1:9222/devtools/browser/x"
+    assert http_body("HTTP/1.1 404 Not Found\r\n\r\nno") == .None
+    assert http_body("garbage") == .None
+    assert ws_debugger_url("{}") == ""
+    assert ws_debugger_url("not json") == ""
+}
+
+test "knows when a response body is complete" {
+    assert response_complete("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+    assert !response_complete("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{}")
+    assert !response_complete("HTTP/1.1 200 OK\r\nContent-Type: x\r\n\r\n{}")
+    assert !response_complete("HTTP/1.1 200 OK\r\n")
+}

@@ -2,29 +2,32 @@
 # Installs elsewhered as a per-user service that starts at login and restarts if it exits:
 # a launchd agent on macOS, a systemd user unit on Linux.
 #
-#   scripts/install-daemon.sh --chrome PATH [--port N] [--prefix DIR] [--url URL] [--allow-downloads]
+#   scripts/install-daemon.sh --blood-browser PATH | --chrome PATH  [--port N] [--prefix DIR] [--url URL] [--allow-downloads]
 #   scripts/install-daemon.sh --print ...     show the service file, change nothing
 #   scripts/install-daemon.sh --uninstall     stop and remove the service (keeps ~/.elsewhere)
 #
 # The daemon listens on 127.0.0.1 only (port 7330 by default); clients reach it through an SSH
 # tunnel (`elsewhere connect ssh:HOST`), so enable Remote Login for this account and restrict it
-# with your tailnet ACLs. Build first: scripts/build.sh daemon.
+# with your tailnet ACLs. The engine is whichever binary you name: --blood-browser (experimental,
+# controlled test pages only) or --chrome (Chromium). Build first: scripts/build.sh daemon.
 set -eu
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 prefix="$HOME/.local"
 chrome=""
+blood=""
 port=7330
 url=""
 downloads=""
 mode=install
 label=dev.elsewhere.elsewhered
 
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --chrome) chrome=${2:?}; shift 2 ;;
+        --blood-browser) blood=${2:?}; shift 2 ;;
         --port) port=${2:?}; shift 2 ;;
         --prefix) prefix=${2:?}; shift 2 ;;
         --url) url=${2:?}; shift 2 ;;
@@ -55,9 +58,11 @@ if [ "$mode" = uninstall ]; then
     exit 0
 fi
 
-[ -n "$chrome" ] || { echo "--chrome PATH is required (Chrome for Testing's chrome-headless-shell)" >&2; exit 2; }
-if [ "$mode" = install ] && [ ! -x "$chrome" ]; then
-    echo "not executable: $chrome" >&2
+if [ -n "$chrome" ] && [ -n "$blood" ]; then echo "pick one engine: --blood-browser or --chrome" >&2; exit 2; fi
+engine_bin=${blood:-$chrome}
+[ -n "$engine_bin" ] || { echo "name an engine: --blood-browser PATH (experimental) or --chrome PATH (chrome-headless-shell)" >&2; exit 2; }
+if [ "$mode" = install ] && [ ! -x "$engine_bin" ]; then
+    echo "not executable: $engine_bin" >&2
     exit 1
 fi
 case "$port" in ''|*[!0-9]*) echo "--port takes a number" >&2; exit 2 ;; esac
@@ -67,7 +72,11 @@ bin="$prefix/bin/elsewhered"
 log="$HOME/.elsewhere/elsewhered.log"
 
 # Arguments, one per line, for both service formats.
-args=$(printf '%s\n' "$bin" --listen "$listen" --chrome "$chrome")
+if [ -n "$blood" ]; then
+    args=$(printf '%s\n' "$bin" --listen "$listen" --engine blood --blood-browser "$blood")
+else
+    args=$(printf '%s\n' "$bin" --listen "$listen" --engine chromium --chrome "$chrome")
+fi
 if [ -n "$url" ]; then args=$(printf '%s\n%s\n%s' "$args" --url "$url"); fi
 if [ -n "$downloads" ]; then args=$(printf '%s\n%s' "$args" --allow-downloads); fi
 

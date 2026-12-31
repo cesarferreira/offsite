@@ -12,7 +12,18 @@ pub struct Config {
     pub listen: str = "127.0.0.1:7330",
     /// Allow --listen on a non-loopback address. Off: clients come in through an SSH tunnel.
     pub allow_remote_listen: bool = false,
+    /// Which engine renders pages. Blood Browser is the default and experimental; Chromium must be
+    /// chosen explicitly, and a running daemon never switches.
+    pub engine: EngineKind = .Blood,
+    pub blood_browser: str = "blood-browser",
+    /// The loopback port Blood Browser's CDP server listens on.
+    pub engine_port: u64 = 9222,
+    /// Extra arguments for `blood-browser serve --cdp`.
+    pub engine_args: Vec<str> = [],
+    /// Override how frames are produced (default: per engine).
+    pub frames: Option<FrameSource> = .None,
     pub chrome: str = "chrome-headless-shell",
+    pub chrome_given: bool = false,
     pub profile: str = "",
     pub token_file: str = "",
     /// The state database: saved tabs, history, bookmarks.
@@ -36,7 +47,7 @@ pub struct Config {
     pub no_sandbox: bool = false,
 }
 
-const USAGE: str = "usage: elsewhered [--listen HOST:PORT] [--allow-remote-listen] [--chrome PATH] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--allow-private] [--allow-downloads] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--no-sandbox]\n"
+const USAGE: str = "usage: elsewhered [--engine blood|chromium] [--blood-browser PATH] [--engine-port N] [--engine-arg ARG]... [--frames screencast|screenshot] [--chrome PATH] [--listen HOST:PORT] [--allow-remote-listen] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--allow-private] [--allow-downloads] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--no-sandbox]\n"
 
 pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
     let c: Config = Config {
@@ -76,7 +87,22 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
         let v: str = args[i + 1].clone()
         match a {
             "--listen" => c.listen = v,
-            "--chrome" => c.chrome = v,
+            "--chrome" => {
+                c.chrome = v
+                c.chrome_given = true
+            },
+            "--engine" => c.engine = parse_engine(v) ?? fail DaemonError { why: "--engine takes blood or chromium" },
+            "--blood-browser" => c.blood_browser = v,
+            "--engine-port" => {
+                c.engine_port = std.num.parse_u64(v) catch { _ => fail DaemonError { why: "bad --engine-port" } }
+                if c.engine_port == 0 || c.engine_port > 65535 { fail DaemonError { why: "bad --engine-port" } }
+            },
+            "--engine-arg" => c.engine_args.push(v),
+            "--frames" => c.frames = match v {
+                "screencast" => .Some(FrameSource.Screencast),
+                "screenshot" => .Some(FrameSource.Screenshot),
+                _ => fail DaemonError { why: "--frames takes screencast or screenshot" },
+            },
             "--profile" => c.profile = v,
             "--token-file" => c.token_file = v,
             "--db" => c.db_file = v,
@@ -100,6 +126,8 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
         }
         continue(i + 2)
     }
+    // Naming a Chromium binary is not choosing Chromium: the engine is only ever chosen by name.
+    if c.chrome_given && c.engine != .Chromium { fail DaemonError { why: "--chrome needs --engine chromium (the default engine is blood)" } }
     c
 }
 
@@ -185,6 +213,16 @@ pub struct Session {
     pub streaming: bool = false,
     /// Set when the viewport changed and the screencast must restart at the new size.
     pub restart: bool = false,
+    pub engine: EngineKind = .Chromium,
+    pub caps: Capabilities = documented_capabilities(.Chromium),
+    /// Screenshot frames: the capture in flight (0 = none), when it was asked for, how long to wait
+    /// between captures (longer while the page is still), and the last frame sent.
+    pub shot_id: u64 = 0,
+    pub shot_at: u64 = 0,
+    pub shot_interval: u64 = SHOT_FAST_NS,
+    pub last_shot: Vec<u8> = [],
+    /// Tabs closed by the client on an engine without target events, removed at the end of the step.
+    pub closing: Vec<u64> = [],
 }
 
 /// A tab we asked Chromium to open. Its `targetCreated` event and the command's response can
@@ -227,6 +265,9 @@ const TOKEN_SIGNALS: u64 = 3
 const FIRST_CLIENT: u64 = 100
 const MAX_CLIENTS: u64 = 8
 const HANDSHAKE_NS: u64 = 5_000_000_000
+/// Screenshot frames: about 15 fps after input or change, backing off to 2 fps on a still page.
+const SHOT_FAST_NS: u64 = 66_000_000
+const SHOT_SLOW_NS: u64 = 500_000_000
 
 fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
 
@@ -238,42 +279,83 @@ fn run(cfg: Config) needs { std.sys.Host }
     }
     if url_denied(cfg.start_url, cfg.allow_private) is .Some(why) { fail DaemonError { why: "--url: $why" } }
     let token: str = load_or_create_token(cfg.token_file)?
-    let chrome: Chrome = Chrome.launch(LaunchOptions {
-        binary: cfg.chrome.clone(),
-        profile: cfg.profile.clone(),
-        width: cfg.width,
-        height: cfg.height,
-        no_sandbox: cfg.no_sandbox,
-        device_scale: cfg.device_scale,
-    })?
+    let caps: Capabilities = documented_capabilities(cfg.engine)
+    if cfg.frames is .Some(f) { caps.frames = f }
+    let chrome: Chrome = match cfg.engine {
+        .Chromium => Chrome.launch(LaunchOptions {
+            binary: cfg.chrome.clone(),
+            profile: cfg.profile.clone(),
+            width: cfg.width,
+            height: cfg.height,
+            no_sandbox: cfg.no_sandbox,
+            device_scale: cfg.device_scale,
+        })?,
+        .Blood => launch_blood(BloodOptions { binary: cfg.blood_browser.clone(), port: cfg.engine_port, dir: cfg.profile.clone(), extra_args: cfg.engine_args.clone() })?,
+    }
     defer chrome.child.abort()
-    log("chromium up at ${chrome.ws_url}")
+    log("${engine_name(cfg.engine)} up at ${chrome.ws_url}")
     let cdp: Cdp = Cdp.connect(chrome.ws_url)?
     cdp.trace = std.sys.Env.var("ELSEWHERED_TRACE_CDP") is .Some(_)
     defer cdp.close()
 
-    let s: Session = Session { width: cfg.width, height: cfg.height, start_url: cfg.start_url.clone(), device_scale: cfg.device_scale, download_dir: cfg.download_dir.clone(), allow_private: cfg.allow_private, allow_downloads: cfg.allow_downloads }
+    let s: Session = Session { width: cfg.width, height: cfg.height, start_url: cfg.start_url.clone(), device_scale: cfg.device_scale, download_dir: cfg.download_dir.clone(), allow_private: cfg.allow_private, allow_downloads: cfg.allow_downloads, engine: cfg.engine }
     s.input.mac = std.os.target() == .MacOs
-    let existing: str = cdp.call("Target.getTargets", "{}", false)?
+    // What the engine actually does is probed here: a refused command turns its capability off.
+    let existing: str = cdp.call("Target.getTargets", "{}", false) catch {
+        DaemonError { .. } => "{\"targetInfos\":[]}",
+        _ => ?,
+    }
     let infos: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(existing).view_of()).field("targetInfos")?
     loop {
         let .Some(info) = infos.next_elem()? else { break }
         if (info.opt_str("type")? ?? "") == "page" { s.foreign.push(info.opt_str("targetId")? ?? "") }
     }
     // New tabs, popups, and title or URL changes (including same-document navigations) arrive as
-    // Target events from here on.
-    let _ = cdp.call("Target.setDiscoverTargets", "{\"discover\":true}", false)?
-    // Every request from every page, redirects included, pauses for the destination policy.
-    let _ = cdp.call("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\",\"requestStage\":\"Request\"}]}", false)?
-    if cfg.allow_private { log("--allow-private: pages may reach this machine and its private networks") }
+    // Target events from here on. Without them the daemon tracks the tabs it opens itself.
+    if caps.target_events {
+        let _ = cdp.call("Target.setDiscoverTargets", "{\"discover\":true}", false) catch {
+            DaemonError { why } => {
+                log("engine has no target events ($why)")
+                caps.target_events = false
+                ""
+            },
+            _ => ?,
+        }
+    }
     for t in s.foreign { let _ = cdp.send("Target.closeTarget", target_params(t), false)? }
+    // Every request from every page, redirects included, pauses for the destination policy.
+    if caps.request_policy {
+        let _ = cdp.call("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\",\"requestStage\":\"Request\"}]}", false) catch {
+            DaemonError { why } => {
+                log("engine refused request interception ($why)")
+                caps.request_policy = false
+                ""
+            },
+            _ => ?,
+        }
+    }
+    if !caps.request_policy && !cfg.allow_private {
+        log("warning: only typed URLs are checked against the destination policy; use this engine with controlled test pages only")
+    }
+    if cfg.allow_private { log("--allow-private: pages may reach this machine and its private networks") }
     std.sys.Fs.make_dir_all(cfg.download_dir)?
     let dl: std.bytes.Bytes = std.bytes.Bytes.new()
     dl.push_str(if cfg.allow_downloads { "{\"behavior\":\"allowAndName\"" } else { "{\"behavior\":\"deny\"" })
     dl.push_str(",\"eventsEnabled\":true,\"downloadPath\":")
     std.json.push_str(mut dl, cfg.download_dir)
     dl.push_str("}")
-    let _ = cdp.call("Browser.setDownloadBehavior", dl.to_str()?, false)?
+    let _ = cdp.call("Browser.setDownloadBehavior", dl.to_str()?, false) catch {
+        DaemonError { why } => {
+            if cfg.allow_downloads { log("engine cannot download files ($why)") }
+            caps.downloads = false
+            ""
+        },
+        _ => ?,
+    }
+    if !caps.downloads { s.allow_downloads = false }
+    s.caps = caps.clone()
+    let limits: str = capability_limits(caps)
+    log("engine ${engine_name(cfg.engine)}${if limits == "" { "" } else { ": $limits" }}")
 
     std.sys.Fs.make_dir_all(std.path.parent(cfg.db_file) ?? ".")?
     let db: bsqlite.Database = open_store(cfg.db_file)?
@@ -356,7 +438,8 @@ fn step(
     mut db: bsqlite.Database,
 ) -> u8 needs { std.sys.Host }
     fails { DaemonError, std.sys.IoError, http.WsError, std.os.Errno, std.Malformed, std.json.Bad } {
-    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(250_000_000))?
+    let wait: u64 = if s.caps.frames == .Screenshot && s.streaming { 20_000_000 } else { 250_000_000 }
+    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait))?
     let stop: bool = false
     let msgs: Vec<str> = []
     for e in events {
@@ -430,9 +513,19 @@ fn step(
             proto.encode_server(msg, mut clients[i].out)
             if w.changed {
                 log("link busy ${w.busy_permille / 10}% at ${w.kbit_s} kbit/s, ${w.fps} fps: quality now ${w.quality}")
-                if s.streaming { restart_screencast(mut cdp, s, adapt.quality)? }
+                if s.streaming { restart_screencast(mut cdp, mut s, adapt.quality)? }
             }
             flush(mut clients[i], mut cdp, mut adapt)?
+        }
+    }
+    for id in move std.mem.take(mut s.closing) {
+        if tab_by_id(s.tabs, id) is .Some(t) { remove_tab(mut cdp, mut s, mut adapt, mut clients, t)? }
+    }
+    if s.caps.frames == .Screenshot && s.streaming && s.shot_id == 0 && cdp.session != "" && now - s.shot_at >= s.shot_interval {
+        // Only once the last frame has left: a slow link slows capture down instead of queueing.
+        if active(clients) is .Some(i) && clients[i].out_at == clients[i].out.len() {
+            s.shot_at = now
+            s.shot_id = cdp.send("Page.captureScreenshot", "{\"format\":\"jpeg\",\"quality\":${adapt.quality}}", true)?
         }
     }
     if s.select != 0 {
@@ -443,7 +536,7 @@ fn step(
     if s.restart {
         s.restart = false
         if active(clients) is .Some(_) && cdp.session != "" {
-            restart_screencast(mut cdp, s, adapt.quality)?
+            restart_screencast(mut cdp, mut s, adapt.quality)?
             s.streaming = true
         }
     }
@@ -484,7 +577,7 @@ fn step(
         }
     }
     if had_active && active(clients) is .None && s.streaming {
-        let _ = cdp.send("Page.stopScreencast", "{}", true)?
+        if s.caps.frames == .Screencast { let _ = cdp.send("Page.stopScreencast", "{}", true)? }
         s.streaming = false
         s.pending_input_ns = 0
         s.input.buttons = 0
@@ -530,6 +623,7 @@ fn promote(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clie
     }
     proto.encode_server(proto.ServerMsg.Welcome { version: proto.VERSION, width: s.width.to_u32(), height: s.height.to_u32(), scale: s.scale.to_u8(), url }, mut clients[i].out)
     if title != "" { proto.encode_server(proto.ServerMsg.Title(title), mut clients[i].out) }
+    proto.encode_server(proto.ServerMsg.Engine { name: engine_name(s.engine), experimental: s.caps.experimental, limits: capability_limits(s.caps) }, mut clients[i].out)
     proto.encode_server(tabs_msg(s.tabs, s.active), mut clients[i].out)
     s.bookmark_check = true
     // A new client hears of every download; one being sent to the old client waits for a new EXPORT.
@@ -543,15 +637,21 @@ fn promote(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clie
     s.input.buttons = 0
     adapt.reset(std.sys.Clock.now())
     if cdp.session != "" {
-        restart_screencast(mut cdp, s, adapt.quality)?
+        restart_screencast(mut cdp, mut s, adapt.quality)?
         s.streaming = true
     }
     flush(mut clients[i], mut cdp, mut adapt)?
 }
 
-fn restart_screencast(mut cdp: Cdp, s: Session, quality: u64)
+fn restart_screencast(mut cdp: Cdp, mut s: Session, quality: u64)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    if s.caps.frames == .Screenshot {
+        // The next capture is sent whatever it shows.
+        s.last_shot = []
+        s.shot_interval = SHOT_FAST_NS
+        return
+    }
     if s.streaming { let _ = cdp.send("Page.stopScreencast", "{}", true)? }
     let _ = cdp.send("Page.startScreencast", screencast_params(quality, s.width, s.height, s.scale), true)?
 }
@@ -671,6 +771,8 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, 
         proto.ClientMsg.TabClose(id) => {
             if tab_by_id(s.tabs, id.to_u64()) is .Some(t) {
                 let _ = cdp.send("Target.closeTarget", target_params(s.tabs[t].target_id), false)?
+                // No targetDestroyed will come: forget it now.
+                if !s.caps.target_events { s.closing.push(id.to_u64()) }
             }
             .None
         },
@@ -734,6 +836,7 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, 
     if cdp.session == "" { return }
     if call is .Some(cc) {
         if cc.is_input && s.pending_input_ns == 0 { s.pending_input_ns = std.sys.Clock.now() }
+        s.shot_interval = SHOT_FAST_NS
         let _ = cdp.send(cc.method, cc.params, true)?
     }
 }
@@ -838,7 +941,7 @@ fn activate(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Cli
             for a in c.acks { let _ = cdp.send("Page.screencastFrameAck", "{\"sessionId\":${a.sid}}", true)? }
             c.acks.clear()
         }
-        if s.streaming { let _ = cdp.send("Page.stopScreencast", "{}", true)? }
+        if s.streaming && s.caps.frames == .Screencast { let _ = cdp.send("Page.stopScreencast", "{}", true)? }
     }
     s.streaming = false
     s.active = id
@@ -856,7 +959,7 @@ fn activate(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Cli
     proto.encode_server(proto.ServerMsg.Url(s.tabs[t].url.clone()), mut clients[i].out)
     proto.encode_server(proto.ServerMsg.Title(s.tabs[t].title.clone()), mut clients[i].out)
     proto.encode_server(tabs_msg(s.tabs, s.active), mut clients[i].out)
-    restart_screencast(mut cdp, s, adapt.quality)?
+    restart_screencast(mut cdp, mut s, adapt.quality)?
     s.streaming = true
     flush(mut clients[i], mut cdp, mut adapt)?
 }
@@ -925,6 +1028,34 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
         let id: u64 = cur.opt_u64("id")? ?? 0
         if cur.opt_field("error")? is .Some(e) {
             log("cdp error: ${e.opt_str("message")? ?? "?"}")
+            if id == s.shot_id { s.shot_id = 0 }
+            return
+        }
+        if id != 0 && id == s.shot_id {
+            s.shot_id = 0
+            let .Some(i) = target else { return }
+            let data: str = cur.field("result")?.opt_str("data")? ?? ""
+            let jpeg: Vec<u8> = std.enc.base64_decode_vec(data, .Standard)?
+            // A still page costs nothing on the link: an unchanged capture is not sent, and
+            // captures slow down until something changes.
+            if jpeg.is_empty() || jpeg == s.last_shot {
+                s.shot_interval = std.num.min(s.shot_interval * 2, SHOT_SLOW_NS)
+                return
+            }
+            s.shot_interval = SHOT_FAST_NS
+            let now: u64 = std.sys.Clock.now()
+            let input_ns: u64 = if s.pending_input_ns > 0 { now - s.pending_input_ns } else { 0 }
+            s.pending_input_ns = 0
+            proto.encode_frame(proto.FrameHeader {
+                t_ns: now,
+                input_ns,
+                width: (s.width * s.scale).to_u32(),
+                height: (s.height * s.scale).to_u32(),
+            }, jpeg.view_of(), mut clients[i].out)
+            adapt.frame(jpeg.len())
+            s.frames += 1
+            s.last_shot = jpeg
+            flush(mut clients[i], mut cdp, mut adapt)?
             return
         }
         if create_by_cmd(s.creates, id) is .Some(k) {
@@ -933,6 +1064,11 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
                 // targetCreated came first; the attach answer cannot have, since it was sent after.
                 s.tabs[t].select = s.creates[k].select
                 s.creates = without_create(s.creates, k)
+            } else if !s.caps.target_events {
+                // No targetCreated will come: the answer is all there is.
+                let select: bool = s.creates[k].select
+                s.creates = without_create(s.creates, k)
+                adopt_target(mut cdp, mut s, tid, "", "", select)?
             } else {
                 s.creates[k].target_id = tid
             }
@@ -1088,8 +1224,6 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             if (info.opt_str("type")? ?? "") != "page" { return }
             let tid: str = info.opt_str("targetId")? ?? ""
             if tab_by_target(s.tabs, tid) is .Some(_) || s.foreign.contains(tid) { return }
-            let id: u64 = s.next_tab
-            s.next_tab += 1
             // Ours if a createTarget answer already named it; otherwise ours with the answer still
             // to come (it fixes `select` then), or a popup, which is shown.
             let select: bool = match create_by_target(s.creates, tid) {
@@ -1100,8 +1234,7 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
                 },
                 .None => true,
             }
-            let attach_id: u64 = cdp.send("Target.attachToTarget", "{\"targetId\":\"$tid\",\"flatten\":true}", false)?
-            s.tabs.push(Tab { id, target_id: tid, attach_id, url: info.opt_str("url")? ?? "", title: info.opt_str("title")? ?? "", select })
+            adopt_target(mut cdp, mut s, tid, info.opt_str("url")? ?? "", info.opt_str("title")? ?? "", select)?
         },
         "Target.targetInfoChanged" => {
             let info: std.json.Cursor = params.field("targetInfo")?
@@ -1124,6 +1257,16 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
         },
         _ => {},
     }
+}
+
+/// Starts tracking a page target as a tab and attaches to it; the attach answer finishes the job.
+fn adopt_target(mut cdp: Cdp, mut s: Session, tid: str, url: str, title: str, select: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    let id: u64 = s.next_tab
+    s.next_tab += 1
+    let attach_id: u64 = cdp.send("Target.attachToTarget", "{\"targetId\":\"$tid\",\"flatten\":true}", false)?
+    s.tabs.push(Tab { id, target_id: tid.clone(), attach_id, url: url.clone(), title: title.clone(), select })
 }
 
 fn create_by_cmd(creates: Vec<Create>, cmd: u64) -> Option<u64> {

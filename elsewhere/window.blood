@@ -147,6 +147,8 @@ pub struct WinState {
     pub bookmark_asked: bool = false,
     /// The newest download kept on the server, which Shift+Cmd+S saves here (0 = none).
     pub last_ready: u32 = 0,
+    /// The daemon's engine, as the status line names it ("" until ENGINE arrives).
+    pub engine: str = "",
     pub download_dir: str = "",
 }
 
@@ -463,7 +465,8 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
     if now - st.window_start >= 1_000_000_000 {
         let per: u64 = if st.window_frames > 0 { st.window_frames } else { 1 }
         let timing: str = "${st.window_frames} fps  ${st.link}  decode ${ms(st.t_decode / per)} ms  upload ${ms(st.t_upload / per)} ms  draw ${ms(st.t_draw / per)} ms"
-        st.app.status = if now < st.notice_until { st.notice.clone() } else if st.app.title != "" { "${st.app.title}  ·  $timing" } else { timing.clone() }
+        let lead: str = if st.engine == "" { "" } else { "${st.engine}  ·  " }
+        st.app.status = if now < st.notice_until { st.notice.clone() } else if st.app.title != "" { "$lead${st.app.title}  ·  $timing" } else { "$lead$timing" }
         if st.trace { std.sys.Stdio.eprintln("elsewhere: $timing  redraws ${st.window_draws}  wants ${st.window_wants}") }
         st.window_draws = 0
         st.window_wants = 0
@@ -499,6 +502,11 @@ fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bo
         },
         proto.ServerMsg.Error(e) => {
             set_notice(mut st, "error: $e", 5_000_000_000)
+            true
+        },
+        proto.ServerMsg.Engine { name, experimental, limits } => {
+            st.engine = if experimental { "$name (experimental)" } else { name.clone() }
+            if limits != "" { set_notice(mut st, "engine $name: $limits", 8_000_000_000) }
             true
         },
         proto.ServerMsg.Clipboard(t) => {
