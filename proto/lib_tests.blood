@@ -47,6 +47,7 @@ test "round-trips server messages, including a frame" {
         ServerMsg.Pong(42),
         ServerMsg.Clipboard("copied text"),
         ServerMsg.Stats { quality: 55, kbit_s: 18000, fps: 30 },
+        ServerMsg.Bye("replaced by a newer client"),
     ]
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for m in sent { encode_server(m, mut out) }

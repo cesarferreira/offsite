@@ -393,6 +393,10 @@ fn promote(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clie
         if j != i && clients[j].authed && !clients[j].dead {
             clients[j].dead = true
             clients[j].why = "replaced by a newer client"
+            // Tell it why, so it exits instead of reconnecting and taking over back. Best effort:
+            // its queue may hold part of a frame; whatever the socket takes now is sent before close.
+            proto.encode_server(proto.ServerMsg.Bye("another client took over"), mut clients[j].out)
+            let _ = std.sys.Net.send_from(clients[j].fd, clients[j].out, clients[j].out_at) ?? 0
             // Its unacked frames are acked when it is swept; none of them reach anyone now.
         }
     }

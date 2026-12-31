@@ -31,6 +31,7 @@ pub const ERROR: u8 = 69
 pub const PONG: u8 = 70
 pub const CLIPBOARD: u8 = 71
 pub const STATS: u8 = 72
+pub const BYE: u8 = 73
 
 // Messages above this are refused, so a corrupt length cannot make a peer allocate gigabytes.
 pub const MAX_MESSAGE: u64 = 32 * 1024 * 1024
@@ -82,6 +83,8 @@ pub enum ServerMsg {
     Clipboard(str),
     /// What the daemon's adaptive encoder is doing: JPEG quality and measured throughput.
     Stats { quality: u8, kbit_s: u32, fps: u16 },
+    /// The daemon is closing this connection on purpose (a newer client took over); do not reconnect.
+    Bye(str),
     Unknown(u8),
 }
 
@@ -233,6 +236,7 @@ pub fn encode_server(m: ServerMsg, mut out: std.bytes.Bytes) {
             finish(mut out, at)
         },
         ServerMsg.Clipboard(t) => text_msg(mut out, CLIPBOARD, t),
+        ServerMsg.Bye(t) => text_msg(mut out, BYE, t),
         ServerMsg.Stats { quality, kbit_s, fps } => {
             let at: u64 = begin(mut out, STATS)
             out.push_byte(quality)
@@ -365,6 +369,7 @@ pub fn decode_server(m: Message) -> ServerMsg fails { Malformed } {
                 ERROR => ServerMsg.Error(r.str()?),
                 PONG => ServerMsg.Pong(r.u64()?),
                 CLIPBOARD => ServerMsg.Clipboard(r.str()?),
+                BYE => ServerMsg.Bye(r.str()?),
                 STATS => ServerMsg.Stats { quality: r.u8()?, kbit_s: r.u32()?, fps: r.u16()? },
                 k => ServerMsg.Unknown(k),
             }

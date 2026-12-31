@@ -53,13 +53,56 @@ pub struct WindowConfig {
     pub screenshot_after_frames: u64 = 120,
 }
 
-/// Opens the client window and runs until it is closed. Returns the exit status.
+/// Everything the window keeps across connections.
+pub struct WinState {
+    pub app: Viewer,
+    pub mapper: Mapper = Mapper { top: TOOLBAR_H },
+    pub scale: u8 = 1,
+    /// The viewport (points, below the toolbar) the daemon was last told about.
+    pub view_w: u32 = 1280,
+    pub view_h: u32 = 800,
+    /// A resize waiting for the window to settle: its size and when it last changed (0 = none).
+    pub resize_w: u32 = 0,
+    pub resize_h: u32 = 0,
+    pub resize_at: u64 = 0,
+    /// The daemon's view of the link, from STATS.
+    pub link: str = "",
+    /// A message shown in place of the timing line until `notice_until`.
+    pub notice: str = "",
+    pub notice_until: u64 = 0,
+    pub frames: u64 = 0,
+    /// fps and where client time goes, over the current one-second window (ns).
+    pub window_start: u64 = 0,
+    pub window_frames: u64 = 0,
+    pub t_decode: u64 = 0,
+    pub t_upload: u64 = 0,
+    pub t_draw: u64 = 0,
+    pub trace: bool = false,
+    pub ev: Vec<ui.engine.HostEvent> = [],
+    pub outgoing: Vec<proto.ClientMsg> = [],
+    /// Why the last connection ended on purpose (BYE).
+    pub bye: str = "",
+}
+
+/// How one connection ended.
+pub enum Outcome {
+    /// The window was closed (or the screenshot taken).
+    Quit,
+    /// The connection could not be made or dropped; worth retrying.
+    Lost(str),
+    /// The daemon refused us or another client took over; retrying would not help.
+    Ended(str),
+}
+
+const RECONNECT_MIN_NS: u64 = 500_000_000
+const RECONNECT_MAX_NS: u64 = 5_000_000_000
+
+/// Opens the client window and runs until it is closed, reconnecting when the link drops.
+/// Returns the exit status.
 pub fn run_window(cfg: WindowConfig) -> u8
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, ui.WindowHost }
-    fails { std.sys.IoError, proto.TooLarge, LinkError } {
+    fails { LinkError } {
     let token: str = load_token(cfg.token_file)?
-    let (l, welcome) = Link.connect(cfg.addr, token)?
-    defer l.close()
     let width: f32 = 1280.0
     let height: f32 = 800.0
     // --screenshot renders offscreen, so the whole client pipeline is checkable without a display.
@@ -67,170 +110,246 @@ pub fn run_window(cfg: WindowConfig) -> u8
     let sh: ui.Window = ui.Window.open(width, height + TOOLBAR_H, "Elsewhere", .Dark, mode)
     if !sh.is_open() { return 2 }
     defer sh.close()
+    let w: ui.Scene<Msg> = ui.Scene.new<Msg>(width, height + TOOLBAR_H)
+    let st: WinState = WinState {
+        app: Viewer { frame: ui.ImageId.none(), fw: width, fh: height, url: "", title: "", editing: false, draft: "", status: "connecting to ${cfg.addr}" },
+        view_w: width.to_u32(),
+        view_h: height.to_u32(),
+        window_start: std.sys.Clock.now(),
+        trace: std.sys.Env.var("ELSEWHERE_TRACE_EVENTS") is .Some(_),
+    }
     // Retina displays get frames at their full pixel density.
-    let scale: u8 = if cfg.screenshot != "" { 1 } else {
+    st.scale = if cfg.screenshot != "" { 1 } else {
         let d: f32 = (sh.display_at_pointer() ?? ui.DisplayMetrics.zero()).scale
         if d >= 1.5 { 2 } else { 1 }
     }
-    let w: ui.Scene<Msg> = ui.Scene.new<Msg>(width, height + TOOLBAR_H)
-    let app: Viewer = Viewer { frame: ui.ImageId.none(), fw: width, fh: height, url: welcome.url.clone(), title: "", editing: false, draft: "", status: "connected" }
-    l.send(proto.ClientMsg.Viewport { width: width.to_u32(), height: height.to_u32(), scale })?
-    let ev: Vec<ui.engine.HostEvent> = Vec.with_capacity(64)
-    for _ in 0u64..64 { ev.push(ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }) }
-    let mapper: Mapper = Mapper { top: TOOLBAR_H }
-    let trace: bool = std.sys.Env.var("ELSEWHERE_TRACE_EVENTS") is .Some(_)
-    let outgoing: Vec<proto.ClientMsg> = []
-    let frames: u64 = 0
-    let shot_taken: bool = false
-    // A resize waiting for the window to settle: its size and when it last changed (0 = none).
-    let resize_w: u32 = 0
-    let resize_h: u32 = 0
-    let resize_at: u64 = 0
-    // The viewport width in points the daemon was last told about.
-    let view_w: u32 = width.to_u32()
-    // The daemon's view of the link, from STATS.
-    let link: str = ""
-    // A message shown in place of the timing line until `notice_until`.
-    let notice: str = ""
-    let notice_until: u64 = 0
-    // fps over the last second, for the status line.
-    let window_start: u64 = std.sys.Clock.now()
-    let window_frames: u64 = 0
-    // Where client time goes, summed over the same one-second window (ns).
-    let t_decode: u64 = 0
-    let t_upload: u64 = 0
-    let t_draw: u64 = 0
+    for _ in 0u64..64 { st.ev.push(ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }) }
+    let backoff: u64 = RECONNECT_MIN_NS
     loop {
-        if !sh.is_open() { break }
-        let dirty: bool = false
-        // 1. Host input -> daemon.
-        let n: u64 = sh.poll(1, mut ev.items.slice_mut(0, 64))
-        let quit: bool = false
-        outgoing.clear()
-        for i in 0..n {
-            let e: ui.engine.HostEvent = ev[i]
-            if trace { std.sys.Stdio.eprintln("elsewhere: event kind=${e.kind} mods=${e.mods} a=${e.a} b=${e.b}") }
-            if e.kind == ui.engine.EV_QUIT { quit = true }
-            if e.kind == EV_RESIZE {
-                resize_w = (e.a / 16).cast_unsigned()
-                resize_h = std.num.max(e.b / 16 - TOOLBAR_H.to_i32(), 1).cast_unsigned()
-                resize_at = std.sys.Clock.now()
-                continue
-            }
-            if app.editing {
-                if edit_address(mut app, e) is .Some(url) { outgoing.push(proto.ClientMsg.Nav { kind: .Go, url }) }
-                dirty = true
-                continue
-            }
-            if (e.mods & MOD_CMD) != 0 && e.kind == EV_KEY {
-                let handled: bool = match e.a {
-                    // Like selecting the whole address in a browser: typing replaces it.
-                    108 => { app.editing = true; app.draft = ""; dirty = true; true },
-                    91 => { outgoing.push(proto.ClientMsg.Nav { kind: .Back, url: "" }); true },
-                    93 => { outgoing.push(proto.ClientMsg.Nav { kind: .Forward, url: "" }); true },
-                    114 => { outgoing.push(proto.ClientMsg.Nav { kind: .Reload, url: "" }); true },
-                    99 => { outgoing.push(proto.ClientMsg.Copy); true },
-                    118 => {
-                        let clip: str = sh.clipboard_read() ?? ""
-                        if clip != "" { outgoing.push(proto.ClientMsg.Text(clip)) }
-                        true
-                    },
-                    // Cut: grab the selection first, then let the page delete it.
-                    120 => { outgoing.push(proto.ClientMsg.Copy); false },
-                    _ => false,
-                }
-                if handled { continue }
-            }
-            mapper.event(e.kind, e.mods, e.a, e.b, e.t_ns, mut outgoing)
-        }
-        mapper.flush_pending(mut outgoing)
-        if resize_at > 0 && std.sys.Clock.now() - resize_at >= RESIZE_SETTLE_NS {
-            outgoing.push(proto.ClientMsg.Viewport { width: resize_w, height: resize_h, scale })
-            view_w = resize_w
-            w.input(mut app, ui.Input.Resize { width: resize_w.to_f32(), height: resize_h.to_f32() + TOOLBAR_H })
-            resize_at = 0
-            dirty = true
-        }
-        for m in move std.mem.take(mut outgoing) { l.send(m)? }
-        if quit { break }
-        // 2. Daemon -> screen. Only the newest frame is worth decoding.
-        let latest: Vec<u8> = []
-        loop {
-            let .Some(m) = l.next(0)? else { break }
-            match m {
-                proto.ServerMsg.Frame(_, jpeg) => latest = jpeg,
-                proto.ServerMsg.Url(u) => { app.url = u; dirty = true },
-                proto.ServerMsg.Title(t) => {
-                    std.sys.Stdio.eprintln("elsewhere: title $t")
-                    app.title = t
-                    dirty = true
-                },
-                proto.ServerMsg.Error(e) => {
-                    notice = "error: $e"
-                    notice_until = std.sys.Clock.now() + 5_000_000_000
-                    app.status = notice.clone()
-                    dirty = true
-                },
-                proto.ServerMsg.Clipboard(t) => {
-                    let ok: bool = sh.clipboard_write(t)
-                    notice = if ok { "copied ${t.len()} bytes" } else { "could not write the clipboard" }
-                    notice_until = std.sys.Clock.now() + 2_000_000_000
-                    app.status = notice.clone()
-                    dirty = true
-                },
-                proto.ServerMsg.Stats { quality, kbit_s, .. } => link = "q$quality ${kbit_s / 1000} Mbit/s",
-                _ => {},
-            }
-        }
-        if !latest.is_empty() {
-            let t0: u64 = std.sys.Clock.now()
-            let decoded: Option<image.Image> = try { .Some(image.jpeg_decode(latest.view_of(), image.Caps.default(), 8)?) } catch {
-                e => {
-                    app.status = "bad frame: ${std.text.show(e)}"
-                    .None
-                },
-            }
-            let t1: u64 = std.sys.Clock.now()
-            t_decode += t1 - t0
-            if decoded is .Some(img) {
-                app.frame = sh.replace_image(app.frame, img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
-                t_upload += std.sys.Clock.now() - t1
-                // Frames come in device pixels (2x for Retina, 1x when the daemon renders at 1x);
-                // draw them at the viewport's point size either way.
-                let vw: f32 = if view_w > 0 { view_w.to_f32() } else { img.w.to_f32() / scale.to_f32() }
-                app.fw = vw
-                app.fh = img.h.to_f32() * vw / img.w.to_f32()
-                frames += 1
-                window_frames += 1
-                dirty = true
-            }
-        }
-        let now: u64 = std.sys.Clock.now()
-        if now - window_start >= 1_000_000_000 {
-            let per: u64 = if window_frames > 0 { window_frames } else { 1 }
-            let timing: str = "${window_frames} fps  $link  decode ${ms(t_decode / per)} ms  upload ${ms(t_upload / per)} ms  draw ${ms(t_draw / per)} ms"
-            app.status = if now < notice_until { notice.clone() } else if app.title != "" { "${app.title}  ·  $timing" } else { timing.clone() }
-            std.sys.Stdio.eprintln("elsewhere: $timing")
-            t_decode = 0
-            t_upload = 0
-            t_draw = 0
-            window_start = now
-            window_frames = 0
-            dirty = true
-        }
-        // 3. Draw.
-        if dirty { w.invalidate() }
-        let td: u64 = std.sys.Clock.now()
-        let kind: ui.engine.FrameKind = w.step_host(app, mut sh)
-        let _ = sh.present(mut w, kind, w.wants_frame())
-        if dirty { t_draw += std.sys.Clock.now() - td }
-        if cfg.screenshot != "" && !shot_taken && frames >= cfg.screenshot_after_frames {
-            let _ = sh.screenshot(cfg.screenshot)
-            shot_taken = true
-            break
+        let connected_at: u64 = std.sys.Clock.now()
+        match serve(mut st, mut sh, mut w, cfg, token) {
+            Outcome.Quit => return 0,
+            Outcome.Ended(why) => {
+                std.sys.Stdio.eprintln("elsewhere: $why")
+                return 1
+            },
+            Outcome.Lost(why) => {
+                // Headless runs are tests: fail rather than wait.
+                if cfg.screenshot != "" { fail LinkError { why } }
+                // A connection that lasted a while starts the backoff over.
+                if std.sys.Clock.now() - connected_at > 3_000_000_000 { backoff = RECONNECT_MIN_NS }
+                std.sys.Stdio.eprintln("elsewhere: $why; reconnecting in ${backoff / 1_000_000} ms")
+                st.app.status = "$why; reconnecting..."
+                if idle(mut st, mut sh, mut w, std.sys.Clock.now() + backoff) { return 0 }
+                backoff = std.num.min(backoff * 2, RECONNECT_MAX_NS)
+            },
         }
     }
+}
+
+/// Keeps the window alive (drawing, tracking resizes) until `until` with no connection.
+/// Returns true when the window was closed meanwhile.
+fn idle(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, until: u64) -> bool needs { std.sys.Clock, ui.WindowHost } {
+    w.invalidate()
+    loop {
+        if !sh.is_open() { return true }
+        if std.sys.Clock.now() >= until { return false }
+        let n: u64 = sh.poll(16, mut st.ev.items.slice_mut(0, 64))
+        for i in 0..n {
+            let e: ui.engine.HostEvent = st.ev[i]
+            if e.kind == ui.engine.EV_QUIT { return true }
+            if e.kind == EV_RESIZE { note_resize(mut st, e) }
+        }
+        let kind: ui.engine.FrameKind = w.step_host(st.app, mut sh)
+        let _ = sh.present(mut w, kind, w.wants_frame())
+    }
+}
+
+fn note_resize(mut st: WinState, e: ui.engine.HostEvent) needs { std.sys.Clock } {
+    st.resize_w = (e.a / 16).cast_unsigned()
+    st.resize_h = std.num.max(e.b / 16 - TOOLBAR_H.to_i32(), 1).cast_unsigned()
+    st.resize_at = std.sys.Clock.now()
+}
+
+/// One connection: connect, stream until it ends, say how.
+fn serve(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowConfig, token: str) -> Outcome
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    let (l, welcome) = Link.connect(cfg.addr, token) catch {
+        LinkError { why, fatal } => return if fatal { Outcome.Ended(why) } else { Outcome.Lost(why) },
+    }
+    defer l.close()
+    std.sys.Stdio.eprintln("elsewhere: connected to ${cfg.addr}")
+    st.app.url = welcome.url
+    st.app.status = "connected"
+    st.bye = ""
+    // Tell the daemon our viewport straight away: the current size, or the one a resize while
+    // offline left pending (a settle time of 1 ns ago has long passed).
+    if st.resize_at == 0 {
+        st.resize_w = st.view_w
+        st.resize_h = st.view_h
+    }
+    st.resize_at = 1
+    loop {
+        let r: u8 = try { tick(mut st, mut sh, mut w, mut l, cfg)? } catch {
+            LinkError { why, .. } => return Outcome.Lost(why),
+            std.sys.IoError { kind, .. } => return Outcome.Lost("connection error: ${std.text.show(kind)}"),
+            proto.TooLarge { len } => return Outcome.Lost("daemon sent an oversized message ($len bytes)"),
+        }
+        if r == 1 { return Outcome.Quit }
+        if r == 2 { return Outcome.Ended(st.bye.clone()) }
+    }
+}
+
+/// One turn of the window loop: 0 to continue, 1 when the window closed (or the screenshot is
+/// taken), 2 when the daemon said BYE.
+fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, cfg: WindowConfig) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, ui.WindowHost }
+    fails { std.sys.IoError, proto.TooLarge, LinkError } {
+    if !sh.is_open() { return 1 }
+    let dirty: bool = false
+    // 1. Host input -> daemon.
+    let n: u64 = sh.poll(1, mut st.ev.items.slice_mut(0, 64))
+    let quit: bool = false
+    st.outgoing.clear()
+    for i in 0..n {
+        let e: ui.engine.HostEvent = st.ev[i]
+        if st.trace { std.sys.Stdio.eprintln("elsewhere: event kind=${e.kind} mods=${e.mods} a=${e.a} b=${e.b}") }
+        if e.kind == ui.engine.EV_QUIT { quit = true }
+        if e.kind == EV_RESIZE {
+            note_resize(mut st, e)
+            continue
+        }
+        if st.app.editing {
+            if edit_address(mut st.app, e) is .Some(url) { st.outgoing.push(proto.ClientMsg.Nav { kind: .Go, url }) }
+            dirty = true
+            continue
+        }
+        if (e.mods & MOD_CMD) != 0 && e.kind == EV_KEY {
+            let handled: bool = match e.a {
+                // Like selecting the whole address in a browser: typing replaces it.
+                108 => { st.app.editing = true; st.app.draft = ""; dirty = true; true },
+                91 => { st.outgoing.push(proto.ClientMsg.Nav { kind: .Back, url: "" }); true },
+                93 => { st.outgoing.push(proto.ClientMsg.Nav { kind: .Forward, url: "" }); true },
+                114 => { st.outgoing.push(proto.ClientMsg.Nav { kind: .Reload, url: "" }); true },
+                99 => { st.outgoing.push(proto.ClientMsg.Copy); true },
+                118 => {
+                    let clip: str = sh.clipboard_read() ?? ""
+                    if clip != "" { st.outgoing.push(proto.ClientMsg.Text(clip)) }
+                    true
+                },
+                // Cut: grab the selection first, then let the page delete it.
+                120 => { st.outgoing.push(proto.ClientMsg.Copy); false },
+                _ => false,
+            }
+            if handled { continue }
+        }
+        st.mapper.event(e.kind, e.mods, e.a, e.b, e.t_ns, mut st.outgoing)
+    }
+    st.mapper.flush_pending(mut st.outgoing)
+    if st.resize_at > 0 && std.sys.Clock.now() - st.resize_at >= RESIZE_SETTLE_NS {
+        st.outgoing.push(proto.ClientMsg.Viewport { width: st.resize_w, height: st.resize_h, scale: st.scale })
+        st.view_w = st.resize_w
+        st.view_h = st.resize_h
+        w.input(mut st.app, ui.Input.Resize { width: st.resize_w.to_f32(), height: st.resize_h.to_f32() + TOOLBAR_H })
+        st.resize_at = 0
+        dirty = true
+    }
+    for m in move std.mem.take(mut st.outgoing) { l.send(m)? }
+    if quit { return 1 }
+    // 2. Daemon -> screen. Only the newest frame is worth decoding.
+    let latest: Vec<u8> = []
+    loop {
+        let .Some(m) = l.next(0)? else { break }
+        match m {
+            proto.ServerMsg.Frame(_, jpeg) => latest = jpeg,
+            proto.ServerMsg.Bye(why) => {
+                st.bye = "elsewhered closed this window's connection: $why"
+                return 2
+            },
+            other => if on_server(mut st, mut sh, move other) { dirty = true },
+        }
+    }
+    if !latest.is_empty() && show_frame(mut st, mut sh, latest) { dirty = true }
+    let now: u64 = std.sys.Clock.now()
+    if now - st.window_start >= 1_000_000_000 {
+        let per: u64 = if st.window_frames > 0 { st.window_frames } else { 1 }
+        let timing: str = "${st.window_frames} fps  ${st.link}  decode ${ms(st.t_decode / per)} ms  upload ${ms(st.t_upload / per)} ms  draw ${ms(st.t_draw / per)} ms"
+        st.app.status = if now < st.notice_until { st.notice.clone() } else if st.app.title != "" { "${st.app.title}  ·  $timing" } else { timing.clone() }
+        std.sys.Stdio.eprintln("elsewhere: $timing")
+        st.t_decode = 0
+        st.t_upload = 0
+        st.t_draw = 0
+        st.window_start = now
+        st.window_frames = 0
+        dirty = true
+    }
+    // 3. Draw.
+    if dirty { w.invalidate() }
+    let td: u64 = std.sys.Clock.now()
+    let kind: ui.engine.FrameKind = w.step_host(st.app, mut sh)
+    let _ = sh.present(mut w, kind, w.wants_frame())
+    if dirty { st.t_draw += std.sys.Clock.now() - td }
+    if cfg.screenshot != "" && st.frames >= cfg.screenshot_after_frames {
+        let _ = sh.screenshot(cfg.screenshot)
+        return 1
+    }
     0
+}
+
+/// Applies one non-frame daemon message. Returns true when the window needs redrawing.
+fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bool needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    match m {
+        proto.ServerMsg.Url(u) => { st.app.url = u; true },
+        proto.ServerMsg.Title(t) => {
+            std.sys.Stdio.eprintln("elsewhere: title $t")
+            st.app.title = t
+            true
+        },
+        proto.ServerMsg.Error(e) => {
+            set_notice(mut st, "error: $e", 5_000_000_000)
+            true
+        },
+        proto.ServerMsg.Clipboard(t) => {
+            let ok: bool = sh.clipboard_write(t)
+            set_notice(mut st, if ok { "copied ${t.len()} bytes" } else { "could not write the clipboard" }, 2_000_000_000)
+            true
+        },
+        proto.ServerMsg.Stats { quality, kbit_s, .. } => {
+            st.link = "q$quality ${kbit_s / 1000} Mbit/s"
+            false
+        },
+        _ => false,
+    }
+}
+
+fn set_notice(mut st: WinState, text: str, for_ns: u64) needs { std.sys.Clock } {
+    st.notice = text.clone()
+    st.notice_until = std.sys.Clock.now() + for_ns
+    st.app.status = text.clone()
+}
+
+/// Decodes and uploads a frame. Returns true when it is now on screen.
+fn show_frame(mut st: WinState, mut sh: ui.Window, jpeg: Vec<u8>) -> bool needs { std.sys.Clock, ui.WindowHost } {
+    let t0: u64 = std.sys.Clock.now()
+    let decoded: Option<image.Image> = try { .Some(image.jpeg_decode(jpeg.view_of(), image.Caps.default(), 8)?) } catch {
+        e => {
+            st.app.status = "bad frame: ${std.text.show(e)}"
+            .None
+        },
+    }
+    let t1: u64 = std.sys.Clock.now()
+    st.t_decode += t1 - t0
+    let .Some(img) = decoded else { return false }
+    st.app.frame = sh.replace_image(st.app.frame, img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+    st.t_upload += std.sys.Clock.now() - t1
+    // Frames come in device pixels (2x for Retina, 1x when the daemon renders at 1x); draw them
+    // at the viewport's point size either way.
+    let vw: f32 = st.view_w.to_f32()
+    st.app.fw = vw
+    st.app.fh = img.h.to_f32() * vw / img.w.to_f32()
+    st.frames += 1
+    st.window_frames += 1
+    true
 }
 
 /// Address-bar editing: printable text appends, Backspace deletes, Enter navigates, Escape

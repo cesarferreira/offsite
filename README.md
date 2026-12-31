@@ -18,7 +18,7 @@ are kept below.
 
 ```
 elsewhere (client)  --TCP: HELLO, MOUSE, KEY, NAV, VIEWPORT...-->  elsewhered  --CDP/WebSocket-->  Chromium (headless)
-                    <--WELCOME, FRAME, URL, TITLE, CLIPBOARD, STATS--       <--screencastFrame--
+                    <--WELCOME, FRAME, URL, TITLE, CLIPBOARD, STATS, BYE--     <--screencastFrame--
 ```
 
 Every message is `u32 length | u8 kind | body`, with little-endian fields and length-prefixed
@@ -32,7 +32,13 @@ acked to Chromium only once the queue has handed it to the kernel, so a slow lin
 down instead of piling up frames, and input is still read while a frame is on the wire.
 
 Chromium outlives client connections, so a reconnecting client finds the page as it left it. The
-newest authenticated client wins, so a laptop that lost its network can reconnect at once. The
+newest authenticated client wins, so a laptop that lost its network can reconnect at once; the
+client it replaces gets BYE and exits instead of fighting back.
+
+The client reconnects on its own when the connection drops or the daemon restarts. It keeps the
+window and the last frame on screen, retries after 0.5 s, doubling up to 5 s, and sends its
+viewport again once it is back. A REJECT (bad token, wrong version) or a BYE ends the client
+with exit status 1, since retrying would not help. The
 profile directory (default `~/.elsewhere/profile`) keeps cookies and logins between daemon runs.
 
 ## Build
@@ -157,7 +163,8 @@ own state):**
 | Arrow keys, Backspace, End, non-ASCII text | Arrive as key events |
 | Resize the window to 1000x700 | Page viewport became 1000x664 (window minus toolbar) |
 | Wrong token / no token / HTTP request to the port | Refused with a reason / clear error / dropped |
-| Second client connects | First is told to go; page state kept |
+| Second client connects | First gets BYE (`another client took over`), exits 1; page state kept |
+| Daemon killed and restarted under a running client | Client retries (0.5 s → 5 s), reconnects, resends viewport |
 | SIGTERM | Daemon exits, no Chromium processes left |
 
 ## Phase 0 results
@@ -245,8 +252,8 @@ instead of replacing it.
   them; key repeat therefore shows as repeated presses.
 - **Titles are polled** once a second, because headless Chromium does not report script title
   changes.
-- **No reconnect.** The client exits when the connection drops or a newer client takes over
-  (Phase 2).
+- **Connect is blocking.** Reaching a host that drops packets (rather than refusing) blocks the
+  window until the OS connect timeout.
 - **One tab.** No tabs, downloads, bookmarks or persistence beyond the Chromium profile yet.
 
 ## Toolchain notes (Blood 0.0.19 on Linux)
