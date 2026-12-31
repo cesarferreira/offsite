@@ -13,6 +13,10 @@ pub struct Config {
     pub chrome: str = "chrome-headless-shell",
     pub profile: str = "",
     pub token_file: str = "",
+    /// The state database: saved tabs, history, bookmarks.
+    pub db_file: str = "",
+    /// Start with one tab at the start page instead of the tabs open at the last shutdown.
+    pub fresh: bool = false,
     pub width: u64 = 1280,
     pub height: u64 = 800,
     pub quality: u64 = 70,
@@ -24,12 +28,13 @@ pub struct Config {
     pub no_sandbox: bool = false,
 }
 
-const USAGE: str = "usage: elsewhered [--listen HOST:PORT] [--chrome PATH] [--profile DIR] [--token-file PATH] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--no-sandbox]\n"
+const USAGE: str = "usage: elsewhered [--listen HOST:PORT] [--chrome PATH] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--no-sandbox]\n"
 
 pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
     let c: Config = Config {
         profile: std.path.join(home, ".elsewhere/profile"),
         token_file: std.path.join(home, ".elsewhere/token"),
+        db_file: std.path.join(home, ".elsewhere/elsewhere.db"),
     }
     loop (i: u64 = 0) {
         if i >= args.len() { break }
@@ -42,6 +47,10 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
             c.adapt = false
             continue(i + 1)
         }
+        if a == "--fresh" {
+            c.fresh = true
+            continue(i + 1)
+        }
         if i + 1 >= args.len() { fail DaemonError { why: "missing value for $a\n$USAGE" } }
         let v: str = args[i + 1].clone()
         match a {
@@ -49,6 +58,7 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
             "--chrome" => c.chrome = v,
             "--profile" => c.profile = v,
             "--token-file" => c.token_file = v,
+            "--db" => c.db_file = v,
             "--url" => c.start_url = normalize_url(v),
             "--quality" => {
                 c.quality = std.num.parse_u64(v) catch { _ => fail DaemonError { why: "bad --quality" } }
@@ -123,6 +133,11 @@ pub struct Session {
     /// The id of the tab being shown (0 while none is attached yet).
     pub active: u64 = 0,
     pub next_tab: u64 = 1,
+    /// `Target.createTarget` commands in flight, and whether each new tab should be shown.
+    pub creates: Vec<Create> = [],
+    /// The tab list changed since it was last saved.
+    pub tabs_dirty: bool = false,
+    pub saved_at: u64 = 0,
     /// A tab the client asked to switch to, applied at the end of the step (0 = none).
     pub select: u64 = 0,
     /// Page targets that existed before we started (Chromium's own blank page): closed, not adopted.
@@ -134,10 +149,19 @@ pub struct Session {
     /// The `Runtime.evaluate` answering the client's last COPY (0 = none).
     pub copy_id: u64 = 0,
     /// The once-a-second `Runtime.evaluate` reading URL and title (0 = none in flight).
-    pub title_id: u64 = 0,
+    /// Which tab the background title poll reads next (an index into `tabs`).
+    pub poll_next: u64 = 0,
     pub streaming: bool = false,
     /// Set when the viewport changed and the screencast must restart at the new size.
     pub restart: bool = false,
+}
+
+/// A tab we asked Chromium to open. Its `targetCreated` event and the command's response can
+/// arrive in either order; whichever comes second applies `select`.
+pub struct Create {
+    pub cmd: u64,
+    pub target_id: str = "",
+    pub select: bool,
 }
 
 /// A screencast frame waiting for the client queue to drain past `end` before it is acked.
@@ -205,7 +229,24 @@ fn run(cfg: Config) needs { std.sys.Host }
     // Target events from here on.
     let _ = cdp.call("Target.setDiscoverTargets", "{\"discover\":true}", false)?
     for t in s.foreign { let _ = cdp.send("Target.closeTarget", target_params(t), false)? }
-    open_tab(mut cdp, cfg.start_url)?
+
+    std.sys.Fs.make_dir_all(std.path.parent(cfg.db_file) ?? ".")?
+    let db: bsqlite.Database = open_store(cfg.db_file)?
+    defer bsqlite.Database.close(move db)
+    let saved: Vec<SavedTab> = if cfg.fresh { [] } else {
+        load_tabs(mut db) catch {
+            DaemonError { why } => {
+                log("$why; starting with the start page")
+                []
+            },
+        }
+    }
+    if saved.is_empty() {
+        open_tab(mut cdp, mut s, cfg.start_url, true)?
+    } else {
+        log("restoring ${saved.len()} tabs")
+        for t in saved { open_tab(mut cdp, mut s, t.url, t.active)? }
+    }
 
     let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 8 })?
     defer std.sys.Net.close_quiet(move listener)
@@ -231,7 +272,7 @@ fn run(cfg: Config) needs { std.sys.Host }
     let fatal: str = ""
     let outcome: u8 = loop {
         let r: u8 = try {
-            step(mut poller, listener, mut cdp, mut s, mut adapt, mut clients, mut next_id, mut events, sig, mut chrome, token)?
+            step(mut poller, listener, mut cdp, mut s, mut adapt, mut clients, mut next_id, mut events, sig, mut chrome, token, mut db)?
         } catch {
             DaemonError { why } => { fatal = why; 3 },
             std.sys.IoError { kind, path } => { fatal = "io error: ${std.text.show(kind)} $path"; 3 },
@@ -244,6 +285,8 @@ fn run(cfg: Config) needs { std.sys.Host }
         if r != 0 { break r }
     }
     close_all(move clients)
+    // Chromium dying takes its tabs' targets with it, but not our record of them.
+    save_now(mut db, mut s)
     if outcome == 1 {
         log("signal received, shutting down chromium")
         return
@@ -265,6 +308,7 @@ fn step(
     sig: std.sys.SignalWatcher,
     mut chrome: Chrome,
     token: str,
+    mut db: bsqlite.Database,
 ) -> u8 needs { std.sys.Host }
     fails { DaemonError, std.sys.IoError, http.WsError, std.os.Errno, std.Malformed, std.json.Bad } {
     let _ = std.sys.Poll.wait(mut poller, mut events, .Some(250_000_000))?
@@ -330,9 +374,12 @@ fn step(
         }
         if adapt.tick(now) is .Some(w) {
             // Headless Chromium reports script title changes nowhere else, so read them once a second.
-            if s.title_id == 0 && cdp.session != "" {
-                let tc: CdpCall = title_call()
-                s.title_id = cdp.send(tc.method, tc.params, true)?
+            // The shown tab every second, and one background tab in turn, so the strip's titles
+            // catch up too.
+            poll_title(mut cdp, mut s, s.active)?
+            if s.tabs.len() > 1 {
+                s.poll_next = (s.poll_next + 1) % s.tabs.len()
+                if s.tabs[s.poll_next].id != s.active { poll_title(mut cdp, mut s, s.tabs[s.poll_next].id)? }
             }
             let msg: proto.ServerMsg = proto.ServerMsg.Stats { quality: w.quality.to_u8(), kbit_s: w.kbit_s.to_u32(), fps: w.fps.to_u16() }
             proto.encode_server(msg, mut clients[i].out)
@@ -376,6 +423,7 @@ fn step(
         }
     }
     for sid in acks { let _ = cdp.send("Page.screencastFrameAck", "{\"sessionId\":$sid}", true)? }
+    if s.tabs_dirty && now - s.saved_at >= 1_000_000_000 { save_now(mut db, mut s) }
     if had_active && active(clients) is .None && s.streaming {
         let _ = cdp.send("Page.stopScreencast", "{}", true)?
         s.streaming = false
@@ -538,7 +586,8 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg)
             .None
         },
         proto.ClientMsg.TabNew(u) => {
-            open_tab(mut cdp, if u.trim() == "" { s.start_url.clone() } else { normalize_url(u) })?
+            let url: str = if u.trim() == "" { s.start_url.clone() } else { normalize_url(u) }
+            open_tab(mut cdp, mut s, url, true)?
             .None
         },
         proto.ClientMsg.TabClose(id) => {
@@ -621,15 +670,39 @@ fn target_params(target_id: str) -> str {
     "{\"targetId\":\"$target_id\"}"
 }
 
-/// Asks Chromium for a new tab. It is adopted (and shown) when its `targetCreated` arrives.
-fn open_tab(mut cdp: Cdp, url: str)
+/// Reads a tab's URL and title, unless a read is already in flight.
+fn poll_title(mut cdp: Cdp, mut s: Session, id: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    let .Some(t) = tab_by_id(s.tabs, id) else { return }
+    if s.tabs[t].session == "" || s.tabs[t].title_id != 0 { return }
+    let tc: CdpCall = title_call()
+    s.tabs[t].title_id = cdp.send_to(tc.method, tc.params, s.tabs[t].session)?
+}
+
+/// Writes the tab list to the state database. A failure is logged, not fatal: browsing goes on.
+fn save_now(mut db: bsqlite.Database, mut s: Session) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let list: Vec<SavedTab> = []
+    for t in s.tabs {
+        if t.session == "" || t.url == "" { continue }
+        list.push(SavedTab { url: t.url.clone(), title: t.title.clone(), active: t.id == s.active })
+    }
+    s.tabs_dirty = false
+    s.saved_at = std.sys.Clock.now()
+    save_tabs(mut db, list) catch { DaemonError { why } => log(why) }
+}
+
+/// Asks Chromium for a new tab. It is adopted when its `targetCreated` arrives, and shown then
+/// when `select` is set.
+fn open_tab(mut cdp: Cdp, mut s: Session, url: str, select: bool)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
     let p: std.bytes.Bytes = std.bytes.Bytes.new()
     p.push_str("{\"url\":")
     std.json.push_str(mut p, url)
     p.push_str("}")
-    let _ = cdp.send("Target.createTarget", p.to_str() ?? "{}", false)?
+    let cmd: u64 = cdp.send("Target.createTarget", p.to_str() ?? "{}", false)?
+    s.creates.push(Create { cmd, select })
 }
 
 /// Queues a message for the active client, if there is one.
@@ -655,10 +728,10 @@ fn activate(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Cli
     }
     s.streaming = false
     s.active = id
+    s.tabs_dirty = true
     cdp.session = s.tabs[t].session.clone()
     s.input.buttons = 0
     s.pending_input_ns = 0
-    s.title_id = 0
     s.copy_id = 0
     log("showing ${tab_name(s.tabs[t])}")
     // The viewport may have changed while this tab was in the background.
@@ -686,6 +759,7 @@ fn remove_tab(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<C
         if j != t { kept.push(s.tabs[j].clone()) }
     }
     s.tabs = kept
+    s.tabs_dirty = true
     if was_active {
         if s.streaming { s.streaming = false }
         cdp.session = ""
@@ -693,7 +767,10 @@ fn remove_tab(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<C
         for c in mut clients { c.acks.clear() }
         match next {
             .Some(id) => activate(mut cdp, mut s, mut adapt, mut clients, id)?,
-            .None => open_tab(mut cdp, s.start_url)?,
+            .None => {
+                let url: str = s.start_url.clone()
+                open_tab(mut cdp, mut s, url, true)?
+            },
         }
     }
     tell(mut clients, tabs_msg(s.tabs, s.active))
@@ -713,7 +790,10 @@ fn update_tab(mut s: Session, mut clients: Vec<Client>, t: u64, url: str, title:
         if shown { tell(mut clients, proto.ServerMsg.Title(title.clone())) }
         changed = true
     }
-    if changed && s.tabs[t].session != "" { tell(mut clients, tabs_msg(s.tabs, s.active)) }
+    if changed && s.tabs[t].session != "" {
+        s.tabs_dirty = true
+        tell(mut clients, tabs_msg(s.tabs, s.active))
+    }
 }
 
 fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Client>, msg: str)
@@ -728,6 +808,17 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             log("cdp error: ${e.opt_str("message")? ?? "?"}")
             return
         }
+        if create_by_cmd(s.creates, id) is .Some(k) {
+            let tid: str = cur.field("result")?.field("targetId")?.as_str()?
+            if tab_by_target(s.tabs, tid) is .Some(t) {
+                // targetCreated came first; the attach answer cannot have, since it was sent after.
+                s.tabs[t].select = s.creates[k].select
+                s.creates = without_create(s.creates, k)
+            } else {
+                s.creates[k].target_id = tid
+            }
+            return
+        }
         if tab_by_attach(s.tabs, id) is .Some(t) {
             s.tabs[t].attach_id = 0
             let session: str = cur.field("result")?.field("sessionId")?.as_str()?
@@ -735,6 +826,7 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             let _ = cdp.send_to("Page.enable", "{}", session)?
             let _ = cdp.send_to("Emulation.setDeviceMetricsOverride", metrics_params(s.width, s.height, s.device_scale), session)?
             log("opened ${tab_name(s.tabs[t])}")
+            s.tabs_dirty = true
             if s.tabs[t].select || s.active == 0 {
                 s.tabs[t].select = false
                 activate(mut cdp, mut s, mut adapt, mut clients, s.tabs[t].id)?
@@ -744,13 +836,13 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
             return
         }
-        if id != 0 && id == s.title_id {
-            s.title_id = 0
+        if tab_by_title_poll(s.tabs, id) is .Some(t) {
+            s.tabs[t].title_id = 0
             let v: str = cur.field("result")?.field("result")?.opt_str("value")? ?? ""
             let nl: u64 = v.find("\n") ?? v.len()
             let url: str = v[0..nl].clone()
             let title: str = if nl < v.len() { v[nl + 1..v.len()].clone() } else { "" }
-            if tab_by_id(s.tabs, s.active) is .Some(t) { update_tab(mut s, mut clients, t, url, title) }
+            update_tab(mut s, mut clients, t, url, title)
             return
         }
         if id != 0 && id == s.copy_id {
@@ -801,8 +893,18 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             if tab_by_target(s.tabs, tid) is .Some(_) || s.foreign.contains(tid) { return }
             let id: u64 = s.next_tab
             s.next_tab += 1
+            // Ours if a createTarget answer already named it; otherwise ours with the answer still
+            // to come (it fixes `select` then), or a popup, which is shown.
+            let select: bool = match create_by_target(s.creates, tid) {
+                .Some(k) => {
+                    let sel: bool = s.creates[k].select
+                    s.creates = without_create(s.creates, k)
+                    sel
+                },
+                .None => true,
+            }
             let attach_id: u64 = cdp.send("Target.attachToTarget", "{\"targetId\":\"$tid\",\"flatten\":true}", false)?
-            s.tabs.push(Tab { id, target_id: tid, attach_id, url: info.opt_str("url")? ?? "", title: info.opt_str("title")? ?? "" })
+            s.tabs.push(Tab { id, target_id: tid, attach_id, url: info.opt_str("url")? ?? "", title: info.opt_str("title")? ?? "", select })
         },
         "Target.targetInfoChanged" => {
             let info: std.json.Cursor = params.field("targetInfo")?
@@ -825,4 +927,27 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
         },
         _ => {},
     }
+}
+
+fn create_by_cmd(creates: Vec<Create>, cmd: u64) -> Option<u64> {
+    if cmd == 0 { return .None }
+    for k in 0..creates.len() {
+        if creates[k].cmd == cmd { return .Some(k) }
+    }
+    .None
+}
+
+fn create_by_target(creates: Vec<Create>, target_id: str) -> Option<u64> {
+    for k in 0..creates.len() {
+        if creates[k].target_id != "" && creates[k].target_id == target_id { return .Some(k) }
+    }
+    .None
+}
+
+fn without_create(creates: Vec<Create>, k: u64) -> Vec<Create> {
+    let out: Vec<Create> = []
+    for j in 0..creates.len() {
+        if j != k { out.push(creates[j].clone()) }
+    }
+    out
 }

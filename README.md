@@ -48,6 +48,12 @@ viewport again once it is back. A REJECT (bad token, wrong version) or a BYE end
 with exit status 1, since retrying would not help. The
 profile directory (default `~/.elsewhere/profile`) keeps cookies and logins between daemon runs.
 
+The open tabs (URL, title, which one is shown) are saved to a SQLite file (`--db`, default
+`~/.elsewhere/elsewhere.db`) at most once a second after a change, and at shutdown. The next
+start reopens them in order and shows the same tab. The file is written by `pkg/bsqlite` and is a
+normal SQLite 3 database, readable with `sqlite3`. Titles of background tabs are refreshed by
+polling one tab a second, since headless Chromium does not report them.
+
 ## Build
 
 You need Blood 0.0.19 and Clang 20 or newer. Clang 17 fails: Blood's IR uses intrinsics without
@@ -90,11 +96,13 @@ Daemon flags:
 | `--chrome PATH` | `chrome-headless-shell` on `PATH` | Chromium binary |
 | `--profile DIR` | `~/.elsewhere/profile` | Chromium profile (cookies, logins) |
 | `--token-file PATH` | `~/.elsewhere/token` | Shared secret; created when missing |
+| `--db PATH` | `~/.elsewhere/elsewhere.db` | State database: open tabs, history, bookmarks |
+| `--fresh` | off | Ignore the saved tabs and start with one tab at `--url` |
 | `--size WxH` | `1280x800` | Viewport until a client sends its own |
 | `--quality 1-100` | `70` | Starting and highest JPEG quality |
 | `--no-adapt` | off | Hold JPEG quality fixed (for measurements) |
 | `--device-scale 1\|2` | 2 on macOS, 1 elsewhere | Pixel density Chromium renders at |
-| `--url URL` | `about:blank` | Page to open at startup |
+| `--url URL` | `about:blank` | Start page: the first tab when none are saved, and new tabs |
 | `--no-sandbox` | off | Containers only; never on the Mac |
 
 SIGTERM or Ctrl-C shuts Chromium down with the daemon. `ELSEWHERED_TRACE_CDP=1` logs every CDP
@@ -181,6 +189,7 @@ own state):**
 | Click a tab, Ctrl+2, Ctrl+Tab, Ctrl+Shift+Tab | The right tab shown each time (checked by page colour) |
 | Ctrl+T, type a URL, Enter | Third tab opens and loads it |
 | Ctrl+W, a tab's ×, `window.close()` in the last tab | Tab closes, neighbour shown; last close reopens the start page |
+| Three tabs, second shown, daemon stopped and started | Same three tabs in order, second shown; `sqlite3` reads the file, integrity `ok` |
 | Daemon killed and restarted under a running client | Client retries (0.5 s → 5 s), reconnects, resends viewport |
 | SIGTERM | Daemon exits, no Chromium processes left |
 
@@ -271,7 +280,7 @@ instead of replacing it.
   changes.
 - **Connect is blocking.** Reaching a host that drops packets (rather than refusing) blocks the
   window until the OS connect timeout.
-- **Tabs are not saved.** Restarting the daemon starts over with one tab; no downloads or bookmarks yet.
+- **Tab history is not saved.** A restored tab reloads its URL; its back/forward list starts empty.
 
 ## Toolchain notes (Blood 0.0.19 on Linux)
 

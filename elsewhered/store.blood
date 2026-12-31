@@ -1,0 +1,75 @@
+namespace elsewhered
+
+// The daemon's own state, in one SQLite file (default `~/.elsewhere/elsewhere.db`): the open
+// tabs, so a restart brings them back, plus browsing history and bookmarks. Cookies and logins
+// stay in Chromium's profile.
+
+const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS tabs (pos INTEGER NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, active INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL, visited INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS history_url ON history (url);
+CREATE TABLE IF NOT EXISTS bookmarks (url TEXT PRIMARY KEY, title TEXT NOT NULL, added INTEGER NOT NULL);
+"""
+
+@derive(Eq, Show)
+pub struct SavedTab {
+    pub url: str,
+    pub title: str,
+    pub active: bool,
+}
+
+fn db_error(what: str, e: bsqlite.Error) -> DaemonError {
+    DaemonError { why: "$what: ${bsqlite.error_text(e)}" }
+}
+
+/// Opens (creating if needed) the state database.
+pub fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { DaemonError } {
+    let db: bsqlite.Database = bsqlite.Database.open_rw(path) catch {
+        e => fail db_error("cannot open $path", e),
+    }
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA) catch { e => fail db_error("cannot set up $path", e) }
+    db
+}
+
+fn text_at(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(v) = rows.cell(row, col) else { return "" }
+    v.as_str() ?? ""
+}
+
+fn int_at(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(v) = rows.cell(row, col) else { return 0 }
+    v.as_i64() ?? 0
+}
+
+pub fn load_tabs(mut db: bsqlite.Database) -> Vec<SavedTab> needs { std.sys.Fs } fails { DaemonError } {
+    let none: Vec<bsqlite.OwnedVal> = []
+    let rows: bsqlite.RowSet = db.query_params("SELECT url, title, active FROM tabs ORDER BY pos", none.view_of()) catch {
+        e => fail db_error("cannot read saved tabs", e),
+    }
+    let out: Vec<SavedTab> = []
+    for i in 0..rows.len() {
+        out.push(SavedTab { url: text_at(rows, i, 0), title: text_at(rows, i, 1), active: int_at(rows, i, 2) != 0 })
+    }
+    out
+}
+
+/// Replaces the saved tabs with `tabs`, in one transaction.
+pub fn save_tabs(mut db: bsqlite.Database, tabs: Vec<SavedTab>) needs { std.sys.Fs } fails { DaemonError } {
+    let _ = db.exec("BEGIN; DELETE FROM tabs;") catch { e => fail db_error("cannot save tabs", e) }
+    for i in 0..tabs.len() {
+        let p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(i.to_i64()),
+            bsqlite.OwnedVal.text(tabs[i].url),
+            bsqlite.OwnedVal.text(tabs[i].title),
+            bsqlite.OwnedVal.Int(if tabs[i].active { 1 } else { 0 }),
+        ]
+        let _ = db.exec_params("INSERT INTO tabs (pos, url, title, active) VALUES (?, ?, ?, ?)", p.view_of()) catch {
+            e => {
+                let _ = try db.exec("ROLLBACK")
+                fail db_error("cannot save tabs", e)
+            },
+        }
+    }
+    let _ = db.exec("COMMIT") catch { e => fail db_error("cannot save tabs", e) }
+}

@@ -14,6 +14,8 @@ pub struct Tab {
     pub attach_id: u64 = 0,
     pub url: str = "",
     pub title: str = "",
+    /// The `Runtime.evaluate` reading its URL and title, while in flight (0 = none).
+    pub title_id: u64 = 0,
     /// Switch to this tab once it is attached (new tabs and popups, like a browser does).
     pub select: bool = true,
 }
@@ -36,6 +38,14 @@ pub fn tab_by_attach(tabs: Vec<Tab>, attach_id: u64) -> Option<u64> {
     if attach_id == 0 { return .None }
     for i in 0..tabs.len() {
         if tabs[i].attach_id == attach_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn tab_by_title_poll(tabs: Vec<Tab>, cmd: u64) -> Option<u64> {
+    if cmd == 0 { return .None }
+    for i in 0..tabs.len() {
+        if tabs[i].title_id == cmd { return .Some(i) }
     }
     .None
 }

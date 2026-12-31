@@ -1,0 +1,36 @@
+namespace elsewhered
+
+fn write_twice(path: str) -> bool needs { std.sys.Fs } fails { DaemonError } {
+    let db: bsqlite.Database = open_store(path)?
+    defer bsqlite.Database.close(move db)
+    let empty: bool = load_tabs(mut db)?.is_empty()
+    save_tabs(mut db, [
+        SavedTab { url: "https://a.example/", title: "A — ü", active: false },
+        SavedTab { url: "https://b.example/?q='x'", title: "", active: true },
+    ])?
+    // Saving again replaces rather than appends.
+    save_tabs(mut db, [
+        SavedTab { url: "https://a.example/", title: "A — ü", active: false },
+        SavedTab { url: "https://b.example/?q='x'", title: "B", active: true },
+    ])?
+    empty
+}
+
+fn read_back(path: str) -> Vec<SavedTab> needs { std.sys.Fs } fails { DaemonError } {
+    let db: bsqlite.Database = open_store(path)?
+    defer bsqlite.Database.close(move db)
+    load_tabs(mut db)?
+}
+
+test "saves and restores tabs across reopening the database" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("elsewhere-store")?
+        defer dir.close_quiet()
+        let path: str = dir.join("state.db")?
+        assert write_twice(path)?
+        let tabs: Vec<SavedTab> = read_back(path)?
+        assert tabs.len() == 2
+        assert tabs[0] == SavedTab { url: "https://a.example/", title: "A — ü", active: false }
+        assert tabs[1] == SavedTab { url: "https://b.example/?q='x'", title: "B", active: true }
+    }
+}

@@ -28,4 +28,6 @@ if [ "$what" = all ]; then
     blood test --engine vm proto/lib_tests.blood elsewhered/input_tests.blood \
         elsewhered/adapt_tests.blood elsewhered/tabs_tests.blood \
         elsewhere/keys_tests.blood elsewhere/strip_tests.blood
+    # The store test touches real files, which the VM refuses; it links natively.
+    blood test elsewhered/store_tests.blood
 fi
