@@ -96,39 +96,45 @@ scripts/install-daemon.sh --chrome ~/chrome/chrome-headless-shell-mac-arm64/chro
 
 This copies `elsewhered` to `~/.local/bin` and installs a launchd agent
 (`~/Library/LaunchAgents/dev.elsewhere.elsewhered.plist`) that starts it at login and restarts it
-if it exits, listening on the machine's Tailscale address (`tailscale ip -4`) port 7878 unless
-`--listen` says otherwise. Logs go to `~/.elsewhere/elsewhered.log`. On Linux the same script
+if it exits, listening on 127.0.0.1:7330 only (`--port` changes the port). Turn on Remote Login
+(System Settings → General → Sharing) for the account, and limit who can reach it with your
+tailnet ACLs and SSH keys. Logs go to `~/.elsewhere/elsewhered.log`. On Linux the same script
 installs a systemd user unit instead. `--print` shows the service file without installing;
 `--uninstall` removes it (keeping `~/.elsewhere`).
 
 On the MacBook, after `scripts/build.sh client`:
 
 ```sh
-scripts/make-app.sh --addr 100.x.y.z:7878   # writes dist/Elsewhere.app and ~/.elsewhere/address
+ssh mini true                               # once, from a terminal: accept the host key, check keys
+scripts/make-app.sh --addr ssh:mini         # writes dist/Elsewhere.app and ~/.elsewhere/address
 cp -R dist/Elsewhere.app /Applications/
 ```
 
-Copy the daemon's `~/.elsewhere/token` to the MacBook's `~/.elsewhere/token`. The app runs
-`elsewhere connect` with no address, which reads `~/.elsewhere/address`; its log is
-`~/.elsewhere/client.log`.
+`mini` is any host your `ssh` reaches without a prompt: an alias in `~/.ssh/config`, a MagicDNS
+name or a Tailscale IP. The client runs `ssh -N -L 127.0.0.1:<free port>:127.0.0.1:7330 mini`
+(BatchMode, ExitOnForwardFailure, keep-alives), connects through it, and opens a new tunnel when
+the old one dies. On first connect it fetches the daemon's token with `ssh mini cat
+~/.elsewhere/token` and saves it to `~/.elsewhere/token` (mode 0600). The app runs `elsewhere
+connect` with no address, which reads `~/.elsewhere/address`.
 
 ## Run
 
 On the server:
 
 ```sh
-bin/elsewhered --chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-               --listen 100.x.y.z:7878          # the Mac mini's Tailscale IP
+bin/elsewhered --chrome ~/chrome/chrome-headless-shell-mac-arm64/chrome-headless-shell
 ```
 
-On first run the daemon writes a random token to `~/.elsewhere/token` (mode 0600). Copy that
-file to the same path on the client, or put its contents in `$ELSEWHERE_TOKEN` there.
+It listens on 127.0.0.1:7330 and refuses a non-loopback `--listen` unless also given
+`--allow-remote-listen`. On first run it writes a random token to `~/.elsewhere/token` (mode
+0600); the client fetches it over SSH, or you can copy it, or set `$ELSEWHERE_TOKEN` on the client.
 
 Daemon flags:
 
 | Flag | Default | What |
 |---|---|---|
-| `--listen HOST:PORT` | `127.0.0.1:7878` | Address to accept clients on |
+| `--listen HOST:PORT` | `127.0.0.1:7330` | Address to accept clients on (loopback only) |
+| `--allow-remote-listen` | off | Permit a non-loopback `--listen` |
 | `--chrome PATH` | `chrome-headless-shell` on `PATH` | Chromium binary |
 | `--profile DIR` | `~/.elsewhere/profile` | Chromium profile (cookies, logins) |
 | `--token-file PATH` | `~/.elsewhere/token` | Shared secret; created when missing |
@@ -148,12 +154,13 @@ command sent.
 On the client:
 
 ```sh
-bin/elsewhere connect 100.x.y.z:7878 [--token-file PATH] [--downloads DIR]
-bin/elsewhere probe --addr 100.x.y.z:7878 [--out DIR] [--clicks N] [--scroll-secs N] https://example.com ...
+bin/elsewhere connect ssh:mini [--token-file PATH] [--downloads DIR]
+bin/elsewhere connect 127.0.0.1:7330          # same machine, no tunnel
+bin/elsewhere probe --addr 127.0.0.1:7330 [--out DIR] [--clicks N] [--scroll-secs N] https://example.com ...
 ```
 
 `--downloads DIR` saves downloads somewhere other than `~/Downloads`. Without an address, `connect` uses `$ELSEWHERE_ADDR`, else the first line of
-`~/.elsewhere/address`, else `127.0.0.1:7878`. `ELSEWHERE_TRACE_EVENTS=1` logs the window's raw
+`~/.elsewhere/address`. `$ELSEWHERE_SSH` replaces the `ssh` program (a wrapper adding options). `ELSEWHERE_TRACE_EVENTS=1` logs the window's raw
 host events.
 
 Window shortcuts (Cmd on macOS, Ctrl on Linux):
@@ -183,10 +190,11 @@ missing menu bar.
 
 ### Security
 
-The token keeps other machines on the network out. Tokens are compared in constant time,
-connections that don't complete the handshake within 5 s are dropped, and oversized or malformed
-messages close the connection. There is no encryption of Elsewhere's own: listen only on a
-Tailscale or loopback address.
+The daemon listens on loopback only; the network path is OpenSSH (over Tailscale), so
+authentication and encryption are OpenSSH's, and Elsewhere does no cryptography of its own. The
+token is a second, app-level check that keeps other local users out. Tokens are compared in
+constant time, connections that don't complete the handshake within 5 s are dropped, and oversized
+or malformed messages close the connection.
 
 ## Phase 1 results
 
@@ -234,6 +242,9 @@ own state):**
 | Ctrl+W, a tab's ×, `window.close()` in the last tab | Tab closes, neighbour shown; last close reopens the start page |
 | Click a link to a 3 MB file, then one with `download="../../evil.html"` | Both saved in the client's downloads folder; SHA-256 matches; second named `_.._evil.html` |
 | Three tabs, second shown, daemon stopped and started | Same three tabs in order, second shown; `sqlite3` reads the file, integrity `ok` |
+| `connect ssh:mini` with no local token (test sshd on :2222) | Token fetched over ssh, saved 0600; connected through `-L 127.0.0.1:<port>:127.0.0.1:7330` |
+| ssh tunnel killed under a running client | Reconnected within 1 s through a new tunnel |
+| `--listen 0.0.0.0:7330` | Refused without `--allow-remote-listen` |
 | Daemon killed and restarted under a running client | Client retries (0.5 s → 5 s), reconnects, resends viewport |
 | SIGTERM | Daemon exits, no Chromium processes left |
 

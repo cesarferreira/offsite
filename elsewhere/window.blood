@@ -98,7 +98,11 @@ impl ui.App<Msg> for Viewer {
 }
 
 pub struct WindowConfig {
-    pub addr: str = "127.0.0.1:7878",
+    pub addr: str = "127.0.0.1:7330",
+    /// An SSH host (alias or address) to tunnel through to the daemon's loopback port; "" to
+    /// connect to `addr` directly (only sensible on the same machine).
+    pub ssh: str = "",
+    pub remote_port: u64 = 7330,
     pub token_file: str = "",
     pub screenshot: str = "",
     pub screenshot_after_frames: u64 = 120,
@@ -157,9 +161,16 @@ const RECONNECT_MAX_NS: u64 = 5_000_000_000
 /// Opens the client window and runs until it is closed, reconnecting when the link drops.
 /// Returns the exit status.
 pub fn run_window(cfg: WindowConfig) -> u8
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, ui.WindowHost }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost }
     fails { LinkError } {
-    let token: str = load_token(cfg.token_file)?
+    let token: str = load_token(cfg.token_file) catch {
+        LinkError { why, fatal } => {
+            if cfg.ssh == "" { fail LinkError { why, fatal } }
+            // First run against this server: fetch the token over the authenticated SSH link.
+            std.sys.Stdio.eprintln("elsewhere: no token yet; fetching it from ${cfg.ssh} over ssh")
+            fetch_token(cfg.ssh, cfg.token_file)?
+        },
+    }
     let width: f32 = 1280.0
     let height: f32 = 800.0
     // --screenshot renders offscreen, so the whole client pipeline is checkable without a display.
@@ -185,7 +196,8 @@ pub fn run_window(cfg: WindowConfig) -> u8
     let backoff: u64 = RECONNECT_MIN_NS
     loop {
         let connected_at: u64 = std.sys.Clock.now()
-        match serve(mut st, mut sh, mut w, cfg, token) {
+        let outcome: Outcome = if cfg.ssh == "" { serve(mut st, mut sh, mut w, cfg, token) } else { serve_tunnelled(mut st, mut sh, mut w, cfg, token) }
+        match outcome {
             Outcome.Quit => return 0,
             Outcome.Ended(why) => {
                 std.sys.Stdio.eprintln("elsewhere: $why")
@@ -227,6 +239,22 @@ fn note_resize(mut st: WinState, e: ui.engine.HostEvent) needs { std.sys.Clock }
     st.resize_w = (e.a / 16).cast_unsigned()
     st.resize_h = std.num.max(e.b / 16 - CHROME_H.to_i32(), 1).cast_unsigned()
     st.resize_at = std.sys.Clock.now()
+}
+
+/// One connection through a fresh SSH tunnel, closed when the connection ends. A tunnel that
+/// dies drops the connection, which the caller retries like any other.
+fn serve_tunnelled(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowConfig, token: str) -> Outcome
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, ui.WindowHost } {
+    st.app.status = "opening ssh tunnel to ${cfg.ssh}"
+    let kind: ui.engine.FrameKind = w.step_host(st.app, mut sh)
+    let _ = sh.present(mut w, kind, true)
+    let t: Tunnel = Tunnel.open(cfg.ssh, cfg.remote_port) catch {
+        LinkError { why, fatal } => return if fatal { Outcome.Ended(why) } else { Outcome.Lost(why) },
+    }
+    defer t.close()
+    let through: WindowConfig = cfg.clone()
+    through.addr = t.addr.clone()
+    serve(mut st, mut sh, mut w, through, token)
 }
 
 /// One connection: connect, stream until it ends, say how.

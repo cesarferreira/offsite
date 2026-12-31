@@ -9,7 +9,9 @@ namespace elsewhered
 // of piling up frames, and input is still read while a frame is on the wire.
 
 pub struct Config {
-    pub listen: str = "127.0.0.1:7878",
+    pub listen: str = "127.0.0.1:7330",
+    /// Allow --listen on a non-loopback address. Off: clients come in through an SSH tunnel.
+    pub allow_remote_listen: bool = false,
     pub chrome: str = "chrome-headless-shell",
     pub profile: str = "",
     pub token_file: str = "",
@@ -30,7 +32,7 @@ pub struct Config {
     pub no_sandbox: bool = false,
 }
 
-const USAGE: str = "usage: elsewhered [--listen HOST:PORT] [--chrome PATH] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--no-sandbox]\n"
+const USAGE: str = "usage: elsewhered [--listen HOST:PORT] [--allow-remote-listen] [--chrome PATH] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--no-sandbox]\n"
 
 pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
     let c: Config = Config {
@@ -48,6 +50,10 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
         }
         if a == "--no-adapt" {
             c.adapt = false
+            continue(i + 1)
+        }
+        if a == "--allow-remote-listen" {
+            c.allow_remote_listen = true
             continue(i + 1)
         }
         if a == "--fresh" {
@@ -213,6 +219,9 @@ fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
 fn run(cfg: Config) needs { std.sys.Host }
     fails { DaemonError, std.sys.IoError, http.WsError, std.os.Errno, std.Malformed, std.json.Bad } {
     let addr: std.sys.SocketAddr = parse_listen(cfg.listen)?
+    if !cfg.listen.starts_with("127.") && !cfg.allow_remote_listen {
+        fail DaemonError { why: "refusing to listen on ${cfg.listen}: clients reach elsewhered through an ssh tunnel to its loopback port, so it listens on 127.0.0.1 (pass --allow-remote-listen to override, at your own risk)" }
+    }
     let token: str = load_or_create_token(cfg.token_file)?
     let chrome: Chrome = Chrome.launch(LaunchOptions {
         binary: cfg.chrome.clone(),

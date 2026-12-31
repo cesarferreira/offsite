@@ -1,6 +1,6 @@
 namespace elsewhere
 
-const USAGE: str = "usage:\n  elsewhere connect [HOST:PORT] [--token-file PATH] [--downloads DIR] [--screenshot PNG]   open the browser window\n  elsewhere probe [--addr HOST:PORT] [--token-file PATH] [--out DIR] [--clicks N] [--scroll-secs N] [SITE...]   measure latency and fps\n\nWithout HOST:PORT, connect uses $$ELSEWHERE_ADDR, else the first line of ~/.elsewhere/address, else 127.0.0.1:7878.\nThe token is $$ELSEWHERE_TOKEN, else the file (default ~/.elsewhere/token) copied from the daemon.\n"
+const USAGE: str = "usage:\n  elsewhere connect [ssh:HOST | HOST:PORT] [--token-file PATH] [--downloads DIR] [--screenshot PNG]   open the browser window\n  elsewhere probe [--addr HOST:PORT] [--token-file PATH] [--out DIR] [--clicks N] [--scroll-secs N] [SITE...]   measure latency and fps\n\nssh:HOST tunnels through `ssh HOST` to the daemon on its loopback port 7330 (keys and the host key must already be set up);\nthe token is fetched over that ssh link on first use. HOST:PORT connects directly (same machine only).\nWithout an address, connect uses $$ELSEWHERE_ADDR, else the first line of ~/.elsewhere/address.\nThe token is $$ELSEWHERE_TOKEN, else the file (default ~/.elsewhere/token) copied from the daemon.\n"
 
 pub fn parse_window_args(args: Vec<str>, home: str) -> WindowConfig fails { LinkError } {
     let c: WindowConfig = WindowConfig { addr: "", token_file: std.path.join(home, ".elsewhere/token"), download_dir: std.path.join(home, "Downloads") }
@@ -45,14 +45,14 @@ pub fn parse_probe_args(args: Vec<str>, home: str) -> ProbeConfig fails { LinkEr
 }
 
 /// Where `connect` goes when not told: $ELSEWHERE_ADDR, else ~/.elsewhere/address (so a
-/// Finder-launched app, which gets no arguments, knows its daemon), else this machine.
+/// Finder-launched app, which gets no arguments, knows its daemon). "" when neither is set.
 fn default_addr(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("ELSEWHERE_ADDR") is .Some(a) {
         if a.trim() != "" { return a.trim() }
     }
     let text: str = std.sys.Fs.read_text(std.path.join(home, ".elsewhere/address")) catch { _ => "" }
     let first: str = text.lines().get_cloned(0) ?? ""
-    if first.trim() != "" { first.trim() } else { "127.0.0.1:7878" }
+    first.trim()
 }
 
 pub fn main() -> u8 {
@@ -67,6 +67,14 @@ pub fn main() -> u8 {
             if args[0] == "connect" {
                 let cfg: WindowConfig = parse_window_args(args, home)?
                 if cfg.addr == "" { cfg.addr = default_addr(home) }
+                if cfg.addr == "" {
+                    std.sys.Stdio.eprintln("elsewhere: no daemon address: pass ssh:HOST, set $$ELSEWHERE_ADDR, or write it to ~/.elsewhere/address\n$USAGE")
+                    return 2
+                }
+                if cfg.addr.starts_with("ssh:") {
+                    cfg.ssh = cfg.addr[4..cfg.addr.len()].trim()
+                    cfg.addr = ""
+                }
                 let status: u8 = run_window(cfg)?
                 if status != 0 { return status }
             } else {

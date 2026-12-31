@@ -2,18 +2,19 @@
 # Installs elsewhered as a per-user service that starts at login and restarts if it exits:
 # a launchd agent on macOS, a systemd user unit on Linux.
 #
-#   scripts/install-daemon.sh --chrome PATH [--listen HOST:PORT] [--prefix DIR] [--url URL]
+#   scripts/install-daemon.sh --chrome PATH [--port N] [--prefix DIR] [--url URL]
 #   scripts/install-daemon.sh --print ...     show the service file, change nothing
 #   scripts/install-daemon.sh --uninstall     stop and remove the service (keeps ~/.elsewhere)
 #
-# --listen defaults to this machine's Tailscale address (`tailscale ip -4`) on port 7878, so only
-# your tailnet can reach it. Build first: scripts/build.sh daemon.
+# The daemon listens on 127.0.0.1 only (port 7330 by default); clients reach it through an SSH
+# tunnel (`elsewhere connect ssh:HOST`), so enable Remote Login for this account and restrict it
+# with your tailnet ACLs. Build first: scripts/build.sh daemon.
 set -eu
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 prefix="$HOME/.local"
 chrome=""
-listen=""
+port=7330
 url=""
 mode=install
 label=dev.elsewhere.elsewhered
@@ -23,7 +24,7 @@ usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 while [ $# -gt 0 ]; do
     case "$1" in
         --chrome) chrome=${2:?}; shift 2 ;;
-        --listen) listen=${2:?}; shift 2 ;;
+        --port) port=${2:?}; shift 2 ;;
         --prefix) prefix=${2:?}; shift 2 ;;
         --url) url=${2:?}; shift 2 ;;
         --print) mode=print; shift ;;
@@ -57,14 +58,8 @@ if [ "$mode" = install ] && [ ! -x "$chrome" ]; then
     echo "not executable: $chrome" >&2
     exit 1
 fi
-if [ -z "$listen" ]; then
-    if ip=$(tailscale ip -4 2>/dev/null | head -n 1) && [ -n "$ip" ]; then
-        listen="$ip:7878"
-    else
-        echo "tailscale is not running here; pass --listen HOST:PORT (127.0.0.1:7878 for local use)" >&2
-        exit 1
-    fi
-fi
+case "$port" in ''|*[!0-9]*) echo "--port takes a number" >&2; exit 2 ;; esac
+listen="127.0.0.1:$port"
 
 bin="$prefix/bin/elsewhered"
 log="$HOME/.elsewhere/elsewhered.log"

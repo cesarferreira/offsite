@@ -1,7 +1,7 @@
 #!/bin/sh
 # Wraps bin/elsewhere into Elsewhere.app (macOS), so the client opens from Finder or the Dock.
 #
-#   scripts/make-app.sh [--out DIR] [--addr HOST:PORT]
+#   scripts/make-app.sh [--out DIR] [--addr ssh:HOST]
 #
 # The app runs `elsewhere connect` with no address, so it uses ~/.elsewhere/address; --addr
 # writes that file. Build first: scripts/build.sh client. On macOS the bundle is signed ad hoc so

@@ -9,7 +9,7 @@ const TYPE_PAGE: str = "<html><body style=\"margin:40px\"><input id=i autofocus 
 const SCROLL_PAGE: str = "<html><body style=\"font:18px sans-serif;margin:24px\"><script>for(var i=0;i<4000;i++)document.write('<p style=\"background:hsl('+(i*7%360)+',70%,85%)\">Line '+i+' The quick brown fox jumps over the lazy dog. Elsewhere scroll test.</p>')</script></body></html>"
 
 pub struct ProbeConfig {
-    pub addr: str = "127.0.0.1:7878",
+    pub addr: str = "127.0.0.1:7330",
     pub out: str = "elsewhere-probe",
     pub sites: Vec<str> = [],
     pub token_file: str = "",
