@@ -18,7 +18,7 @@ browser. Phase 0 (the feasibility spike) results are kept below.
 
 ```
 elsewhere (client)  --TCP: HELLO, MOUSE, KEY, NAV, VIEWPORT, TAB_*...-->  elsewhered  --CDP/WebSocket-->  Chromium (headless)
-                    <--WELCOME, FRAME, URL, TITLE, TABS, CLIPBOARD, STATS, BYE--     <--screencastFrame--
+                    <--WELCOME, FRAME, URL, TITLE, TABS, DOWNLOAD, FILE, CLIPBOARD, STATS, BYE--     <--screencastFrame--
 ```
 
 Every message is `u32 length | u8 kind | body`, with little-endian fields and length-prefixed
@@ -37,6 +37,14 @@ shown tab is screencast. Tabs the client opens (TAB_NEW) and popups (`target=_bl
 does. Closing the shown tab shows its right-hand neighbour (else the left); closing the last tab,
 from the client or by `window.close()`, opens the start page. TABS lists every tab after each
 change.
+
+Downloads are saved by Chromium into the daemon's download directory under a GUID
+(`Browser.setDownloadBehavior`). The client hears DOWNLOAD progress, and once the file is complete
+the daemon streams it in 256 KiB FILE chunks, never queueing more than 2 MiB ahead so frames keep
+flowing. The client writes `~/Downloads/<name>.part` and renames it when the last chunk arrives,
+numbering the name (`report (1).pdf`) if it is taken. Both sides reduce the page's suggested
+name to a plain file name (no directories, hidden names or control characters). A client that
+connects mid-transfer gets the file again from the start.
 
 Chromium outlives client connections, so a reconnecting client finds the page as it left it. The
 newest authenticated client wins, so a laptop that lost its network can reconnect at once; the
@@ -123,6 +131,7 @@ Daemon flags:
 | `--profile DIR` | `~/.elsewhere/profile` | Chromium profile (cookies, logins) |
 | `--token-file PATH` | `~/.elsewhere/token` | Shared secret; created when missing |
 | `--db PATH` | `~/.elsewhere/elsewhere.db` | State database: open tabs, history, bookmarks |
+| `--downloads DIR` | `~/.elsewhere/downloads` | Where Chromium saves downloads; each is kept here after it is sent |
 | `--fresh` | off | Ignore the saved tabs and start with one tab at `--url` |
 | `--size WxH` | `1280x800` | Viewport until a client sends its own |
 | `--quality 1-100` | `70` | Starting and highest JPEG quality |
@@ -137,11 +146,11 @@ command sent.
 On the client:
 
 ```sh
-bin/elsewhere connect 100.x.y.z:7878 [--token-file PATH]
+bin/elsewhere connect 100.x.y.z:7878 [--token-file PATH] [--downloads DIR]
 bin/elsewhere probe --addr 100.x.y.z:7878 [--out DIR] [--clicks N] [--scroll-secs N] https://example.com ...
 ```
 
-Without an address, `connect` uses `$ELSEWHERE_ADDR`, else the first line of
+`--downloads DIR` saves downloads somewhere other than `~/Downloads`. Without an address, `connect` uses `$ELSEWHERE_ADDR`, else the first line of
 `~/.elsewhere/address`, else `127.0.0.1:7878`. `ELSEWHERE_TRACE_EVENTS=1` logs the window's raw
 host events.
 
@@ -217,6 +226,7 @@ own state):**
 | Click a tab, Ctrl+2, Ctrl+Tab, Ctrl+Shift+Tab | The right tab shown each time (checked by page colour) |
 | Ctrl+T, type a URL, Enter | Third tab opens and loads it |
 | Ctrl+W, a tab's ×, `window.close()` in the last tab | Tab closes, neighbour shown; last close reopens the start page |
+| Click a link to a 3 MB file, then one with `download="../../evil.html"` | Both saved in the client's downloads folder; SHA-256 matches; second named `_.._evil.html` |
 | Three tabs, second shown, daemon stopped and started | Same three tabs in order, second shown; `sqlite3` reads the file, integrity `ok` |
 | Daemon killed and restarted under a running client | Client retries (0.5 s → 5 s), reconnects, resends viewport |
 | SIGTERM | Daemon exits, no Chromium processes left |

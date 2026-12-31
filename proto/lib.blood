@@ -36,6 +36,8 @@ pub const CLIPBOARD: u8 = 71
 pub const STATS: u8 = 72
 pub const BYE: u8 = 73
 pub const TABS: u8 = 74
+pub const DOWNLOAD: u8 = 75
+pub const FILE: u8 = 76
 
 // Messages above this are refused, so a corrupt length cannot make a peer allocate gigabytes.
 pub const MAX_MESSAGE: u64 = 32 * 1024 * 1024
@@ -57,6 +59,15 @@ pub enum Button { None, Left, Middle, Right }
 
 @derive(Copy, Eq, Show)
 pub enum Nav { Go, Back, Forward, Reload, Stop }
+
+@derive(Copy, Eq, Show)
+pub enum DownloadState {
+    /// Chromium is still fetching it.
+    Fetching,
+    /// Fetched; FILE chunks follow.
+    Fetched,
+    Failed,
+}
 
 @derive(Eq, Show)
 pub enum ClientMsg {
@@ -106,6 +117,11 @@ pub enum ServerMsg {
     /// Every open tab in strip order, and the id of the one being streamed. Sent on connect and
     /// whenever a tab opens, closes, switches, or changes title or URL.
     Tabs { active: u32, tabs: Vec<TabInfo> },
+    /// A download's progress. `total` is 0 while unknown. `name` is already safe as a file name.
+    Download { id: u32, name: str, received: u64, total: u64, state: DownloadState },
+    /// Part of a fetched download's bytes, starting at `offset` of `total`; the chunk ending at
+    /// `total` is the last. A new chunk at offset 0 restarts the file (after a reconnect).
+    File { id: u32, offset: u64, total: u64, data: Vec<u8> },
     Unknown(u8),
 }
 
@@ -287,11 +303,31 @@ pub fn encode_server(m: ServerMsg, mut out: std.bytes.Bytes) {
             out.push_u16_le(fps)
             finish(mut out, at)
         },
+        ServerMsg.Download { id, name, received, total, state } => {
+            let at: u64 = begin(mut out, DOWNLOAD)
+            out.push_u32_le(id)
+            out.push_u64_le(received)
+            out.push_u64_le(total)
+            out.push_byte(match state { DownloadState.Fetching => 0, DownloadState.Fetched => 1, DownloadState.Failed => 2 })
+            put_str(mut out, name)
+            finish(mut out, at)
+        },
+        ServerMsg.File { id, offset, total, data } => encode_file(id, offset, total, data.view_of(), mut out),
         ServerMsg.Unknown(k) => {
             let at: u64 = begin(mut out, k)
             finish(mut out, at)
         },
     }
+}
+
+/// Writes a FILE message straight from a byte slice.
+pub fn encode_file(id: u32, offset: u64, total: u64, data: [u8], mut out: std.bytes.Bytes) {
+    let at: u64 = begin(mut out, FILE)
+    out.push_u32_le(id)
+    out.push_u64_le(offset)
+    out.push_u64_le(total)
+    out.push_bytes(data)
+    finish(mut out, at)
 }
 
 priv fn text_msg(mut out: std.bytes.Bytes, kind: u8, s: str) {
@@ -405,6 +441,15 @@ pub fn decode_server(m: Message) -> ServerMsg fails { Malformed } {
             let .Some(h) = frame_header(m.payload.view_of()) else { fail Malformed { at: 0 } }
             ServerMsg.Frame(h, m.payload.slice(FRAME_HEADER_LEN, m.payload.len()))
         },
+        FILE => {
+            let r: Reader = Reader.new(m.payload.clone())
+            let id: u32 = r.u32()?
+            let offset: u64 = r.u64()?
+            let total: u64 = r.u64()?
+            let data: Vec<u8> = r.rest()
+            if offset + data.len() > total { fail Malformed { at: 20 } }
+            ServerMsg.File { id, offset, total, data }
+        },
         _ => {
             let r: Reader = Reader.new(m.payload.clone())
             match m.kind {
@@ -425,6 +470,13 @@ pub fn decode_server(m: Message) -> ServerMsg fails { Malformed } {
                         tabs.push(TabInfo { id, title: r.str()?, url: r.str()? })
                     }
                     ServerMsg.Tabs { active, tabs }
+                },
+                DOWNLOAD => {
+                    let id: u32 = r.u32()?
+                    let received: u64 = r.u64()?
+                    let total: u64 = r.u64()?
+                    let state: DownloadState = match r.u8()? { 0 => .Fetching, 1 => .Fetched, 2 => .Failed, _ => fail Malformed { at: 20 } }
+                    ServerMsg.Download { id, name: safe_filename(r.str()?), received, total, state }
                 },
                 STATS => ServerMsg.Stats { quality: r.u8()?, kbit_s: r.u32()?, fps: r.u16()? },
                 k => ServerMsg.Unknown(k),
@@ -500,4 +552,60 @@ pub fn Decoder.next(mut d: Decoder) -> Option<Message> fails { TooLarge } {
 /// Whether a HELLO's token matches the daemon's, in time that does not depend on where they differ.
 pub fn token_matches(expected: str, got: str) -> bool {
     std.crypto.ct_eq(std.bytes.of_str(expected).view_of(), std.bytes.of_str(got).view_of())
+}
+
+// ---- file names ----
+
+/// A file name from a web page made safe to create: no directories, no hidden or special names,
+/// no control characters, at most 200 bytes. Falls back to "download".
+pub fn safe_filename(raw: str) -> str {
+    let base: str = match last_sep(raw) {
+        .Some(i) => raw[i + 1..raw.len()].clone(),
+        .None => raw.clone(),
+    }
+    let out: str = ""
+    for c in base.chars() {
+        let bad: bool = c < 32 || c == 127 || c == 58 || c == 42 || c == 63 || c == 34 || c == 60 || c == 62 || c == 124
+        if bad { out.push("_") } else if std.text.Char.check(c) is .Some(ch) { std.text.push_char(mut out, ch) }
+    }
+    let t: str = out.trim()
+    loop {
+        if !t.starts_with(".") { break }
+        t = t[1..t.len()].clone()
+    }
+    if t.len() > 200 {
+        // Keep the extension when cutting.
+        let dot: u64 = last_dot(t) ?? t.len()
+        let ext: str = if t.len() - dot <= 16 { t[dot..t.len()].clone() } else { "" }
+        let keep: u64 = t.floor_char_boundary(200 - ext.len())
+        t = t[0..keep].clone()
+        t.push(ext)
+    }
+    if t == "" { "download" } else { t }
+}
+
+priv fn last_sep(s: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 47 || b == 92 { found = .Some(i) }
+    }
+    found
+}
+
+priv fn last_dot(s: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == 46 { found = .Some(i) }
+    }
+    found
+}
+
+/// `name`, or `name (n)` before its extension, for the nth clash with an existing file.
+pub fn numbered_name(name: str, n: u64) -> str {
+    if n == 0 { return name.clone() }
+    let dot: u64 = last_dot(name) ?? name.len()
+    // A leading dot or none: no extension to keep apart.
+    if dot == 0 { return "$name ($n)" }
+    "${name[0..dot]} ($n)${name[dot..name.len()]}"
 }

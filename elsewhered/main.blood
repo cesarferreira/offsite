@@ -15,6 +15,8 @@ pub struct Config {
     pub token_file: str = "",
     /// The state database: saved tabs, history, bookmarks.
     pub db_file: str = "",
+    /// Where Chromium saves downloads before they are sent to the client.
+    pub download_dir: str = "",
     /// Start with one tab at the start page instead of the tabs open at the last shutdown.
     pub fresh: bool = false,
     pub width: u64 = 1280,
@@ -28,13 +30,14 @@ pub struct Config {
     pub no_sandbox: bool = false,
 }
 
-const USAGE: str = "usage: elsewhered [--listen HOST:PORT] [--chrome PATH] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--no-sandbox]\n"
+const USAGE: str = "usage: elsewhered [--listen HOST:PORT] [--chrome PATH] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--no-sandbox]\n"
 
 pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
     let c: Config = Config {
         profile: std.path.join(home, ".elsewhere/profile"),
         token_file: std.path.join(home, ".elsewhere/token"),
         db_file: std.path.join(home, ".elsewhere/elsewhere.db"),
+        download_dir: std.path.join(home, ".elsewhere/downloads"),
     }
     loop (i: u64 = 0) {
         if i >= args.len() { break }
@@ -59,6 +62,7 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
             "--profile" => c.profile = v,
             "--token-file" => c.token_file = v,
             "--db" => c.db_file = v,
+            "--downloads" => c.download_dir = v,
             "--url" => c.start_url = normalize_url(v),
             "--quality" => {
                 c.quality = std.num.parse_u64(v) catch { _ => fail DaemonError { why: "bad --quality" } }
@@ -137,6 +141,9 @@ pub struct Session {
     pub creates: Vec<Create> = [],
     /// The tab list changed since it was last saved.
     pub tabs_dirty: bool = false,
+    pub download_dir: str = "",
+    pub downloads: Vec<Download> = [],
+    pub next_download: u64 = 1,
     pub saved_at: u64 = 0,
     /// A tab the client asked to switch to, applied at the end of the step (0 = none).
     pub select: u64 = 0,
@@ -217,7 +224,7 @@ fn run(cfg: Config) needs { std.sys.Host }
     cdp.trace = std.sys.Env.var("ELSEWHERED_TRACE_CDP") is .Some(_)
     defer cdp.close()
 
-    let s: Session = Session { width: cfg.width, height: cfg.height, start_url: cfg.start_url.clone(), device_scale: cfg.device_scale }
+    let s: Session = Session { width: cfg.width, height: cfg.height, start_url: cfg.start_url.clone(), device_scale: cfg.device_scale, download_dir: cfg.download_dir.clone() }
     s.input.mac = std.os.target() == .MacOs
     let existing: str = cdp.call("Target.getTargets", "{}", false)?
     let infos: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(existing).view_of()).field("targetInfos")?
@@ -229,6 +236,12 @@ fn run(cfg: Config) needs { std.sys.Host }
     // Target events from here on.
     let _ = cdp.call("Target.setDiscoverTargets", "{\"discover\":true}", false)?
     for t in s.foreign { let _ = cdp.send("Target.closeTarget", target_params(t), false)? }
+    std.sys.Fs.make_dir_all(cfg.download_dir)?
+    let dl: std.bytes.Bytes = std.bytes.Bytes.new()
+    dl.push_str("{\"behavior\":\"allowAndName\",\"eventsEnabled\":true,\"downloadPath\":")
+    std.json.push_str(mut dl, cfg.download_dir)
+    dl.push_str("}")
+    let _ = cdp.call("Browser.setDownloadBehavior", dl.to_str()?, false)?
 
     std.sys.Fs.make_dir_all(std.path.parent(cfg.db_file) ?? ".")?
     let db: bsqlite.Database = open_store(cfg.db_file)?
@@ -402,6 +415,9 @@ fn step(
             s.streaming = true
         }
     }
+    if active(clients) is .Some(i) {
+        if pump_downloads(mut s, mut clients[i]) { flush(mut clients[i], mut cdp, mut adapt)? }
+    }
     for c in mut clients {
         if !c.dead && c.want_write != c.armed {
             let interest: std.sys.Interest = if c.want_write { readable().with(.Writable) } else { readable() }
@@ -472,6 +488,11 @@ fn promote(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clie
     proto.encode_server(proto.ServerMsg.Welcome { version: proto.VERSION, width: s.width.to_u32(), height: s.height.to_u32(), scale: s.scale.to_u8(), url }, mut clients[i].out)
     if title != "" { proto.encode_server(proto.ServerMsg.Title(title), mut clients[i].out) }
     proto.encode_server(tabs_msg(s.tabs, s.active), mut clients[i].out)
+    // A new client starts every download over: it may not have seen any of them.
+    for d in mut s.downloads {
+        d.sent = 0
+        proto.encode_server(download_msg(d, if d.phase == .Sending { .Fetched } else { .Fetching }), mut clients[i].out)
+    }
     s.frames = 0
     s.pending_input_ns = 0
     s.input.buttons = 0
@@ -797,7 +818,7 @@ fn update_tab(mut s: Session, mut clients: Vec<Client>, t: u64, url: str, title:
 }
 
 fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Client>, msg: str)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs }
     fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno, std.json.Bad, std.Malformed } {
     let raw: Vec<u8> = std.bytes.of_str(msg)
     let cur: std.json.Cursor = std.json.Cursor.new(raw.view_of())
@@ -886,6 +907,43 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             s.frames += 1
             flush(mut clients[i], mut cdp, mut adapt)?
         },
+        "Browser.downloadWillBegin" => {
+            let d: Download = Download {
+                id: s.next_download,
+                guid: params.opt_str("guid")? ?? "",
+                name: proto.safe_filename(params.opt_str("suggestedFilename")? ?? ""),
+            }
+            s.next_download += 1
+            log("downloading ${d.name} from ${params.opt_str("url")? ?? "?"}")
+            tell(mut clients, download_msg(d, .Fetching))
+            s.downloads.push(d)
+            if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
+        },
+        "Browser.downloadProgress" => {
+            let .Some(k) = download_by_guid(s.downloads, params.opt_str("guid")? ?? "") else { return }
+            let state: str = params.opt_str("state")? ?? ""
+            s.downloads[k].received = params.f64_or("receivedBytes", 0.0)?.to_u64()
+            s.downloads[k].total = params.f64_or("totalBytes", 0.0)?.to_u64()
+            let now: u64 = std.sys.Clock.now()
+            if state == "completed" {
+                let path: str = std.path.join(s.download_dir, s.downloads[k].guid)
+                // What is on disk is what gets sent, whatever the headers claimed.
+                let size: u64 = try { std.sys.Fs.stat(path)?.len } catch { _ => s.downloads[k].received }
+                s.downloads[k].total = size
+                s.downloads[k].received = size
+                s.downloads[k].phase = .Sending
+                log("downloaded ${s.downloads[k].name} ($size bytes)")
+                tell(mut clients, download_msg(s.downloads[k], .Fetched))
+            } else if state == "canceled" {
+                log("download of ${s.downloads[k].name} failed")
+                tell(mut clients, download_msg(s.downloads[k], .Failed))
+                s.downloads = without_download(s.downloads, k)
+            } else if now - s.downloads[k].reported_ns >= 250_000_000 {
+                s.downloads[k].reported_ns = now
+                tell(mut clients, download_msg(s.downloads[k], .Fetching))
+            }
+            if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
+        },
         "Target.targetCreated" => {
             let info: std.json.Cursor = params.field("targetInfo")?
             if (info.opt_str("type")? ?? "") != "page" { return }
@@ -950,4 +1008,52 @@ fn without_create(creates: Vec<Create>, k: u64) -> Vec<Create> {
         if j != k { out.push(creates[j].clone()) }
     }
     out
+}
+
+fn without_download(list: Vec<Download>, k: u64) -> Vec<Download> {
+    let out: Vec<Download> = []
+    for j in 0..list.len() {
+        if j != k { out.push(list[j].clone()) }
+    }
+    out
+}
+
+/// Queues file chunks for the client while its queue has room. A file fully queued is renamed
+/// from its GUID to its name here and dropped from the list. Returns true when anything was queued.
+fn pump_downloads(mut s: Session, mut c: Client) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let queued: bool = false
+    loop {
+        if c.out.len() - c.out_at >= FILE_QUEUE { break }
+        let .Some(k) = first_sending(s.downloads) else { break }
+        let path: str = std.path.join(s.download_dir, s.downloads[k].guid)
+        let n: u64 = next_chunk_len(s.downloads[k])
+        let data: Vec<u8> = if n == 0 { [] } else {
+            read_chunk(path, s.downloads[k].sent, n) catch {
+                std.sys.IoError { kind, .. } => {
+                    log("cannot read ${s.downloads[k].name}: ${std.text.show(kind)}")
+                    proto.encode_server(download_msg(s.downloads[k], .Failed), mut c.out)
+                    s.downloads = without_download(s.downloads, k)
+                    queued = true
+                    continue
+                },
+            }
+        }
+        proto.encode_file(s.downloads[k].id.to_u32(), s.downloads[k].sent, s.downloads[k].total, data.view_of(), mut c.out)
+        s.downloads[k].sent += n
+        queued = true
+        if s.downloads[k].sent >= s.downloads[k].total {
+            let kept: str = unique_path(s.download_dir, s.downloads[k].name)
+            std.sys.Fs.rename(path, kept) catch { _ => {} }
+            log("sent ${s.downloads[k].name} to the client")
+            s.downloads = without_download(s.downloads, k)
+        }
+    }
+    queued
+}
+
+fn first_sending(list: Vec<Download>) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i].phase == .Sending { return .Some(i) }
+    }
+    .None
 }

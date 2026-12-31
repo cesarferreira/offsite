@@ -79,6 +79,8 @@ pub struct WindowConfig {
     pub token_file: str = "",
     pub screenshot: str = "",
     pub screenshot_after_frames: u64 = 120,
+    /// Where finished downloads are saved.
+    pub download_dir: str = "Downloads",
 }
 
 /// Everything the window keeps across connections.
@@ -110,6 +112,8 @@ pub struct WinState {
     pub outgoing: Vec<proto.ClientMsg> = [],
     /// Why the last connection ended on purpose (BYE).
     pub bye: str = "",
+    pub saves: Vec<Saving> = [],
+    pub download_dir: str = "",
 }
 
 /// How one connection ended.
@@ -144,6 +148,7 @@ pub fn run_window(cfg: WindowConfig) -> u8
         view_w: width.to_u32(),
         view_h: height.to_u32(),
         window_start: std.sys.Clock.now(),
+        download_dir: cfg.download_dir.clone(),
         trace: std.sys.Env.var("ELSEWHERE_TRACE_EVENTS") is .Some(_),
     }
     // Retina displays get frames at their full pixel density.
@@ -201,7 +206,7 @@ fn note_resize(mut st: WinState, e: ui.engine.HostEvent) needs { std.sys.Clock }
 
 /// One connection: connect, stream until it ends, say how.
 fn serve(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowConfig, token: str) -> Outcome
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, ui.WindowHost } {
     let (l, welcome) = Link.connect(cfg.addr, token) catch {
         LinkError { why, fatal } => return if fatal { Outcome.Ended(why) } else { Outcome.Lost(why) },
     }
@@ -231,7 +236,7 @@ fn serve(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowC
 /// One turn of the window loop: 0 to continue, 1 when the window closed (or the screenshot is
 /// taken), 2 when the daemon said BYE.
 fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, cfg: WindowConfig) -> u8
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, ui.WindowHost }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, ui.WindowHost }
     fails { std.sys.IoError, proto.TooLarge, LinkError } {
     if !sh.is_open() { return 1 }
     let dirty: bool = false
@@ -373,7 +378,7 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
 }
 
 /// Applies one non-frame daemon message. Returns true when the window needs redrawing.
-fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bool needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, ui.WindowHost } {
     match m {
         proto.ServerMsg.Url(u) => { st.app.url = u; true },
         proto.ServerMsg.Title(t) => {
@@ -388,6 +393,19 @@ fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bo
         proto.ServerMsg.Clipboard(t) => {
             let ok: bool = sh.clipboard_write(t)
             set_notice(mut st, if ok { "copied ${t.len()} bytes" } else { "could not write the clipboard" }, 2_000_000_000)
+            true
+        },
+        proto.ServerMsg.Download { id, name, received, total, state } => {
+            let line: str = on_download(mut st.saves, id, name, received, total, state)
+            if state != .Fetching { std.sys.Stdio.eprintln("elsewhere: $line") }
+            set_notice(mut st, line, 4_000_000_000)
+            true
+        },
+        proto.ServerMsg.File { id, offset, total, data } => {
+            let line: str = on_file(mut st.saves, st.download_dir, id, offset, total, data)
+            if line == "" { return false }
+            if !line.starts_with("receiving") { std.sys.Stdio.eprintln("elsewhere: $line") }
+            set_notice(mut st, line, if line.starts_with("receiving") { 2_000_000_000 } else { 6_000_000_000 })
             true
         },
         proto.ServerMsg.Tabs { active, tabs } => {

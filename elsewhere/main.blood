@@ -1,15 +1,16 @@
 namespace elsewhere
 
-const USAGE: str = "usage:\n  elsewhere connect [HOST:PORT] [--token-file PATH] [--screenshot PNG]   open the browser window\n  elsewhere probe [--addr HOST:PORT] [--token-file PATH] [--out DIR] [--clicks N] [--scroll-secs N] [SITE...]   measure latency and fps\n\nWithout HOST:PORT, connect uses $$ELSEWHERE_ADDR, else the first line of ~/.elsewhere/address, else 127.0.0.1:7878.\nThe token is $$ELSEWHERE_TOKEN, else the file (default ~/.elsewhere/token) copied from the daemon.\n"
+const USAGE: str = "usage:\n  elsewhere connect [HOST:PORT] [--token-file PATH] [--downloads DIR] [--screenshot PNG]   open the browser window\n  elsewhere probe [--addr HOST:PORT] [--token-file PATH] [--out DIR] [--clicks N] [--scroll-secs N] [SITE...]   measure latency and fps\n\nWithout HOST:PORT, connect uses $$ELSEWHERE_ADDR, else the first line of ~/.elsewhere/address, else 127.0.0.1:7878.\nThe token is $$ELSEWHERE_TOKEN, else the file (default ~/.elsewhere/token) copied from the daemon.\n"
 
 pub fn parse_window_args(args: Vec<str>, home: str) -> WindowConfig fails { LinkError } {
-    let c: WindowConfig = WindowConfig { addr: "", token_file: std.path.join(home, ".elsewhere/token") }
+    let c: WindowConfig = WindowConfig { addr: "", token_file: std.path.join(home, ".elsewhere/token"), download_dir: std.path.join(home, "Downloads") }
     loop (i: u64 = 1) {
         if i >= args.len() { break }
         let a: str = args[i].clone()
-        if a == "--screenshot" || a == "--token-file" {
+        if a == "--screenshot" || a == "--token-file" || a == "--downloads" {
             if i + 1 >= args.len() { fail LinkError { why: "missing value for $a" } }
-            if a == "--screenshot" { c.screenshot = args[i + 1].clone() } else { c.token_file = args[i + 1].clone() }
+            let v: str = args[i + 1].clone()
+            if a == "--screenshot" { c.screenshot = v } else if a == "--downloads" { c.download_dir = v } else { c.token_file = v }
             continue(i + 2)
         }
         if a.starts_with("--") { fail LinkError { why: "unknown flag $a\n$USAGE" } }

@@ -53,6 +53,11 @@ test "round-trips server messages, including a frame" {
         ServerMsg.Bye("replaced by a newer client"),
         ServerMsg.Tabs { active: 2, tabs: [TabInfo { id: 1, title: "One", url: "https://a/" }, TabInfo { id: 2, title: "", url: "about:blank" }] },
         ServerMsg.Tabs { active: 0, tabs: [] },
+        ServerMsg.Download { id: 3, name: "report.pdf", received: 1024, total: 0, state: .Fetching },
+        ServerMsg.Download { id: 3, name: "report.pdf", received: 4096, total: 4096, state: .Fetched },
+        ServerMsg.File { id: 3, offset: 0, total: 5, data: [1u8, 2u8, 3u8] },
+        ServerMsg.File { id: 3, offset: 3, total: 5, data: [4u8, 5u8] },
+        ServerMsg.File { id: 4, offset: 0, total: 0, data: [] },
     ]
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for m in sent { encode_server(m, mut out) }
@@ -82,4 +87,37 @@ test "compares tokens exactly" {
     assert !token_matches("abc123", "abc124")
     assert !token_matches("abc123", "abc12")
     assert !token_matches("abc123", "")
+}
+
+test "makes page-supplied file names safe" {
+    assert safe_filename("report.pdf") == "report.pdf"
+    assert safe_filename("../../etc/passwd") == "passwd"
+    assert safe_filename("C:\\Users\\x\\evil.exe") == "evil.exe"
+    assert safe_filename(".bashrc") == "bashrc"
+    assert safe_filename("a:b*c?.txt") == "a_b_c_.txt"
+    assert safe_filename("") == "download"
+    assert safe_filename("..") == "download"
+    assert safe_filename("dir/") == "download"
+    assert safe_filename("naïve café.txt") == "naïve café.txt"
+    let long: str = ""
+    for _ in 0..300 { long.push("x") }
+    long.push(".tar.gz")
+    let cut: str = safe_filename(long)
+    assert cut.len() == 200
+    assert cut.ends_with(".gz")
+}
+
+test "numbers clashing names before the extension" {
+    assert numbered_name("a.pdf", 0) == "a.pdf"
+    assert numbered_name("a.pdf", 2) == "a (2).pdf"
+    assert numbered_name("archive.tar.gz", 1) == "archive.tar (1).gz"
+    assert numbered_name("README", 1) == "README (1)"
+}
+
+test "refuses a FILE chunk past its total" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_file(1, 4, 5, [1u8, 2u8], mut out)
+    let got: Vec<Message> = wire_messages(std.bytes.Bytes.into_vec(move out))?
+    let bad: bool = try { let _ = decode_server(got[0])?; false } catch { Malformed { .. } => true }
+    assert bad
 }
