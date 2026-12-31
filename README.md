@@ -88,6 +88,10 @@ scripts/build.sh daemon             # only bin/elsewhered (all the Mac mini need
 scripts/build.sh client             # only bin/elsewhere
 ```
 
+Or through `make` (`make help` lists the targets): `make all`, `make daemon`, `make client`,
+`make test`, `make check`, `make lint`, `make app ARGS="--addr ssh:mini"`,
+`make install-daemon ARGS="--blood-browser PATH"`, `make uninstall-daemon`, `make clean`.
+
 On Linux the window client also needs desktop headers and wgpu-native v29, plus one compiler
 workaround (see Toolchain notes):
 

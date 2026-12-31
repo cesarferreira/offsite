@@ -4,6 +4,7 @@
 #   scripts/build.sh            build both, run tests
 #   scripts/build.sh daemon     build only elsewhered (the Mac mini needs nothing else)
 #   scripts/build.sh client     build only elsewhere
+#   scripts/build.sh test       run the unit tests only
 #
 # Needs Blood 0.0.19 on PATH and Clang 20+ in $BLOOD_CC (on macOS the Xcode clang works).
 set -eu
@@ -15,6 +16,7 @@ if [ -z "${BLOOD_CC:-}" ]; then
     if [ "$(uname -s)" = Darwin ]; then BLOOD_CC=$(xcrun -f clang); export BLOOD_CC
     else echo "build.sh: set BLOOD_CC to Clang 20 or newer" >&2; exit 1; fi
 fi
+case $what in all|daemon|client|test) ;; *) echo "build.sh: unknown target $what (all, daemon, client, test)" >&2; exit 2 ;; esac
 mkdir -p bin
 
 case $what in
@@ -23,7 +25,7 @@ esac
 case $what in
     all|client) (cd elsewhere && blood build -o ../bin/elsewhere) ;;
 esac
-if [ "$what" = all ]; then
+if [ "$what" = all ] || [ "$what" = test ]; then
     # The native test engine fails to link on Blood 0.0.19 (see README); the VM engine works.
     blood test --engine vm proto/lib_tests.blood elsewhered/input_tests.blood \
         elsewhered/adapt_tests.blood elsewhered/tabs_tests.blood elsewhered/downloads_tests.blood elsewhered/policy_tests.blood elsewhered/engine_tests.blood \
