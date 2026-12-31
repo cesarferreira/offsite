@@ -1,9 +1,9 @@
 namespace elsewhere
 
-const USAGE: str = "usage:\n  elsewhere connect [HOST:PORT] [--token-file PATH] [--screenshot PNG]   open the browser window\n  elsewhere probe [--addr HOST:PORT] [--token-file PATH] [--out DIR] [--clicks N] [--scroll-secs N] [SITE...]   measure latency and fps\n\nThe token is $$ELSEWHERE_TOKEN, else the file (default ~/.elsewhere/token) copied from the daemon.\n"
+const USAGE: str = "usage:\n  elsewhere connect [HOST:PORT] [--token-file PATH] [--screenshot PNG]   open the browser window\n  elsewhere probe [--addr HOST:PORT] [--token-file PATH] [--out DIR] [--clicks N] [--scroll-secs N] [SITE...]   measure latency and fps\n\nWithout HOST:PORT, connect uses $$ELSEWHERE_ADDR, else the first line of ~/.elsewhere/address, else 127.0.0.1:7878.\nThe token is $$ELSEWHERE_TOKEN, else the file (default ~/.elsewhere/token) copied from the daemon.\n"
 
 pub fn parse_window_args(args: Vec<str>, home: str) -> WindowConfig fails { LinkError } {
-    let c: WindowConfig = WindowConfig { token_file: std.path.join(home, ".elsewhere/token") }
+    let c: WindowConfig = WindowConfig { addr: "", token_file: std.path.join(home, ".elsewhere/token") }
     loop (i: u64 = 1) {
         if i >= args.len() { break }
         let a: str = args[i].clone()
@@ -43,6 +43,17 @@ pub fn parse_probe_args(args: Vec<str>, home: str) -> ProbeConfig fails { LinkEr
     c
 }
 
+/// Where `connect` goes when not told: $ELSEWHERE_ADDR, else ~/.elsewhere/address (so a
+/// Finder-launched app, which gets no arguments, knows its daemon), else this machine.
+fn default_addr(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ELSEWHERE_ADDR") is .Some(a) {
+        if a.trim() != "" { return a.trim() }
+    }
+    let text: str = std.sys.Fs.read_text(std.path.join(home, ".elsewhere/address")) catch { _ => "" }
+    let first: str = text.lines().get_cloned(0) ?? ""
+    if first.trim() != "" { first.trim() } else { "127.0.0.1:7878" }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let args: Vec<str> = std.os.args()
@@ -53,7 +64,9 @@ pub fn main() -> u8 {
         let home: str = std.os.env("HOME") ?? "."
         let msg: str = try {
             if args[0] == "connect" {
-                let status: u8 = run_window(parse_window_args(args, home)?)?
+                let cfg: WindowConfig = parse_window_args(args, home)?
+                if cfg.addr == "" { cfg.addr = default_addr(home) }
+                let status: u8 = run_window(cfg)?
                 if status != 0 { return status }
             } else {
                 let report: str = probe(parse_probe_args(args, home)?)?

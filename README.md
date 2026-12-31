@@ -61,7 +61,7 @@ declaring them.
 
 ```sh
 export BLOOD_CC=/path/to/clang-20   # on macOS, build.sh defaults to the Xcode clang
-scripts/build.sh                    # both binaries + 16 unit tests
+scripts/build.sh                    # both binaries + the unit tests
 scripts/build.sh daemon             # only bin/elsewhered (all the Mac mini needs)
 scripts/build.sh client             # only bin/elsewhere
 ```
@@ -75,6 +75,32 @@ sudo apt install libxkbcommon-dev libwayland-dev libxcb-randr0-dev libfontconfig
 # wgpu-native v29.0.1.1 (github.com/gfx-rs/wgpu-native): headers into /usr/local/include/webgpu,
 # libwgpu_native.so into /usr/local/lib, then `sudo ldconfig`.
 ```
+
+## Install
+
+On the Mac mini, after `scripts/build.sh daemon`:
+
+```sh
+scripts/install-daemon.sh --chrome ~/chrome/chrome-headless-shell-mac-arm64/chrome-headless-shell
+```
+
+This copies `elsewhered` to `~/.local/bin` and installs a launchd agent
+(`~/Library/LaunchAgents/dev.elsewhere.elsewhered.plist`) that starts it at login and restarts it
+if it exits, listening on the machine's Tailscale address (`tailscale ip -4`) port 7878 unless
+`--listen` says otherwise. Logs go to `~/.elsewhere/elsewhered.log`. On Linux the same script
+installs a systemd user unit instead. `--print` shows the service file without installing;
+`--uninstall` removes it (keeping `~/.elsewhere`).
+
+On the MacBook, after `scripts/build.sh client`:
+
+```sh
+scripts/make-app.sh --addr 100.x.y.z:7878   # writes dist/Elsewhere.app and ~/.elsewhere/address
+cp -R dist/Elsewhere.app /Applications/
+```
+
+Copy the daemon's `~/.elsewhere/token` to the MacBook's `~/.elsewhere/token`. The app runs
+`elsewhere connect` with no address, which reads `~/.elsewhere/address`; its log is
+`~/.elsewhere/client.log`.
 
 ## Run
 
@@ -115,7 +141,9 @@ bin/elsewhere connect 100.x.y.z:7878 [--token-file PATH]
 bin/elsewhere probe --addr 100.x.y.z:7878 [--out DIR] [--clicks N] [--scroll-secs N] https://example.com ...
 ```
 
-`ELSEWHERE_TRACE_EVENTS=1` logs the window's raw host events.
+Without an address, `connect` uses `$ELSEWHERE_ADDR`, else the first line of
+`~/.elsewhere/address`, else `127.0.0.1:7878`. `ELSEWHERE_TRACE_EVENTS=1` logs the window's raw
+host events.
 
 Window shortcuts (Cmd on macOS, Ctrl on Linux):
 
