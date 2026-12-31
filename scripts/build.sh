@@ -26,7 +26,7 @@ case $what in
     all|client) (cd offsite && blood build -o ../bin/offsite) ;;
 esac
 if [ "$what" = all ] || [ "$what" = test ]; then
-    # The native test engine fails to link on Blood 0.0.19 (see README); the VM engine works.
+    # The native test engine fails to link on Blood 0.0.19 (docs/toolchain.md); the VM engine works.
     blood test --engine vm proto/lib_tests.blood offsited/input_tests.blood \
         offsited/adapt_tests.blood offsited/tabs_tests.blood offsited/downloads_tests.blood offsited/policy_tests.blood offsited/engine_tests.blood offsited/cli_tests.blood offsited/tailnet_tests.blood \
         offsite/keys_tests.blood offsite/strip_tests.blood offsite/omnibar_tests.blood offsite/tailnet_tests.blood

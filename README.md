@@ -59,8 +59,8 @@ make client        # client: bin/offsite
 Verify:
 
 ```sh
-offsited doctor    # server: checks the setup, changes nothing
-offsite --help     # client
+offsited doctor            # server: checks the setup, changes nothing
+offsite doctor mac-mini    # client: checks Tailscale, the token, and that offsited would let it in
 ```
 
 <a id="quickstart"></a>
@@ -364,7 +364,7 @@ for local test pages.
 - Blood 0.0.19 and Clang 20 or newer (Clang 17 fails: Blood's IR uses intrinsics without declaring
   them). On macOS the build defaults to the Xcode clang; elsewhere set `BLOOD_CC`.
 - An engine on the server: `chrome-headless-shell` or `blood-browser`.
-- SSH from client to server (Remote Login on macOS), with keys.
+- Tailscale on both machines, or SSH from client to server (Remote Login on macOS) with keys.
 - On Linux, the window client also needs desktop headers and wgpu-native v29:
 
 ```sh
@@ -406,6 +406,9 @@ removes it (keeping `~/.offsite`). Toolchain quirks on Linux: [docs/toolchain.md
   shows its tailnet address) or, over SSH, that `ssh mini true` works without a prompt.
 - **"native window host unavailable" on Linux:** the desktop headers or wgpu-native are missing
   (see [Requirements](#requirements)).
+- **The search page shows an error or a captcha:** some search engines refuse datacenter and cloud
+  addresses, and the search runs from the server's address. Pick another with
+  `--search 'https://www.bing.com/search?q=%s'` (or `"search"` in the config).
 - **A page on your local network is blocked:** by design; see
   [Destination policy](#destination-policy).
 
@@ -417,11 +420,13 @@ removes it (keeping `~/.offsite`). Toolchain quirks on Linux: [docs/toolchain.md
   real fix. Measurements: [docs/results.md](docs/results.md).
 - **Kernel buffering.** The send queue sees backpressure only once the kernel's socket buffers fill,
   so quality reacts a second or two late. TCP_NODELAY is not set (Blood's std has no `setsockopt`).
+- **Not tested on a real tailnet.** Tailscale discovery, `whois` and pairing were tested against a
+  stand-in `tailscale` command; IPv4 only.
 - **Not tested on macOS.** Retina, the macOS editing commands, trackpad momentum and IME composition
   are written but unverified. Typing uses a US key layout for DOM `code`s.
 - **Linux hosts send printable keys as text only**, so key repeat shows as repeated presses.
 - **Titles are polled** once a second; headless Chromium does not report script title changes.
-- **Connect is blocking.** A host that drops packets blocks the window until the OS connect timeout.
+- **Connect is blocking.** A server that drops packets freezes the window for up to 5 s per attempt.
 - **Tab history is not saved.** A restored tab reloads its URL with an empty back/forward list.
 
 ## License

@@ -6,8 +6,9 @@
 |---|---|
 | `proto/` | Wire protocol (version 3) shared by both sides: typed client and daemon messages, framing, handshake |
 | `offsited/` | Daemon: launches Chromium, speaks CDP over WebSocket, keeps the tabs, screencasts the shown one to one authenticated client, translates input, adapts JPEG quality |
-| `offsite/` | Client: `connect` (native window via `pkg/ui`) and `probe` (headless measurement harness) |
-| `scripts/build.sh` | Builds both binaries into `bin/` and runs the unit tests |
+| `offsite/` | Client: `connect` (native window via `pkg/ui`), `pair`, `doctor`, `server` (runs offsited), and `probe` (headless measurement harness); `tailnet.blood` finds the server through `tailscale status` |
+| `offsited/tailnet.blood` | The daemon's Tailscale address, `whois` owner checks, pairing codes |
+| `scripts/` | `build.sh` (both binaries into `bin/`, unit tests), `install.sh` (curl installer), `install-daemon.sh` (launchd / systemd service), `make-app.sh` (macOS app) |
 
 ```
 offsite (client)  --TCP: HELLO/PAIR/CHECK, MOUSE, KEY, REQ(NAV, TAB_*...), SEEN, VIEWPORT-->  offsited  --CDP/WebSocket-->  Chromium (headless)
@@ -18,7 +19,7 @@ offsite (client)  --TCP: HELLO/PAIR/CHECK, MOUSE, KEY, REQ(NAV, TAB_*...), SEEN,
 
 Every message is `u32 length | u8 kind | body`, with little-endian fields and length-prefixed
 UTF-8 strings (`proto/lib.blood`). The client's first message must be HELLO with the protocol
-version and the token. The daemon answers WELCOME, or REJECT and closes. Unknown kinds are
+version and the token (or PAIR or CHECK, below). The daemon answers WELCOME, or REJECT and closes. Unknown kinds are
 skipped, so either side can add messages. A version mismatch is refused with REJECT rather than
 half-understood; the current version is 3.
 
