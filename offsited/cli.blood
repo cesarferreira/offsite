@@ -126,6 +126,12 @@ pub fn running_tailscale(pid_file: str) -> bool needs { std.sys.Fs } {
     (text.lines().get_cloned(2) ?? "").trim() == "tailscale"
 }
 
+/// The running daemon's engine as its pid file records it ("" from an older daemon).
+pub fn running_engine(pid_file: str) -> str needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(pid_file) catch { _ => return "" }
+    (text.lines().get_cloned(3) ?? "").trim()
+}
+
 /// Whether process `pid` exists (`kill -0`; std has no signal-by-pid call).
 pub fn pid_alive(pid: u64) -> bool needs { std.sys.Process } {
     signal(pid, "-0")
@@ -257,7 +263,8 @@ pub fn cmd_status(cfg: Config, home: str) -> u8 needs { std.sys.Host } {
         let ip: str = tailnet_ipv4()
         say("  tailnet: ${if ip == "" { "waiting for Tailscale (not up, or not logged in)" } else { "$ip:${listen_port_of(listen)}" }}")
     }
-    say("  engine:  ${engine_name(cfg.engine)} (${engine_binary(cfg)})")
+    let running: str = if pid != 0 { running_engine(cfg.pid_file) } else { "" }
+    say("  engine:  ${if running != "" { running } else { "${engine_name(cfg.engine)} (${engine_binary(cfg)})" }}")
     say("  config:  ${if cfg.config_file == "" { "none (flags and defaults)" } else { cfg.config_file.clone() }}")
     say("  log:     ${cfg.log_file}")
     let svc: str = installed_service(home)

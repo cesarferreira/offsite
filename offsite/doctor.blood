@@ -1,0 +1,201 @@
+namespace offsite
+
+// `offsite doctor` checks this side of the connection without changing anything: Tailscale,
+// where HOST goes, the token, and whether offsited there would let this device in (CHECK, which
+// does not take over from a window already connected). `offsite server ...` runs offsited.
+
+@derive(Eq, Copy)
+enum Verdict { Ok, Warn, Fail }
+
+fn report(mut fails: u64, v: Verdict, what: str) needs { std.sys.Stdio, std.sys.Env } {
+    let tag: str = match v { .Ok => "ok  ", .Warn => "warn", .Fail => "FAIL" }
+    if v == .Fail { fails += 1 }
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    let line: str = if home.len() > 1 { what.replace("$home/", "~/") } else { what.clone() }
+    std.sys.Stdio.write_out(std.bytes.of_str("$tag  $line\n").view_of()) ?? ()
+}
+
+/// Permission bits other than the owner's (`mode & 0o077`).
+fn others_bits(p: str) -> u16 needs { std.sys.Fs } {
+    let st: std.sys.Stat = std.sys.Fs.stat(p) catch { _ => return 0 }
+    st.mode & 63
+}
+
+/// `doctor [HOST] [--token-file PATH]`: exit 1 when something would stop `offsite HOST` working.
+pub fn doctor(args: Vec<str>, home: str) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let fails: u64 = 0
+    let host: str = ""
+    let token_file: str = std.path.join(home, ".offsite/token")
+    loop (i: u64 = 1) {
+        if i >= args.len() { break }
+        if args[i] == "--token-file" && i + 1 < args.len() {
+            token_file = args[i + 1].clone()
+            continue(i + 2)
+        }
+        host = args[i].clone()
+        continue(i + 1)
+    }
+
+    let prog: str = tailscale_program()
+    let peers: Vec<Peer> = tailnet_peers()
+    if prog == "" {
+        report(mut fails, .Warn, "tailscale: not found (install Tailscale, or set OFFSITE_TAILSCALE); only ssh:HOST works")
+    } else if peers.is_empty() {
+        report(mut fails, .Warn, "tailscale: $prog lists no other devices (is Tailscale up and logged in here?)")
+    } else {
+        let online: u64 = 0
+        for p in peers { if p.online { online += 1 } }
+        report(mut fails, .Ok, "tailscale: $prog, ${peers.len()} other device${if peers.len() == 1 { "" } else { "s" }} on your tailnet ($online online)")
+    }
+
+    let from: str = "given"
+    if host == "" {
+        host = default_addr(home)
+        from = if std.sys.Env.var_non_empty("OFFSITE_ADDR") is .Some(_) { "from OFFSITE_ADDR" } else { "from ~/.offsite/address" }
+    }
+    if host == "" && !peers.is_empty() {
+        let found: Vec<Peer> = discover()
+        if found.len() == 1 {
+            host = found[0].name.clone()
+            from = "found on your tailnet"
+        } else if found.len() > 1 {
+            let names: Vec<str> = []
+            for p in found { names.push(p.name.clone()) }
+            report(mut fails, .Fail, "several devices run offsited (${std.text.join(names, ", ")}): pass one, e.g. offsite doctor ${names[0]}")
+            return 1
+        }
+    }
+    if host == "" {
+        report(mut fails, .Fail, "no HOST: pass one (offsite doctor mac-mini), or run offsited --tailscale on a tailnet device")
+        return 1
+    }
+
+    // Where `offsite HOST` would go, worked out from the peer list already fetched.
+    let t: Target = Target {}
+    let colon: u64 = host.find(":") ?? host.len()
+    if host.starts_with("ssh:") || colon < host.len() || find_peer(peers, host).is_none() {
+        let r: Option<Target> = try { .Some(resolve_target(host)?) } catch { LinkError { why, .. } => {
+            report(mut fails, .Fail, "host $host ($from): $why")
+            .None
+        } }
+        let .Some(got) = r else { return 1 }
+        t = got
+    } else {
+        let p: Peer = find_peer(peers, host) ?? Peer { name: "", dns: "", ip: "", online: false }
+        if p.ip == "" {
+            report(mut fails, .Fail, "host $host ($from): on your tailnet but has no Tailscale IPv4 address")
+            return 1
+        }
+        if !p.online { report(mut fails, .Warn, "host $host: Tailscale says it is offline") }
+        t = Target { addr: "${p.ip}:$DEFAULT_PORT", label: host.clone(), tailnet: true }
+    }
+    if t.ssh != "" {
+        report(mut fails, if host.starts_with("ssh:") { .Ok } else { .Warn }, "host $host ($from): ${if host.starts_with("ssh:") { "" } else { "not on your tailnet, so " }}reached through ssh to ${t.ssh}")
+    } else {
+        report(mut fails, .Ok, "host $host ($from): ${t.addr}${if t.tailnet { " over Tailscale" } else { "" }}")
+    }
+
+    let token: str = load_token(token_file) catch { _ => "" }
+    if token == "" {
+        let later: str = if t.tailnet { "a device of the server's Tailscale user gets it on connect; others pair (offsite pair $host CODE)" } else if t.ssh != "" { "the window fetches it over ssh" } else { "set OFFSITE_TOKEN or copy the daemon's" }
+        report(mut fails, if t.tailnet || t.ssh != "" { .Ok } else { .Fail }, "no token at $token_file yet: $later")
+    } else if std.sys.Env.var("OFFSITE_TOKEN") is .Some(_) {
+        report(mut fails, .Ok, "token from OFFSITE_TOKEN")
+    } else if others_bits(token_file) != 0 {
+        report(mut fails, .Fail, "token $token_file is readable by others (chmod 600 it)")
+    } else {
+        report(mut fails, .Ok, "token $token_file (owner-only)")
+    }
+
+    if t.ssh == "" {
+        check_daemon(mut fails, t.addr, token, t.label)
+    } else {
+        let opened: Option<Tunnel> = try { .Some(Tunnel.open(t.ssh, DEFAULT_PORT)?) } catch { LinkError { why, .. } => {
+            report(mut fails, .Fail, "ssh: $why (does `ssh ${t.ssh} true` work without a prompt?)")
+            .None
+        } }
+        let .Some(tun) = move opened else { return 1 }
+        report(mut fails, .Ok, "ssh: tunnel to ${t.ssh} is up")
+        if token == "" {
+            // No token to try: a refusal still shows offsited is there and speaks our protocol.
+            let why: str = try { let _ = Link.check(tun.addr, "")?; "" } catch { LinkError { why, .. } => why }
+            if why == "" || why.starts_with("offsited would refuse: bad token") {
+                report(mut fails, .Ok, "offsited at ${t.label} answers (log-in not checked: no token here yet)")
+            } else {
+                report(mut fails, .Fail, tunnel_hint(why, t.label))
+            }
+        } else {
+            let said: str = try { Link.check(tun.addr, token)? } catch { LinkError { why, .. } => {
+                report(mut fails, .Fail, tunnel_hint(why, t.label))
+                ""
+            } }
+            if said != "" { report(mut fails, .Ok, "offsited at ${t.label}: ${if said.starts_with("ok: ") { said[4..said.len()].clone() } else { said }}") }
+        }
+        Tunnel.close(move tun)
+    }
+    if fails == 0 { 0 } else { 1 }
+}
+
+/// Through an ssh forward, a daemon that is not running looks like a reset or a closed
+/// connection: say so.
+fn tunnel_hint(why: str, host: str) -> str {
+    if why.starts_with("check failed:") || why.starts_with("offsited closed") {
+        "nothing answers on offsited's port on $host ($why): is offsited running there? (offsite server status, on $host)"
+    } else { why.clone() }
+}
+
+/// Asks offsited at `addr` whether `token` (or this device) gets in, and reports its answer.
+fn check_daemon(mut fails: u64, addr: str, token: str, label: str) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let said: str = try { Link.check(addr, token)? } catch { LinkError { why, .. } => {
+        report(mut fails, .Fail, why)
+        return
+    } }
+    report(mut fails, .Ok, "offsited at $label: ${if said.starts_with("ok: ") { said[4..said.len()].clone() } else { said }}")
+}
+
+/// Where `offsite server` finds offsited: $OFFSITED, next to this program, on $PATH, else
+/// ~/.local/bin (where the installer puts it). "" when nowhere.
+pub fn offsited_program(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("OFFSITED") is .Some(p) { return p.trim() }
+    let me: str = match std.os.argv0_bytes() {
+        .Some(b) => b.to_str() ?? "",
+        .None => "",
+    }
+    let candidates: Vec<str> = []
+    if me.contains("/") { candidates.push(std.path.join(std.path.parent(me) ?? ".", "offsited")) }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if dir != "" { candidates.push(std.path.join(dir, "offsited")) }
+    }
+    candidates.push(std.path.join(home, ".local/bin/offsited"))
+    for c in candidates {
+        let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(c)) catch { _ => continue }
+        if st.kind == .File && (st.mode & 73) != 0 { return c.clone() }
+    }
+    ""
+}
+
+/// `server ARGS...`: runs `offsited ARGS...` here, its output on ours, and returns its exit status.
+pub fn server(args: Vec<str>, home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let prog: str = offsited_program(home)
+    if prog == "" {
+        std.sys.Stdio.eprintln("offsite: offsited not found next to offsite, on PATH or in ~/.local/bin (install the server with scripts/install.sh server, or set OFFSITED)")
+        return 127
+    }
+    let cmd: std.sys.Command = std.sys.command(prog)
+    cmd.args = args.slice(1, args.len())
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let status: std.sys.Exit = try { std.sys.Process.run(cmd)?.status } catch {
+        std.sys.Nonzero { output } => output.status,
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("offsite: cannot run $prog: ${std.text.show(kind)}")
+            return 126
+        },
+    }
+    match status {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 1,
+    }
+}

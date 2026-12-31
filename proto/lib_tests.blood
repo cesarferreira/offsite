@@ -37,6 +37,7 @@ test "round-trips every client message through a byte-at-a-time stream" {
         ClientMsg.Req { id: 4000000001, msg: Box.new(ClientMsg.TabClose(2)) },
         ClientMsg.Seen { tab: 3, rev: 12 },
         ClientMsg.Pair { version: VERSION, code: "042917" },
+        ClientMsg.Check { version: VERSION, token: "t0k3n" },
     ]
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for m in sent { encode_client(m, mut out) }
@@ -153,6 +154,13 @@ test "a REQ never wraps another REQ or a HELLO" {
     out2.push_bytes(hello.view_of())
     let bad2: bool = try { let _ = decode_client(Message { kind: REQ, payload: std.bytes.Bytes.into_vec(move out2) })?; false } catch { std.Malformed { .. } => true }
     assert bad2
+    let check: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_client(ClientMsg.Check { version: VERSION, token: "t" }, mut check)
+    let out3: std.bytes.Bytes = std.bytes.Bytes.new()
+    out3.push_u32_le(3)
+    out3.push_bytes(check.view_of())
+    let bad3: bool = try { let _ = decode_client(Message { kind: REQ, payload: std.bytes.Bytes.into_vec(move out3) })?; false } catch { std.Malformed { .. } => true }
+    assert bad3
 }
 
 test "actions are requests; releases are never stale" {

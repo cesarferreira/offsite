@@ -10,7 +10,7 @@
 | `scripts/build.sh` | Builds both binaries into `bin/` and runs the unit tests |
 
 ```
-offsite (client)  --TCP: HELLO/PAIR, MOUSE, KEY, REQ(NAV, TAB_*...), SEEN, VIEWPORT-->  offsited  --CDP/WebSocket-->  Chromium (headless)
+offsite (client)  --TCP: HELLO/PAIR/CHECK, MOUSE, KEY, REQ(NAV, TAB_*...), SEEN, VIEWPORT-->  offsited  --CDP/WebSocket-->  Chromium (headless)
                     <--TOKEN, WELCOME, FRAME, DONE/FAILED, URL, TITLE, TABS, DOWNLOAD, FILE, BYE--     <--screencastFrame--
 ```
 
@@ -30,6 +30,11 @@ listener (`--tailscale`) the daemon also reads the peer's address (`getpeername`
 and the daemon sends TOKEN before WELCOME so the client keeps it. Any other tailnet device sends
 PAIR with a code from `offsited pair` instead of HELLO; a match (once, within 5 minutes) is also
 answered TOKEN then WELCOME. TOKEN is never sent otherwise.
+
+`offsite doctor` sends CHECK {version, token} instead: the daemon makes the same decision as for
+HELLO and answers BYE("ok: how it would let you in; engine, tabs") or REJECT, then closes. CHECK
+never becomes the client, so a connected window is not replaced, and it never hands out the
+token. Like HELLO and PAIR, it cannot be wrapped in REQ.
 
 ### Requests
 

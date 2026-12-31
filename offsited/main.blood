@@ -250,7 +250,7 @@ fn run_supervised(cfg: Config) needs { std.sys.Host, std.os.Libc }
     std.sys.Fs.make_dir_all(std.path.parent(cfg.pid_file) ?? ".")?
     // The listen address too, so `status` and `doctor` without the same flags look in the right place.
     // pid, listen address, and whether it listens on Tailscale too: what `status` and `pair` report.
-    std.sys.write_text(cfg.pid_file, "${std.os.current_pid()}\n${cfg.listen}\n${if cfg.tailscale { "tailscale" } else { "" }}\n")?
+    std.sys.write_text(cfg.pid_file, "${std.os.current_pid()}\n${cfg.listen}\n${if cfg.tailscale { "tailscale" } else { "" }}\n${engine_name(cfg.engine)} (${engine_binary(cfg)})\n")?
     defer std.sys.Fs.remove(cfg.pid_file) ?? ()
     let exits: Vec<u64> = []
     let notice: str = ""
@@ -919,20 +919,37 @@ fn on_readable(mut c: Client, mut cdp: Cdp, mut s: Session, token: str, mut db: 
                     if version != proto.VERSION {
                         reject(mut c, "protocol version $version, daemon speaks ${proto.VERSION}")
                         false
-                    } else if proto.token_matches(token, got) {
-                        true
-                    } else if same_owner(c, s) {
-                        // Tailscale vouches for it: one of this machine's owner's devices.
-                        log("client ${c.id}: a device of this machine's Tailscale user; letting it in")
-                        proto.encode_server(proto.ServerMsg.Token(token.clone()), mut c.out)
-                        true
-                    } else if c.peer != "" {
-                        reject(mut c, "this device is not paired: run `offsited pair` on the server, then `offsite pair HOST CODE` here")
-                        false
                     } else {
-                        reject(mut c, "bad token")
-                        false
+                        match admission(c, s, token, got) {
+                            Admit.Token => true,
+                            Admit.Owner => {
+                                // Tailscale vouches for it: one of this machine's owner's devices.
+                                log("client ${c.id}: a device of this machine's Tailscale user; letting it in")
+                                proto.encode_server(proto.ServerMsg.Token(token.clone()), mut c.out)
+                                true
+                            },
+                            Admit.Refused(why) => {
+                                reject(mut c, why)
+                                false
+                            },
+                        }
                     }
+                },
+                proto.ClientMsg.Check { version, token: got } => {
+                    // `offsite doctor`: answer, close, and leave the connected client alone.
+                    if version != proto.VERSION {
+                        reject(mut c, "protocol version $version, daemon speaks ${proto.VERSION}")
+                    } else {
+                        match admission(c, s, token, got) {
+                            Admit.Refused(why) => reject(mut c, why),
+                            a => {
+                                let how: str = if a is Admit.Token { "the token matches" } else { "a device of this machine's Tailscale user (gets the token on connect)" }
+                                let tabs: u64 = s.tabs.len()
+                                say_and_close(mut c, proto.ServerMsg.Bye("ok: $how; engine ${engine_name(s.engine)}, $tabs tab${if tabs == 1 { "" } else { "s" }} open"), "checked")
+                            },
+                        }
+                    }
+                    false
                 },
                 proto.ClientMsg.Pair { version, code } => {
                     if version != proto.VERSION {
@@ -1075,12 +1092,28 @@ fn same_owner(c: Client, s: Session) -> bool needs { std.sys.Env, std.sys.Fs, st
 }
 
 fn reject(mut c: Client, why: str) needs { std.sys.Net } {
+    say_and_close(mut c, proto.ServerMsg.Reject { why: why.clone() }, "rejected: $why")
+}
+
+/// Sends `m` and drops the connection, logging `why`.
+fn say_and_close(mut c: Client, m: proto.ServerMsg, why: str) needs { std.sys.Net } {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    proto.encode_server(proto.ServerMsg.Reject { why: why.clone() }, mut out)
+    proto.encode_server(m, mut out)
     // Best effort: the socket is fresh, so this small write fits its buffer.
     let _ = std.sys.Net.send_from(c.fd, out, 0) ?? 0
     c.dead = true
-    c.why = "rejected: $why"
+    c.why = why.clone()
+}
+
+enum Admit { Token, Owner, Refused(str) }
+
+/// Whether a client presenting `got` gets in: by the token, as a device of this machine's
+/// Tailscale user, or not (and why).
+fn admission(c: Client, s: Session, token: str, got: str) -> Admit needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if proto.token_matches(token, got) { return Admit.Token }
+    if same_owner(c, s) { return Admit.Owner }
+    if c.peer != "" { return Admit.Refused("this device is not paired: run `offsited pair` on the server, then `offsite pair HOST CODE` here") }
+    Admit.Refused("bad token")
 }
 
 fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, mut db: bsqlite.Database) -> Reply

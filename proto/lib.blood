@@ -32,6 +32,7 @@ pub const EXPORT: u8 = 15
 pub const REQ: u8 = 16
 pub const SEEN: u8 = 17
 pub const PAIR: u8 = 18
+pub const CHECK: u8 = 19
 
 // Daemon -> client.
 pub const WELCOME: u8 = 64
@@ -125,6 +126,10 @@ pub enum ClientMsg {
     /// Instead of HELLO, from a device without the token: the code `offsited pair` printed on the
     /// server. Answered with TOKEN and WELCOME, or REJECT.
     Pair { version: u16, code: str },
+    /// Instead of HELLO, from `offsite doctor`: would this token (or this device) be let in?
+    /// Answered with BYE("ok: ...") describing the daemon, or REJECT, and the connection closes.
+    /// Unlike HELLO it never takes over from the client already connected.
+    Check { version: u16, token: str },
     Unknown(u8),
 }
 
@@ -362,6 +367,12 @@ pub fn encode_client(m: ClientMsg, mut out: std.bytes.Bytes) {
             put_str(mut out, code)
             finish(mut out, at)
         },
+        ClientMsg.Check { version, token } => {
+            let at: u64 = begin(mut out, CHECK)
+            out.push_u16_le(version)
+            put_str(mut out, token)
+            finish(mut out, at)
+        },
         ClientMsg.Seen { tab, rev } => {
             let at: u64 = begin(mut out, SEEN)
             out.push_u32_le(tab)
@@ -596,11 +607,12 @@ pub fn decode_client(m: Message) -> ClientMsg fails { Malformed } {
             d.push(r.rest().view_of())
             let inner: Message = try { d.next()? } catch { TooLarge { .. } => .None } ?? fail Malformed { at: 4 }
             // Only actions are wrapped: no nesting, so a crafted message cannot recurse.
-            if inner.kind == REQ || inner.kind == HELLO || inner.kind == PAIR { fail Malformed { at: 4 } }
+            if inner.kind == REQ || inner.kind == HELLO || inner.kind == PAIR || inner.kind == CHECK { fail Malformed { at: 4 } }
             ClientMsg.Req { id, msg: Box.new(decode_client(inner)?) }
         },
         SEEN => ClientMsg.Seen { tab: r.u32()?, rev: r.u32()? },
         PAIR => ClientMsg.Pair { version: r.u16()?, code: r.str()? },
+        CHECK => ClientMsg.Check { version: r.u16()?, token: r.str()? },
         k => ClientMsg.Unknown(k),
     }
 }

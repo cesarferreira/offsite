@@ -142,14 +142,16 @@ is tried this way too.
 ## Commands
 
 `offsited help` lists them. With no command, or only flags, the daemon runs in the foreground
-(this is how the installed service starts it).
+(this is how the installed service starts it). `offsite server COMMAND` runs the same commands
+(`offsite server start --tailscale`, `offsite server pair`, ...), finding `offsited` next to
+`offsite`, on `PATH` or in `~/.local/bin` (`$OFFSITED` overrides).
 
 | Command | What |
 |---|---|
 | `offsited run [FLAGS]` | Run in the foreground |
 | `offsited start [FLAGS]` | Run in the background, output appended to `~/.offsite/offsited.log`; returns once it accepts connections |
 | `offsited stop` | SIGTERM the running daemon and wait (it shuts its engine down) |
-| `offsited status` | Running or not (exit 0 / 3), listen address, engine, config, log, installed service |
+| `offsited status` | Running or not (exit 0 / 3), listen and Tailscale address, the running engine, config, log, installed service |
 | `offsited doctor` | Check listen address, engine binary, token and profile permissions, state database, port conflicts; exit 1 on a failure |
 | `offsited token rotate` | Write a new token (mode 0600); your own Tailscale devices and `ssh:HOST` clients get it on their next connection, paired ones pair again |
 | `offsited pair` | Print a one-time code (5 minutes, one try) that lets a device of another Tailscale account in |
@@ -160,6 +162,8 @@ The client:
 ```sh
 offsite [HOST] [--token-file PATH] [--downloads DIR] [--screenshot PNG]   # same as `offsite connect`
 offsite pair HOST CODE
+offsite doctor [HOST] [--token-file PATH]   # checks Tailscale, HOST, the token and offsited there
+offsite server COMMAND [FLAGS]               # runs offsited on this machine
 offsite probe --addr 127.0.0.1:7330 [--out DIR] [--clicks N] [--scroll-secs N] https://example.com ...
 ```
 
@@ -169,6 +173,10 @@ offsite probe --addr 127.0.0.1:7330 [--out DIR] [--clicks N] [--scroll-secs N] h
 | `mac-mini:7400`, `100.88.7.6:7330` | Directly |
 | `ssh:mini` | Through an SSH tunnel to the daemon's loopback port |
 | (none) | `$OFFSITE_ADDR`, else `~/.offsite/address`, else the one tailnet device running offsited |
+
+`offsite doctor` changes nothing. It reports where HOST goes, whether a token is needed, and asks
+offsited whether this device would be let in, without taking over from a window already
+connected. Exit 1 on a failure.
 
 The daemon's pid is in `~/.offsite/offsited.pid`, and a second `run` refuses to start while it is
 alive. When the engine exits, the daemon starts it again after 1 s (doubling up to 30 s), reopens
@@ -384,6 +392,7 @@ removes it (keeping `~/.offsite`). Toolchain quirks on Linux: [docs/toolchain.md
 
 ## Troubleshooting
 
+- **Start here:** `offsite doctor mac-mini` on the client, `offsited doctor` on the server.
 - **Something on the server:** `offsited doctor`, `offsited status`, `offsited logs -f`.
 - **"offsited refused the connection: bad token":** after `offsited token rotate`, `ssh:HOST`
   clients fetch the new token on their own; otherwise copy `~/.offsite/token` again.
