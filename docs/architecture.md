@@ -85,6 +85,18 @@ every client socket. Client sockets are non-blocking with a send queue. A screen
 acked to Chromium only once the queue has handed it to the kernel, so a slow link slows Chromium
 down instead of piling up frames, and input is still read while a frame is on the wire.
 
+### Soft input
+
+For a Retina client (scale 2) the screencast normally encodes frames at 2x. While the user
+scrolls, types, clicks or drags (pointer moves with no button held do not count), the daemon
+restarts the screencast with 1x `maxWidth`/`maxHeight`: Chromium still renders the page at 2x
+(`devicePixelRatio` does not change, so the page neither relayouts nor refetches images) but
+encodes a quarter of the pixels. 250 ms after the last such input it restarts at 2x, which sends
+one sharp frame. Measured over Wi-Fi to a Mac mini (`offsite probe --scale 2`): click to frame
+50-54 ms became 39-41 ms, scrolling 41-54 fps at 115-161 Mbit/s became 51-57 fps at 57-64
+Mbit/s, and the sharp frame arrives about 330 ms after scrolling stops. `--no-soft-input` turns
+it off.
+
 ## Tabs
 
 Each tab is a Chromium page target with its own CDP session on the one DevTools socket; only the

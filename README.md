@@ -169,7 +169,7 @@ offsite [HOST] [--token-file PATH] [--downloads DIR] [--screenshot PNG]   # same
 offsite pair HOST CODE
 offsite doctor [HOST] [--token-file PATH]   # checks Tailscale, HOST, the token and offsited there
 offsite server COMMAND [FLAGS]               # runs offsited on this machine
-offsite probe --addr 127.0.0.1:7330 [--out DIR] [--clicks N] [--scroll-secs N] https://example.com ...
+offsite probe --addr 127.0.0.1:7330 [--out DIR] [--clicks N] [--scroll-secs N] [--scale 1|2] https://example.com ...
 ```
 
 | HOST | Goes to |
@@ -211,6 +211,7 @@ manager may then restart the whole daemon). SIGTERM or Ctrl-C shuts the engine d
 | `--size WxH` | `1280x800` | Viewport until a client sends its own |
 | `--quality 1-100` | `70` | Starting and highest JPEG quality |
 | `--no-adapt` | off | Hold JPEG quality fixed (for measurements) |
+| `--no-soft-input` | off | Keep Retina frames at full resolution while you scroll, type, click or drag; by default they drop to 1x until 250 ms after the last input ([how](docs/architecture.md#soft-input)) |
 | `--device-scale 1\|2` | 2 on macOS, 1 elsewhere | Pixel density the engine renders at |
 | `--url URL` | `about:blank` | Start page: the first tab when none are saved, and new tabs |
 | `--search URL` | `https://duckduckgo.com/?q=%s` | Search page for address-bar search terms; `%s` becomes the encoded terms |

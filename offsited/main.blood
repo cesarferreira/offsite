@@ -40,6 +40,8 @@ pub struct Config {
     pub height: u64 = 800,
     pub quality: u64 = 70,
     pub adapt: bool = true,
+    /// Frames at 1x while the user scrolls, types, clicks or drags, then one sharp frame.
+    pub soft_input: bool = true,
     /// 0 picks per platform: 2 on macOS, where the Mac mini renders on its GPU and the client
     /// is a Retina MacBook; 1 elsewhere, since software rendering at 2x halves the frame rate.
     pub device_scale: u64 = 0,
@@ -69,7 +71,7 @@ pub struct EngineExited {
     pub why: str,
 }
 
-const USAGE: str = "usage: offsited [COMMAND] [--config PATH] [FLAGS]\n\ncommands:\n  run            run in the foreground (the default)\n  start          run in the background, output to the log\n  stop           stop the background daemon (and its engine)\n  status         is it running, and with what\n  doctor         check the setup; changes nothing\n  token rotate   replace the client token\n  pair           print a one-time code that lets a device in (offsite pair HOST CODE)\n  logs [-n N] [-f]  show the log\n\nThe config file (default ~/.offsite/config.json) is a JSON object of these flags without their dashes, e.g. {\"engine\": \"chromium\", \"max-tabs\": 5}; flags override it.\n\nflags: [--engine blood|chromium] [--blood-browser PATH] [--engine-port N] [--engine-arg ARG]... [--frames screencast|screenshot] [--chrome PATH] [--listen HOST:PORT] [--tailscale] [--allow-remote-listen] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--allow-private] [--allow-downloads] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--device-scale 1|2] [--url URL] [--search URL-WITH-%s] [--max-tabs N] [--idle-timeout MINUTES] [--no-sandbox]\n"
+const USAGE: str = "usage: offsited [COMMAND] [--config PATH] [FLAGS]\n\ncommands:\n  run            run in the foreground (the default)\n  start          run in the background, output to the log\n  stop           stop the background daemon (and its engine)\n  status         is it running, and with what\n  doctor         check the setup; changes nothing\n  token rotate   replace the client token\n  pair           print a one-time code that lets a device in (offsite pair HOST CODE)\n  logs [-n N] [-f]  show the log\n\nThe config file (default ~/.offsite/config.json) is a JSON object of these flags without their dashes, e.g. {\"engine\": \"chromium\", \"max-tabs\": 5}; flags override it.\n\nflags: [--engine blood|chromium] [--blood-browser PATH] [--engine-port N] [--engine-arg ARG]... [--frames screencast|screenshot] [--chrome PATH] [--listen HOST:PORT] [--tailscale] [--allow-remote-listen] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--allow-private] [--allow-downloads] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--no-soft-input] [--device-scale 1|2] [--url URL] [--search URL-WITH-%s] [--max-tabs N] [--idle-timeout MINUTES] [--no-sandbox]\n"
 
 pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
     let c: Config = Config {
@@ -89,6 +91,10 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
         }
         if a == "--no-adapt" {
             c.adapt = false
+            continue(i + 1)
+        }
+        if a == "--no-soft-input" {
+            c.soft_input = false
             continue(i + 1)
         }
         if a == "--allow-remote-listen" {
@@ -297,6 +303,12 @@ pub struct Session {
     pub scale: u64 = 1,
     /// What Chromium renders at (`--device-scale`); frames for a 1x client are downscaled.
     pub device_scale: u64 = 1,
+    /// Soft input (`--no-soft-input` turns it off): while the user interacts, screencast frames
+    /// are encoded at 1x, a quarter of the pixels of a Retina frame, which Chromium encodes and the
+    /// link carries faster. `soft` says they are now; `soft_at` is the last interaction.
+    pub soft_input: bool = true,
+    pub soft: bool = false,
+    pub soft_at: u64 = 0,
     /// What a new tab opens when the client gives no URL, and when the last tab closes.
     pub start_url: str,
     pub allow_private: bool = false,
@@ -510,6 +522,8 @@ const MAX_CLIENTS: u64 = 8
 const HANDSHAKE_NS: u64 = 5_000_000_000
 /// Plaintext sealed per TLS write: small enough to keep the queue close to the socket.
 const SEAL_CHUNK: u64 = 65536
+/// Soft input ends this long after the last interaction, with one full-resolution frame.
+const SOFT_SETTLE_NS: u64 = 250_000_000
 /// Screenshot frames: about 15 fps after input or change, backing off to 2 fps on a still page.
 const SHOT_FAST_NS: u64 = 66_000_000
 const SHOT_SLOW_NS: u64 = 500_000_000
@@ -545,7 +559,7 @@ fn run(cfg: Config, notice: str) needs { std.sys.Host, std.os.Libc }
     cdp.trace = std.sys.Env.var("OFFSITED_TRACE_CDP") is .Some(_)
     defer cdp.close()
 
-    let s: Session = Session { width: cfg.width, height: cfg.height, start_url: cfg.start_url.clone(), device_scale: cfg.device_scale, download_dir: cfg.download_dir.clone(), allow_private: cfg.allow_private, allow_downloads: cfg.allow_downloads, engine: cfg.engine, search: cfg.search.clone(), notice: notice.clone(), token_file: cfg.token_file.clone(), max_tabs: cfg.max_tabs, idle_ns: cfg.idle_minutes * 60_000_000_000, last_client_ns: std.sys.Clock.now() }
+    let s: Session = Session { width: cfg.width, height: cfg.height, start_url: cfg.start_url.clone(), device_scale: cfg.device_scale, download_dir: cfg.download_dir.clone(), allow_private: cfg.allow_private, allow_downloads: cfg.allow_downloads, engine: cfg.engine, search: cfg.search.clone(), notice: notice.clone(), token_file: cfg.token_file.clone(), max_tabs: cfg.max_tabs, idle_ns: cfg.idle_minutes * 60_000_000_000, last_client_ns: std.sys.Clock.now(), soft_input: cfg.soft_input }
     s.input.mac = std.os.target() == .MacOs
     // What the engine actually does is probed here: a refused command turns its capability off.
     let existing: str = cdp.call("Target.getTargets", "{}", false) catch {
@@ -705,7 +719,7 @@ fn step(
 ) -> u8 needs { std.sys.Host, std.os.Libc }
     fails { DaemonError, std.sys.IoError, http.WsError, std.os.Errno, std.Malformed, std.json.Bad } {
     tailnet_bind(mut tail, mut poller, mut s)
-    let wait: u64 = if s.caps.frames == .Screenshot && s.streaming { 20_000_000 } else { 250_000_000 }
+    let wait: u64 = if (s.caps.frames == .Screenshot && s.streaming) || s.soft { 20_000_000 } else { 250_000_000 }
     let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait))?
     let stop: bool = false
     let msgs: Vec<str> = []
@@ -786,6 +800,11 @@ fn step(
         let id: u64 = s.select
         s.select = 0
         activate(mut cdp, mut s, mut adapt, mut clients, id)?
+    }
+    // Soft input is over: back to full resolution, which starts with a sharp frame.
+    if s.soft && now - s.soft_at >= SOFT_SETTLE_NS {
+        s.soft = false
+        s.restart = true
     }
     if s.restart {
         s.restart = false
@@ -911,6 +930,23 @@ fn promote(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clie
     flush(mut clients[i], mut cdp, mut adapt)?
 }
 
+/// Device pixels per CSS pixel of the frames being sent: 1 during soft input.
+fn frame_scale(s: Session) -> u64 {
+    if s.soft { 1 } else { s.scale }
+}
+
+/// Whether `msg` is the user acting on the page: scrolling, typing, pressing or dragging.
+/// Moving the pointer over the page is not, so hovering keeps frames sharp.
+fn interacts(msg: proto.ClientMsg, buttons: u8) -> bool {
+    match msg {
+        proto.ClientMsg.Mouse { action, .. } => action != .Move || buttons != 0,
+        proto.ClientMsg.Wheel { .. } => true,
+        proto.ClientMsg.Key { .. } => true,
+        proto.ClientMsg.Text(_) => true,
+        _ => false,
+    }
+}
+
 fn restart_screencast(mut cdp: Cdp, mut s: Session, quality: u64)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
@@ -921,7 +957,7 @@ fn restart_screencast(mut cdp: Cdp, mut s: Session, quality: u64)
         return
     }
     if s.streaming { let _ = cdp.send("Page.stopScreencast", "{}", true)? }
-    let _ = cdp.send("Page.startScreencast", screencast_params(quality, s.width, s.height, s.scale), true)?
+    let _ = cdp.send("Page.startScreencast", screencast_params(quality, s.width, s.height, frame_scale(s)), true)?
 }
 
 /// Reads what a client sent. Returns true when this read completed its handshake.
@@ -1236,6 +1272,13 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, 
             c.drop_logged = true
         }
         return .Quiet
+    }
+    if s.soft_input && s.scale > 1 && s.caps.frames == .Screencast && interacts(msg, s.input.buttons) {
+        s.soft_at = std.sys.Clock.now()
+        if !s.soft {
+            s.soft = true
+            s.restart = true
+        }
     }
     let call: Option<CdpCall> = match msg {
         proto.ClientMsg.Mouse { action, x, y, button, clicks, mods } => .Some(mouse_call(mut s.input, action, x, y, button, clicks, mods)),
@@ -1791,8 +1834,8 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             proto.encode_frame(proto.FrameHeader {
                 t_ns: now,
                 input_ns,
-                width: (mw * s.scale.to_f64()).to_u64().to_u32(),
-                height: (mh * s.scale.to_f64()).to_u64().to_u32(),
+                width: (mw * frame_scale(s).to_f64()).to_u64().to_u32(),
+                height: (mh * frame_scale(s).to_f64()).to_u64().to_u32(),
                 tab: s.active.to_u32(),
                 rev: s.frame_rev,
             }, jpeg.view_of(), mut clients[i].out)

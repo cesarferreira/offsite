@@ -61,3 +61,15 @@ test "sizes Retina screencasts in device pixels" {
 test "reads URL and title in one evaluation" {
     assert title_call().params == "{\"expression\":\"location.href + '\\\\n' + document.title\",\"returnByValue\":true}"
 }
+
+test "soft input starts on scrolling, typing, pressing and dragging, not on hovering" {
+    assert interacts(proto.ClientMsg.Wheel { x: 1, y: 1, dx: 0, dy: 60, mods: 0 }, 0)
+    assert interacts(proto.ClientMsg.Text("a"), 0)
+    assert interacts(proto.ClientMsg.Key { down: true, key: "a", code: "KeyA", vk: 65, text: "a", mods: 0 }, 0)
+    assert interacts(proto.ClientMsg.Mouse { action: .Down, x: 1, y: 1, button: .Left, clicks: 1, mods: 0 }, 0)
+    assert interacts(proto.ClientMsg.Mouse { action: .Up, x: 1, y: 1, button: .Left, clicks: 1, mods: 0 }, 1)
+    // A move with a button held is a drag; without, it is hovering.
+    assert interacts(proto.ClientMsg.Mouse { action: .Move, x: 1, y: 1, button: .None, clicks: 0, mods: 0 }, 1)
+    assert !interacts(proto.ClientMsg.Mouse { action: .Move, x: 1, y: 1, button: .None, clicks: 0, mods: 0 }, 0)
+    assert !interacts(proto.ClientMsg.Ping(1), 0)
+}

@@ -11,7 +11,7 @@ pub enum Setting { Switch, Value, List }
 
 pub fn setting_kind(key: str) -> Option<Setting> {
     match key {
-        "no-sandbox" | "no-adapt" | "allow-remote-listen" | "fresh" | "allow-downloads" | "allow-private" | "tailscale" => .Some(Setting.Switch),
+        "no-sandbox" | "no-adapt" | "no-soft-input" | "allow-remote-listen" | "fresh" | "allow-downloads" | "allow-private" | "tailscale" => .Some(Setting.Switch),
         "listen" | "chrome" | "engine" | "blood-browser" | "engine-port" | "frames" | "profile" | "token-file" | "db"
             | "downloads" | "url" | "quality" | "device-scale" | "size" | "search" | "max-tabs" | "idle-timeout" | "log" | "pid-file" => .Some(Setting.Value),
         "engine-arg" => .Some(Setting.List),
