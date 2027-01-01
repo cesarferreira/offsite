@@ -11,10 +11,26 @@ test "a reinstall keeps the service's flags and applies the given ones" {
     assert serve_flags(base, ["--max-tabs", "4", "--allow-downloads"])? == ["--listen", "127.0.0.1:7330", "--engine", "chromium", "--chrome", "/c/chrome", "--tailscale", "--allow-downloads", "--max-tabs", "4"]
 }
 
-test "naming an engine's binary picks that engine" {
+test "naming an engine's binary picks that engine and keeps the other's" {
     let base: Vec<str> = ["--listen", "127.0.0.1:7330", "--engine", "chromium", "--chrome", "/c/chrome"]
-    assert serve_flags(base, ["--blood-browser", "/b"])? == ["--listen", "127.0.0.1:7330", "--engine", "blood", "--blood-browser", "/b"]
-    assert serve_flags(["--engine", "blood", "--blood-browser", "/b"], ["--chrome", "/c2"])? == ["--engine", "chromium", "--chrome", "/c2"]
+    assert serve_flags(base, ["--blood-browser", "/b"])? == ["--listen", "127.0.0.1:7330", "--chrome", "/c/chrome", "--engine", "blood", "--blood-browser", "/b"]
+    assert serve_flags(["--engine", "blood", "--blood-browser", "/b"], ["--chrome", "/c2"])? == ["--blood-browser", "/b", "--engine", "chromium", "--chrome", "/c2"]
+}
+
+test "--engine alone switches engines and keeps both binaries" {
+    let base: Vec<str> = ["--listen", "127.0.0.1:7330", "--engine", "chromium", "--chrome", "/c", "--blood-browser", "/b"]
+    assert serve_flags(base, ["--engine", "blood"])? == ["--listen", "127.0.0.1:7330", "--chrome", "/c", "--blood-browser", "/b", "--engine", "blood"]
+    let r: Result<Vec<str>, DaemonError> = try serve_flags(base, ["--engine", "webkit"])
+    assert r.is_err()
+}
+
+test "a release's checksum is found by file name" {
+    let sums: str = "aaa  blood-browser-linux-x64.gz\nbbb  blood-browser-macos-arm64.gz\nccc *install.sh\n"
+    assert checksum_for(sums, "blood-browser-macos-arm64.gz") == "bbb"
+    assert checksum_for(sums, "install.sh") == "ccc"
+    assert checksum_for(sums, "nope.gz") == ""
+    assert blood_platform("Darwin arm64") == "macos-arm64"
+    assert blood_platform("Darwin x86_64") == ""
 }
 
 test "bad serve flags are refused" {

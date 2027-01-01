@@ -11,7 +11,7 @@ const DEFAULT_PORT: str = "7330"
 const CFT: str = "https://googlechromelabs.github.io/chrome-for-testing/LATEST_RELEASE_STABLE"
 const CFT_STORE: str = "https://storage.googleapis.com/chrome-for-testing-public"
 
-pub const SERVE_USAGE: str = "usage: offsited serve [--port N] [--no-tailscale] [--chrome PATH | --blood-browser PATH] [DAEMON FLAGS]\n       offsited serve --foreground [...]   run in this terminal instead of as a service\n       offsited serve --print [...]        show the service file, change nothing\n       offsited serve --uninstall          stop and remove the service (keeps ~/.offsite)\n\nInstalls offsited as a login service (started now, at every login, and again if it exits) listening\non 127.0.0.1 and this machine's Tailscale address, never a plain LAN address. With no engine named it\nuses Chromium, downloading chrome-headless-shell into ~/.offsite/chrome the first time. Run again, it\nkeeps the installed service's flags and applies the ones given.\n"
+pub const SERVE_USAGE: str = "usage: offsited serve [--engine chromium|blood] [--port N] [--no-tailscale] [--chrome PATH | --blood-browser PATH] [DAEMON FLAGS]\n       offsited serve --foreground [...]   run in this terminal instead of as a service\n       offsited serve --print [...]        show the service file, change nothing\n       offsited serve --uninstall          stop and remove the service (keeps ~/.offsite)\n\nInstalls offsited as a login service (started now, at every login, and again if it exits) listening\non 127.0.0.1 and this machine's Tailscale address, never a plain LAN address. It uses Chromium unless told\n--engine blood; either is found on this machine or downloaded the first time (chrome-headless-shell\ninto ~/.offsite/chrome, blood-browser into ~/.offsite/blood-browser). Run again, it keeps the\ninstalled service's flags and applies the ones given, so `serve --engine blood` and\n`serve --engine chromium` switch engines.\n"
 
 /// What `serve` was asked to do.
 @derive(Copy, Eq)
@@ -73,15 +73,15 @@ pub fn serve_flags(base: Vec<str>, given: Vec<str>) -> Vec<str> fails { DaemonEr
             .Some(Setting.Value) => {
                 if i + 1 >= given.len() { fail DaemonError { why: "missing value for $a" } }
                 out = without(out, a)
-                if a == "--chrome" {
-                    out = without(without(out, "--blood-browser"), "--engine")
+                // Naming a binary picks its engine; the other engine's binary stays, so switching
+                // back with just --engine finds it again.
+                if a == "--chrome" || a == "--blood-browser" {
+                    out = without(out, "--engine")
                     out.push("--engine")
-                    out.push("chromium")
+                    out.push(if a == "--chrome" { "chromium" } else { "blood" })
                 }
-                if a == "--blood-browser" {
-                    out = without(without(out, "--chrome"), "--engine")
-                    out.push("--engine")
-                    out.push("blood")
+                if a == "--engine" && given[i + 1] != "blood" && given[i + 1] != "chromium" {
+                    fail DaemonError { why: "--engine takes blood or chromium" }
                 }
                 out.push(a.clone())
                 out.push(given[i + 1].clone())
@@ -157,7 +157,61 @@ fn is_macos() -> bool needs { std.sys.Process } {
     (run_quiet("uname", ["-s"]) ?? "").trim() == "Darwin"
 }
 
-/// chrome-headless-shell under ~/.offsite/chrome, downloaded from Chrome for Testing when missing.
+/// Context.dev's name for this machine's blood-browser build ("" when it has none).
+pub fn blood_platform(uname: str) -> str {
+    match uname.trim() {
+        "Darwin arm64" => "macos-arm64",
+        "Linux x86_64" => "linux-x64",
+        "Linux aarch64" | "Linux arm64" => "linux-arm64",
+        _ => "",
+    }
+}
+
+/// The SHA-256 that a SHA256SUMS file (`HEX  NAME` lines) lists for `name` ("" when none).
+pub fn checksum_for(sums: str, name: str) -> str {
+    for l in sums.lines() {
+        let t: str = l.trim()
+        if t.ends_with(" $name") || t.ends_with(" *$name") {
+            return (t.split(" ").get_cloned(0) ?? "").trim()
+        }
+    }
+    ""
+}
+
+/// blood-browser: on PATH, in ~/.local/bin or ~/.offsite/blood-browser, else downloaded there from
+/// Context.dev's latest GitHub release and checked against the release's SHA256SUMS.
+fn ensure_blood(home: str) -> str needs { std.sys.Host } fails { DaemonError } {
+    let found: str = find_program("blood-browser", "${std.sys.Env.var("PATH") ?? ""}:${std.path.join(home, ".local/bin")}:${std.path.join(home, ".offsite/blood-browser")}")
+    if found != "" { return found }
+    let uname: str = (run_quiet("uname", ["-sm"]) ?? "").trim()
+    let plat: str = blood_platform(uname)
+    if plat == "" { fail DaemonError { why: "blood-browser has no release for $uname: build it and pass --blood-browser PATH" } }
+    let dir: str = std.path.join(home, ".offsite/blood-browser")
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail DaemonError { why: "cannot create $dir" } }
+    let gz: str = "blood-browser-$plat.gz"
+    say("downloading blood-browser ($plat) into $dir")
+    let url: str = "https://github.com/context-dot-dev/blood-browser/releases/latest/download"
+    let gz_path: str = std.path.join(dir, gz)
+    if !run_shown("curl", ["-fL", "--progress-bar", "-o", gz_path.clone(), "$url/$gz"]) { fail DaemonError { why: "downloading blood-browser failed" } }
+    let sums: str = run_quiet("curl", ["-fsSL", "$url/SHA256SUMS"]) ?? ""
+    let want: str = checksum_for(sums, gz)
+    let hashed: str = run_quiet("shasum", ["-a", "256", gz_path.clone()]) ?? (run_quiet("sha256sum", [gz_path.clone()]) ?? "")
+    let got: str = (hashed.split(" ").get_cloned(0) ?? "").trim()
+    if want == "" || got != want {
+        let _ = run_quiet("rm", ["-f", gz_path])
+        fail DaemonError { why: "blood-browser's checksum did not match its release's SHA256SUMS; not installed" }
+    }
+    let _ = run_quiet("gunzip", ["-f", gz_path])
+    let _ = run_quiet("mv", ["-f", std.path.join(dir, "blood-browser-$plat"), std.path.join(dir, "blood-browser")])
+    let _ = run_quiet("chmod", ["755", std.path.join(dir, "blood-browser")])
+    let ok: bool = true
+    let bin: str = std.path.join(dir, "blood-browser")
+    if !ok || !(std.sys.Fs.exists(bin) ?? false) { fail DaemonError { why: "downloading blood-browser failed (or its checksum did not match)" } }
+    bin
+}
+
+/// chrome-headless-shell: ~/.offsite/chrome or an unzipped ~/chrome-headless-shell-PLATFORM, else
+/// downloaded into ~/.offsite/chrome from Chrome for Testing.
 fn ensure_chrome(home: str) -> str needs { std.sys.Host } fails { DaemonError } {
     let uname: str = (run_quiet("uname", ["-sm"]) ?? "").trim()
     let plat: str = cft_platform(uname)
@@ -165,6 +219,8 @@ fn ensure_chrome(home: str) -> str needs { std.sys.Host } fails { DaemonError } 
     let dir: str = std.path.join(home, ".offsite/chrome")
     let bin: str = std.path.join(dir, "chrome-headless-shell-$plat/chrome-headless-shell")
     if std.sys.Fs.exists(bin) ?? false { return bin }
+    let own: str = std.path.join(home, "chrome-headless-shell-$plat/chrome-headless-shell")
+    if std.sys.Fs.exists(own) ?? false { return own }
     let version: str = (run_quiet("curl", ["-fsSL", CFT]) ?? "").trim()
     if version == "" || version.contains(" ") { fail DaemonError { why: "cannot reach Chrome for Testing to download chrome-headless-shell (is curl installed and the network up?); or pass --chrome PATH" } }
     std.sys.Fs.make_dir_all(dir) catch { _ => fail DaemonError { why: "cannot create $dir" } }
@@ -224,7 +280,15 @@ pub fn cmd_serve(given: Vec<str>, home: str) -> u8 needs { std.sys.Host } fails 
     let flags: Vec<str> = serve_flags(base, rest)?
     let engine: str = flag_value(flags, "--engine")
     if engine == "blood" {
-        if flag_value(flags, "--blood-browser") == "" { fail DaemonError { why: "--engine blood needs --blood-browser PATH" } }
+        if flag_value(flags, "--blood-browser") == "" {
+            if mode == .Print {
+                flags.push("--blood-browser")
+                flags.push("blood-browser")
+            } else {
+                flags.push("--blood-browser")
+                flags.push(ensure_blood(home)?)
+            }
+        }
     } else if flag_value(flags, "--chrome") == "" {
         if mode == .Print {
             flags.push("--chrome")

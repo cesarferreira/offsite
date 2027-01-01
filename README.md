@@ -1,7 +1,7 @@
 <div align="center">
   <h1>offsite</h1>
   <p>
-    A browser that runs on another computer: yours only sees the pixels
+    Browse from this computer while another one does all the networking: this one only sees pixels
   </p>
 
   <p>
@@ -16,13 +16,22 @@
   <img src="public/demo.gif" width="900" alt="offsite client browsing Wikipedia and OpenStreetMap on a mac-mini">
 </div>
 
-The browser engine runs on a server (say a Mac mini at home) under `offsited`. The client,
-`offsite`, shows its frames in a native window and sends your mouse and keyboard back. Pages are
-fetched by the server, so the machine you sit at never contacts the sites you visit. Both sides
-are written in [Blood](https://github.com/anomalyco/blood).
+Offsite splits a browser across two computers you own:
 
-Engines: Chromium (what `offsite serve` sets up, tested) or Context.dev's Blood Browser
-(experimental; the default of a bare `offsited run`). The engine is never switched or substituted
+- **The server** (say a Mac mini at home) runs the real browser. It owns all the network data:
+  every DNS lookup and connection, the cookies and logins, history, bookmarks and downloads.
+  Sites see its address.
+- **The client**, the computer you sit at, never touches any of that. A native window shows
+  pictures of the page and sends your mouse and keyboard back, over one encrypted connection to
+  the server.
+
+So the client's network, and anything watching it, sees a single encrypted stream to your server:
+no sites, no DNS lookups, no cookies. What this hides and what it doesn't is under
+[Privacy](#privacy). Both sides are written in [Blood](https://github.com/anomalyco/blood).
+
+Engines: Chromium (what `offsite serve` sets up, tested) or Context.dev's
+[Blood Browser](https://github.com/context-dot-dev/blood-browser) (experimental; `offsite serve
+--engine blood` switches to it). The engine is never switched or substituted
 silently.
 
 ## Install
@@ -67,8 +76,9 @@ new version. It installs into `~/.local/bin` (`PREFIX=/usr/local` changes that).
 offsite client mac-mini                # a specific server, by its Tailscale machine or MagicDNS name
 offsite serve --port 7400              # another port; run again later and the flags you set are kept
 offsite serve --allow-downloads        # any daemon flag (see Options) goes into the service
+offsite serve --engine blood           # switch to Context.dev's Blood Browser (experimental), downloaded if needed
+offsite serve --engine chromium        # and back; every other setting is kept
 offsite serve --chrome PATH            # your own chrome-headless-shell instead of the downloaded one
-offsite serve --blood-browser PATH     # Context.dev's Blood Browser engine (experimental)
 offsite serve --foreground             # run in this terminal instead of as a service
 offsite serve --print                  # show the service file, change nothing
 offsite serve --uninstall              # stop and remove the service (keeps ~/.offsite)
@@ -113,7 +123,7 @@ make app           # dist/Offsite.app (ARGS="--addr mac-mini" to name the server
 
 `make archive` builds the archive the install script downloads
 (`dist/offsite-darwin-arm64.tar.gz`). `make release` publishes it as GitHub release `vVERSION`:
-bump `version` in the three `package.blood` files, commit and push first (it refuses otherwise).
+bump `version` in `offsite/package.blood` and `offsited/package.blood`, commit and push first (it refuses otherwise).
 
 </details>
 
@@ -173,7 +183,7 @@ manager may then restart the whole daemon). SIGTERM or Ctrl-C shuts the engine d
 | `--tailscale` | off (on in the installed service) | Also listen on this machine's Tailscale address, same port |
 | `--allow-remote-listen` | off | Permit a non-loopback `--listen` |
 | `--engine blood\|chromium` | `blood` | Which engine renders pages |
-| `--blood-browser PATH` | `blood-browser` on `PATH` | Blood Browser binary |
+| `--blood-browser PATH` | `blood-browser` on `PATH` (`offsite serve` also looks in `~/.local/bin` and downloads it otherwise) | Blood Browser binary |
 | `--engine-port N` | `9222` | Loopback port of Blood Browser's CDP server |
 | `--engine-arg ARG` | none | Extra argument for `blood-browser serve --cdp` (repeatable) |
 | `--frames screencast\|screenshot` | per engine | How frames are captured (Blood: screenshot until screencast is verified) |
@@ -298,8 +308,9 @@ How the protocol, the daemon loop, tabs and downloads work in detail:
 
 ## Privacy
 
-Pages are fetched by the server. The client machine's network sees only the encrypted connection to the server (TLS inside Tailscale or SSH): no DNS
-lookups, no connections to sites, no cookies. The client receives frames plus the current tab's URL
+The server fetches every page, so sites and their trackers see the server's address, never the
+client's. The client machine's network sees only the encrypted connection to the server (TLS inside
+Tailscale or SSH): no DNS lookups, no connections to sites, no cookies. The client receives frames plus the current tab's URL
 and title, keeps them in memory only, and writes no history, cache or cookies. History, bookmarks
 and tabs live in the server's database. Neither side logs URLs or titles.
 
