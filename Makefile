@@ -35,7 +35,7 @@ lint: ## Lint every package
 app: client ## Wrap the client into dist/Offsite.app (ARGS: --addr ssh:HOST, --out DIR)
 	scripts/make-app.sh $(ARGS)
 
-install: build ## Install offsite and offsited into PREFIX/bin (default ~/.local/bin): `offsite` is the client, `offsite server ...` the server
+install: build ## Install offsite and offsited into PREFIX/bin (default ~/.local/bin): then `offsite serve` on the server, `offsite client` on the client
 	install -d "$(PREFIX)/bin"
 	install -m 0755 bin/offsite "$(PREFIX)/bin/offsite"
 	install -m 0755 bin/offsited "$(PREFIX)/bin/offsited"
@@ -45,7 +45,7 @@ install: build ## Install offsite and offsited into PREFIX/bin (default ~/.local
 uninstall: ## Remove offsite and offsited from PREFIX/bin (not the service: see uninstall-daemon)
 	rm -f "$(PREFIX)/bin/offsite" "$(PREFIX)/bin/offsited"
 
-install-daemon: daemon ## Install offsited as a login service (ARGS: --blood-browser PATH | --chrome PATH ...)
+install-daemon: daemon ## Install bin/offsited as the login service via `offsited serve` (ARGS: --chrome PATH, --port N, ...)
 	scripts/install-daemon.sh $(ARGS)
 
 uninstall-daemon: ## Stop and remove the service (keeps ~/.offsite)

@@ -152,7 +152,7 @@ fn accepting(listen: str) -> bool needs { std.sys.Net } {
     true
 }
 
-/// The service file `scripts/install-daemon.sh` writes, when it is installed ("" when not).
+/// The service file `offsited serve` writes, when it is installed ("" when not).
 fn installed_service(home: str) -> str needs { std.sys.Fs } {
     let paths: Vec<str> = [std.path.join(home, "Library/LaunchAgents/dev.offsite.offsited.plist"), std.path.join(home, ".config/systemd/user/offsited.service")]
     for p in paths {
@@ -241,7 +241,7 @@ pub fn cmd_stop(cfg: Config, home: str) -> u8 needs { std.sys.Host } {
     say("offsited stopped (pid $pid)")
     let s: str = installed_service(home)
     if s != "" {
-        say("note: its service ($s) restarts it; scripts/install-daemon.sh --uninstall removes the service")
+        say("note: its service ($s) restarts it; offsite serve --uninstall removes the service")
     }
     0
 }
@@ -507,7 +507,7 @@ fn listen_port_of(listen: str) -> str {
 }
 
 /// The daemon flags an installed service starts offsited with: the `ProgramArguments` of the
-/// launchd plist, or the `ExecStart` of the systemd unit, as `scripts/install-daemon.sh` writes
+/// launchd plist, or the `ExecStart` of the systemd unit, as `offsited serve` writes
 /// them, without the program itself. Empty when `text` is neither.
 pub fn service_args(text: str) -> Vec<str> {
     let all: Vec<str> = if text.contains("<key>ProgramArguments</key>") { plist_args(text) } else { exec_start_args(text) }

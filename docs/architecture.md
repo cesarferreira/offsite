@@ -6,9 +6,10 @@
 |---|---|
 | `proto/` | Wire protocol (version 5) shared by both sides: typed client and daemon messages, framing, handshake; `secure.blood` is the TLS layer |
 | `offsited/` | Daemon: launches Chromium, speaks CDP over WebSocket, keeps the tabs, screencasts the shown one to one authenticated client, translates input, adapts JPEG quality |
-| `offsite/` | Client: `connect` (native window via `pkg/ui`), `pair`, `doctor`, `server` (runs offsited), and `probe` (headless measurement harness); `tailnet.blood` finds the server through `tailscale status` |
+| `offsite/` | Client: `client`/`connect` (native window via `pkg/ui`), `pair`, `doctor`, `serve` and `server` (run offsited), and `probe` (headless measurement harness); `tailnet.blood` finds the server through `tailscale status` |
+| `offsited/serve.blood` | `offsited serve`: downloads chrome-headless-shell from Chrome for Testing when no engine is named, and writes and (re)starts the launchd agent or systemd user unit, keeping an installed service's flags |
 | `offsited/tailnet.blood` | The daemon's Tailscale address, `whois` owner checks, pairing codes |
-| `scripts/` | `build.sh` (both binaries into `bin/`, unit tests), `install.sh` (curl installer), `install-daemon.sh` (launchd / systemd service), `make-app.sh` (macOS app) |
+| `scripts/` | `build.sh` (both binaries into `bin/`, unit tests), `install.sh` (curl installer: the release archive, else a source build), `release.sh` (that archive), `install-daemon.sh` (a checkout's `bin/offsited` as the service, through `offsited serve`), `make-app.sh` (macOS app) |
 
 ```
 offsite (client)  --TLS over TCP: HELLO/PAIR/CHECK, MOUSE, KEY, REQ(NAV, TAB_*...), SEEN, VIEWPORT-->  offsited  --CDP/WebSocket-->  Chromium (headless)

@@ -179,7 +179,7 @@ pub fn offsited_program(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
 pub fn server(args: Vec<str>, home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let prog: str = offsited_program(home)
     if prog == "" {
-        std.sys.Stdio.eprintln("offsite: offsited not found next to offsite, on PATH or in ~/.local/bin (install the server with scripts/install.sh server, or set OFFSITED)")
+        std.sys.Stdio.eprintln("offsite: offsited not found next to offsite, on PATH or in ~/.local/bin (install both with the install script in the README, or set OFFSITED)")
         return 127
     }
     let cmd: std.sys.Command = std.sys.command(prog)

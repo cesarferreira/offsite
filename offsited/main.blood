@@ -71,7 +71,7 @@ pub struct EngineExited {
     pub why: str,
 }
 
-const USAGE: str = "usage: offsited [COMMAND] [--config PATH] [FLAGS]\n\ncommands:\n  run            run in the foreground (the default)\n  start          run in the background, output to the log\n  stop           stop the background daemon (and its engine)\n  status         is it running, and with what\n  doctor         check the setup; changes nothing\n  token rotate   replace the client token\n  pair           print a one-time code that lets a device in (offsite pair HOST CODE)\n  logs [-n N] [-f]  show the log\n\nThe config file (default ~/.offsite/config.json) is a JSON object of these flags without their dashes, e.g. {\"engine\": \"chromium\", \"max-tabs\": 5}; flags override it.\n\nflags: [--engine blood|chromium] [--blood-browser PATH] [--engine-port N] [--engine-arg ARG]... [--frames screencast|screenshot] [--chrome PATH] [--listen HOST:PORT] [--tailscale] [--allow-remote-listen] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--allow-private] [--allow-downloads] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--no-soft-input] [--device-scale 1|2] [--url URL] [--search URL-WITH-%s] [--max-tabs N] [--idle-timeout MINUTES] [--no-sandbox]\n"
+const USAGE: str = "usage: offsited [COMMAND] [--config PATH] [FLAGS]\n\ncommands:\n  serve          set this machine up as the server: a login service, Chromium downloaded if needed (serve --help)\n  run            run in the foreground (the default)\n  start          run in the background, output to the log\n  stop           stop the background daemon (and its engine)\n  status         is it running, and with what\n  doctor         check the setup; changes nothing\n  token rotate   replace the client token\n  pair           print a one-time code that lets a device in (offsite pair HOST CODE)\n  logs [-n N] [-f]  show the log\n\nThe config file (default ~/.offsite/config.json) is a JSON object of these flags without their dashes, e.g. {\"engine\": \"chromium\", \"max-tabs\": 5}; flags override it.\n\nflags: [--engine blood|chromium] [--blood-browser PATH] [--engine-port N] [--engine-arg ARG]... [--frames screencast|screenshot] [--chrome PATH] [--listen HOST:PORT] [--tailscale] [--allow-remote-listen] [--profile DIR] [--token-file PATH] [--db PATH] [--fresh] [--allow-private] [--allow-downloads] [--downloads DIR] [--size WxH] [--quality 1-100] [--no-adapt] [--no-soft-input] [--device-scale 1|2] [--url URL] [--search URL-WITH-%s] [--max-tabs N] [--idle-timeout MINUTES] [--no-sandbox]\n"
 
 pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
     let c: Config = Config {
@@ -196,6 +196,14 @@ pub fn main() -> u8 {
         if command == "help" || command == "--help" || command == "-h" {
             std.sys.Stdio.eprintln(USAGE)
             return 0
+        }
+        if command == "serve" {
+            return cmd_serve(rest, home) catch {
+                DaemonError { why } => {
+                    std.sys.Stdio.eprintln("offsited: $why")
+                    1
+                },
+            }
         }
         // `token` and `logs` take their own arguments; the rest are daemon flags.
         let own: Vec<str> = []

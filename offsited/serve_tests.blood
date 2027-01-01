@@ -1,0 +1,37 @@
+namespace offsited
+
+test "a fresh install listens on loopback and the tailnet, with Chromium" {
+    assert serve_flags([], [])? == ["--listen", "127.0.0.1:7330", "--engine", "chromium", "--tailscale"]
+}
+
+test "a reinstall keeps the service's flags and applies the given ones" {
+    let base: Vec<str> = ["--listen", "127.0.0.1:7330", "--engine", "chromium", "--chrome", "/c/chrome", "--tailscale", "--allow-downloads"]
+    assert serve_flags(base, [])? == base
+    assert serve_flags(base, ["--port", "7400", "--no-tailscale"])? == ["--engine", "chromium", "--chrome", "/c/chrome", "--allow-downloads", "--listen", "127.0.0.1:7400"]
+    assert serve_flags(base, ["--max-tabs", "4", "--allow-downloads"])? == ["--listen", "127.0.0.1:7330", "--engine", "chromium", "--chrome", "/c/chrome", "--tailscale", "--allow-downloads", "--max-tabs", "4"]
+}
+
+test "naming an engine's binary picks that engine" {
+    let base: Vec<str> = ["--listen", "127.0.0.1:7330", "--engine", "chromium", "--chrome", "/c/chrome"]
+    assert serve_flags(base, ["--blood-browser", "/b"])? == ["--listen", "127.0.0.1:7330", "--engine", "blood", "--blood-browser", "/b"]
+    assert serve_flags(["--engine", "blood", "--blood-browser", "/b"], ["--chrome", "/c2"])? == ["--engine", "chromium", "--chrome", "/c2"]
+}
+
+test "bad serve flags are refused" {
+    let r: Result<Vec<str>, DaemonError> = try serve_flags([], ["--port", "x"])
+    assert r.is_err()
+    let r2: Result<Vec<str>, DaemonError> = try serve_flags([], ["--nope"])
+    assert r2.is_err()
+}
+
+test "the service file round-trips its flags" {
+    let args: Vec<str> = ["--listen", "127.0.0.1:7330", "--chrome", "/a & b/\"c\" 100%", "--tailscale"]
+    assert service_args(launchd_plist("/h/.local/bin/offsited", args, "/h/.offsite/offsited.log")) == args
+    assert service_args(systemd_unit("/h/.local/bin/offsited", args, "/h/.offsite/offsited.log")) == args
+}
+
+test "Chrome for Testing platforms" {
+    assert cft_platform("Darwin arm64\n") == "mac-arm64"
+    assert cft_platform("Linux x86_64") == "linux64"
+    assert cft_platform("FreeBSD amd64") == ""
+}

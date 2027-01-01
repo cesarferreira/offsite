@@ -1,0 +1,294 @@
+namespace offsited
+
+// `offsited serve` (and `offsite serve`): sets this machine up as the server in one step. It
+// downloads chrome-headless-shell when no engine is named, then installs offsited as a per-user
+// service that starts at login and restarts if it exits (a launchd agent on macOS, a systemd user
+// unit on Linux) and starts it. Run again, it keeps the installed service's flags, applies the
+// ones given, and restarts it.
+
+pub const SERVICE_LABEL: str = "dev.offsite.offsited"
+const DEFAULT_PORT: str = "7330"
+const CFT: str = "https://googlechromelabs.github.io/chrome-for-testing/LATEST_RELEASE_STABLE"
+const CFT_STORE: str = "https://storage.googleapis.com/chrome-for-testing-public"
+
+pub const SERVE_USAGE: str = "usage: offsited serve [--port N] [--no-tailscale] [--chrome PATH | --blood-browser PATH] [DAEMON FLAGS]\n       offsited serve --foreground [...]   run in this terminal instead of as a service\n       offsited serve --print [...]        show the service file, change nothing\n       offsited serve --uninstall          stop and remove the service (keeps ~/.offsite)\n\nInstalls offsited as a login service (started now, at every login, and again if it exits) listening\non 127.0.0.1 and this machine's Tailscale address, never a plain LAN address. With no engine named it\nuses Chromium, downloading chrome-headless-shell into ~/.offsite/chrome the first time. Run again, it\nkeeps the installed service's flags and applies the ones given.\n"
+
+/// What `serve` was asked to do.
+@derive(Copy, Eq)
+pub enum ServeMode { Install, Foreground, Print, Uninstall }
+
+/// The value a flag takes in `args` ("" when absent).
+pub fn flag_value(args: Vec<str>, flag: str) -> str {
+    loop (i: u64 = 0) {
+        if i + 1 >= args.len() { break }
+        if args[i] == flag { return args[i + 1].clone() }
+        continue(i + 1)
+    }
+    ""
+}
+
+/// `args` without `flag` (and its value, when the flag takes one).
+fn without(args: Vec<str>, flag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let takes: bool = setting_kind(flag[2..flag.len()].clone()) is .Some(Setting.Value) || setting_kind(flag[2..flag.len()].clone()) is .Some(Setting.List)
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        if args[i] == flag { continue(if takes { i + 2 } else { i + 1 }) }
+        out.push(args[i].clone())
+        continue(i + 1)
+    }
+    out
+}
+
+/// The daemon flags the service runs with: the installed service's (`base`; defaults when there is
+/// none), with the given ones applied. A given value replaces the base's, a given switch is added,
+/// `--port N` sets the listen port, `--no-tailscale` drops `--tailscale`, and naming one engine's
+/// binary drops the other's and picks that engine.
+pub fn serve_flags(base: Vec<str>, given: Vec<str>) -> Vec<str> fails { DaemonError } {
+    let out: Vec<str> = if base.is_empty() { ["--listen", "127.0.0.1:$DEFAULT_PORT", "--engine", "chromium", "--tailscale"] } else { base.clone() }
+    loop (i: u64 = 0) {
+        if i >= given.len() { break }
+        let a: str = given[i].clone()
+        if a == "--no-tailscale" {
+            out = without(out, "--tailscale")
+            continue(i + 1)
+        }
+        if a == "--port" {
+            if i + 1 >= given.len() { fail DaemonError { why: "missing value for --port" } }
+            let p: u64 = std.num.parse_u64(given[i + 1]) catch { _ => fail DaemonError { why: "--port takes a number" } }
+            if p == 0 || p > 65535 { fail DaemonError { why: "--port takes 1 to 65535" } }
+            out = without(out, "--listen")
+            out.push("--listen")
+            out.push("127.0.0.1:$p")
+            continue(i + 2)
+        }
+        if !a.starts_with("--") { fail DaemonError { why: "unexpected argument $a\n$SERVE_USAGE" } }
+        let key: str = a[2..a.len()].clone()
+        match setting_kind(key) {
+            .None => fail DaemonError { why: "unknown flag $a\n$SERVE_USAGE" },
+            .Some(Setting.Switch) => {
+                if !out.contains(a) { out.push(a.clone()) }
+                continue(i + 1)
+            },
+            .Some(Setting.Value) => {
+                if i + 1 >= given.len() { fail DaemonError { why: "missing value for $a" } }
+                out = without(out, a)
+                if a == "--chrome" {
+                    out = without(without(out, "--blood-browser"), "--engine")
+                    out.push("--engine")
+                    out.push("chromium")
+                }
+                if a == "--blood-browser" {
+                    out = without(without(out, "--chrome"), "--engine")
+                    out.push("--engine")
+                    out.push("blood")
+                }
+                out.push(a.clone())
+                out.push(given[i + 1].clone())
+                continue(i + 2)
+            },
+            .Some(Setting.List) => {
+                if i + 1 >= given.len() { fail DaemonError { why: "missing value for $a" } }
+                out.push(a.clone())
+                out.push(given[i + 1].clone())
+                continue(i + 2)
+            },
+        }
+    }
+    out
+}
+
+/// Chrome for Testing's name for this machine ("" when it has no build for it).
+pub fn cft_platform(uname: str) -> str {
+    match uname.trim() {
+        "Darwin arm64" => "mac-arm64",
+        "Darwin x86_64" => "mac-x64",
+        "Linux x86_64" => "linux64",
+        "Linux aarch64" | "Linux arm64" => "linux-arm64",
+        _ => "",
+    }
+}
+
+fn xml_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// The launchd agent that runs `program` with `args`, its output to `log`.
+pub fn launchd_plist(program: str, args: Vec<str>, log: str) -> str {
+    let s: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>$SERVICE_LABEL</string>\n    <key>ProgramArguments</key>\n    <array>\n"
+    s.push("        <string>${xml_escape(program)}</string>\n")
+    for a in args { s.push("        <string>${xml_escape(a)}</string>\n") }
+    s.push("    </array>\n    <key>EnvironmentVariables</key>\n    <dict>\n        <key>PATH</key>\n        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>\n    </dict>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>\n    <key>ThrottleInterval</key>\n    <integer>10</integer>\n    <key>ProcessType</key>\n    <string>Interactive</string>\n")
+    s.push("    <key>StandardOutPath</key>\n    <string>${xml_escape(log)}</string>\n    <key>StandardErrorPath</key>\n    <string>${xml_escape(log)}</string>\n</dict>\n</plist>\n")
+    s
+}
+
+/// One systemd ExecStart argument: double-quoted, with what systemd treats specially escaped.
+fn systemd_quote(a: str) -> str {
+    "\"${a.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%").replace("$", "$$")}\""
+}
+
+/// The systemd user unit that runs `program` with `args`, its output to `log`.
+pub fn systemd_unit(program: str, args: Vec<str>, log: str) -> str {
+    let line: Vec<str> = [systemd_quote(program)]
+    for a in args { line.push(systemd_quote(a)) }
+    "[Unit]\nDescription=Offsite remote browser daemon\nAfter=network-online.target\n\n[Service]\nExecStart=${std.text.join(line, " ")}\nRestart=on-failure\nRestartSec=5\nStandardOutput=append:$log\nStandardError=append:$log\n\n[Install]\nWantedBy=default.target\n"
+}
+
+/// Runs `prog ARGS...`, its output on ours; whether it exited 0.
+fn run_shown(prog: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(prog)
+    cmd.args = args.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    try { let _ = std.sys.Process.run(cmd)?; true } catch { _ => false }
+}
+
+/// Runs `prog ARGS...` quietly: its output, or "" when it fails.
+fn run_quiet(prog: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(prog)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 60_000_000_000
+    let out: std.sys.Output = std.sys.Process.run(cmd) catch { _ => return .None }
+    .Some(out.stdout.clone())
+}
+
+fn is_macos() -> bool needs { std.sys.Process } {
+    (run_quiet("uname", ["-s"]) ?? "").trim() == "Darwin"
+}
+
+/// chrome-headless-shell under ~/.offsite/chrome, downloaded from Chrome for Testing when missing.
+fn ensure_chrome(home: str) -> str needs { std.sys.Host } fails { DaemonError } {
+    let uname: str = (run_quiet("uname", ["-sm"]) ?? "").trim()
+    let plat: str = cft_platform(uname)
+    if plat == "" { fail DaemonError { why: "Chrome for Testing has no chrome-headless-shell for $uname: pass --chrome PATH or --blood-browser PATH" } }
+    let dir: str = std.path.join(home, ".offsite/chrome")
+    let bin: str = std.path.join(dir, "chrome-headless-shell-$plat/chrome-headless-shell")
+    if std.sys.Fs.exists(bin) ?? false { return bin }
+    let version: str = (run_quiet("curl", ["-fsSL", CFT]) ?? "").trim()
+    if version == "" || version.contains(" ") { fail DaemonError { why: "cannot reach Chrome for Testing to download chrome-headless-shell (is curl installed and the network up?); or pass --chrome PATH" } }
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail DaemonError { why: "cannot create $dir" } }
+    let zip: str = std.path.join(dir, "chrome-headless-shell-$plat.zip")
+    say("downloading chrome-headless-shell $version ($plat) into $dir")
+    if !run_shown("curl", ["-fL", "--progress-bar", "-o", zip.clone(), "$CFT_STORE/$version/$plat/chrome-headless-shell-$plat.zip"]) {
+        fail DaemonError { why: "downloading chrome-headless-shell failed" }
+    }
+    let unzipped: bool = run_shown("unzip", ["-q", "-o", zip.clone(), "-d", dir.clone()])
+    let _ = run_quiet("rm", ["-f", zip])
+    if !unzipped || !(std.sys.Fs.exists(bin) ?? false) { fail DaemonError { why: "unpacking chrome-headless-shell failed (is unzip installed?)" } }
+    bin
+}
+
+fn service_path(home: str, macos: bool) -> str {
+    if macos { std.path.join(home, "Library/LaunchAgents/$SERVICE_LABEL.plist") } else { std.path.join(home, ".config/systemd/user/offsited.service") }
+}
+
+/// `serve --uninstall`: stops and removes the service; keeps ~/.offsite.
+fn serve_uninstall(home: str) -> u8 needs { std.sys.Host } {
+    let macos: bool = is_macos()
+    let path: str = service_path(home, macos)
+    if macos {
+        let uid: str = (run_quiet("id", ["-u"]) ?? "").trim()
+        let _ = run_quiet("launchctl", ["bootout", "gui/$uid/$SERVICE_LABEL"])
+    } else {
+        let _ = run_quiet("systemctl", ["--user", "disable", "--now", "offsited.service"])
+    }
+    let _ = run_quiet("rm", ["-f", path])
+    if !macos { let _ = run_quiet("systemctl", ["--user", "daemon-reload"]) }
+    say("removed the offsited service; ~/.offsite (token, profile, saved tabs) is kept")
+    0
+}
+
+/// `serve`: see SERVE_USAGE.
+pub fn cmd_serve(given: Vec<str>, home: str) -> u8 needs { std.sys.Host } fails { DaemonError } {
+    let mode: ServeMode = .Install
+    let rest: Vec<str> = []
+    for a in given {
+        if a == "--foreground" { mode = .Foreground }
+        else if a == "--print" { mode = .Print }
+        else if a == "--uninstall" { mode = .Uninstall }
+        else if a == "-h" || a == "--help" {
+            std.sys.Stdio.eprintln(SERVE_USAGE)
+            return 0
+        } else { rest.push(a.clone()) }
+    }
+    if mode == .Uninstall { return serve_uninstall(home) }
+    let macos: bool = is_macos()
+    let path: str = service_path(home, macos)
+    let base: Vec<str> = []
+    let old: str = std.sys.Fs.read_text(path) catch { _ => "" }
+    if old != "" {
+        base = service_args(old)
+        if mode == .Install { say("updating the installed service ($path)") }
+    }
+    let flags: Vec<str> = serve_flags(base, rest)?
+    let engine: str = flag_value(flags, "--engine")
+    if engine == "blood" {
+        if flag_value(flags, "--blood-browser") == "" { fail DaemonError { why: "--engine blood needs --blood-browser PATH" } }
+    } else if flag_value(flags, "--chrome") == "" {
+        if mode == .Print {
+            flags.push("--chrome")
+            flags.push("~/.offsite/chrome/chrome-headless-shell-PLATFORM/chrome-headless-shell")
+        } else {
+            let chrome: str = ensure_chrome(home)?
+            if engine == "" {
+                flags.push("--engine")
+                flags.push("chromium")
+            }
+            flags.push("--chrome")
+            flags.push(chrome)
+        }
+    }
+    let engine_bin: str = if flag_value(flags, "--engine") == "blood" { flag_value(flags, "--blood-browser") } else { flag_value(flags, "--chrome") }
+    if mode != .Print && !(std.sys.Fs.exists(engine_bin) ?? false) { fail DaemonError { why: "engine not found: $engine_bin" } }
+    let me: str = std.sys.Process.self_path() catch { _ => fail DaemonError { why: "cannot find this program's own path" } }
+    if mode == .Foreground {
+        let run: Vec<str> = ["run"]
+        for f in flags { run.push(f.clone()) }
+        return if run_shown(me, run) { 0 } else { 1 }
+    }
+    let log: str = std.path.join(home, ".offsite/offsited.log")
+    let content: str = if macos { launchd_plist(me, flags, log) } else { systemd_unit(me, flags, log) }
+    if mode == .Print {
+        std.sys.Stdio.write_out(std.bytes.of_str(content).view_of()) ?? ()
+        return 0
+    }
+    std.sys.Fs.make_dir_all(std.path.join(home, ".offsite")) catch { _ => fail DaemonError { why: "cannot create ~/.offsite" } }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? home) catch { _ => fail DaemonError { why: "cannot create the folder of $path" } }
+    std.sys.write_text(path, content) catch { _ => fail DaemonError { why: "cannot write $path" } }
+    if macos {
+        let uid: str = (run_quiet("id", ["-u"]) ?? "").trim()
+        let _ = run_quiet("launchctl", ["bootout", "gui/$uid/$SERVICE_LABEL"])
+        // bootout returns before launchd has removed the service; bootstrapping while it is
+        // still there fails with "Input/output error".
+        loop (n: u64 = 0) {
+            if n >= 50 || run_quiet("launchctl", ["print", "gui/$uid/$SERVICE_LABEL"]) is .None { break }
+            std.sys.Clock.sleep(std.time.nanos(200_000_000))
+            continue(n + 1)
+        }
+        if !run_shown("launchctl", ["bootstrap", "gui/$uid", path.clone()]) { fail DaemonError { why: "launchctl bootstrap $path failed" } }
+    } else {
+        if !run_shown("systemctl", ["--user", "daemon-reload"]) { fail DaemonError { why: "systemctl --user daemon-reload failed (is this a systemd system with a user session?)" } }
+        let _ = run_quiet("systemctl", ["--user", "enable", "offsited.service"])
+        if !run_shown("systemctl", ["--user", "restart", "offsited.service"]) { fail DaemonError { why: "systemctl --user restart offsited.service failed" } }
+    }
+    let listen: str = flag_value(flags, "--listen")
+    let deadline: u64 = std.sys.Clock.now() + 30_000_000_000
+    loop {
+        if accepting(listen) { break }
+        if std.sys.Clock.now() >= deadline {
+            say("offsited did not start listening on $listen within 30 s; the end of $log:")
+            say(log_tail(log, 10))
+            return 1
+        }
+        std.sys.Clock.sleep(std.time.nanos(200_000_000))
+    }
+    say("offsited is running as a service, listening on $listen; log: $log")
+    if flags.contains("--tailscale") {
+        say("on your other computer (same Tailscale account): offsite client")
+        say("a device of another Tailscale account: run 'offsite server pair' here, then 'offsite pair HOST CODE' there")
+    } else {
+        say("on your other computer: offsite client ssh:THIS-HOST (it fetches the token over ssh)")
+    }
+    0
+}

@@ -1,86 +1,134 @@
 #!/bin/sh
-# Installs Offsite from source: the server (offsited, as a login service) or the client.
+# Installs offsite (the client window) and offsited (the server) into ~/.local/bin, and on macOS
+# Offsite.app into ~/Applications. Run it on both computers, then:
 #
-#   curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- server --chrome PATH
-#   curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- server --blood-browser PATH
-#   curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- client --host mac-mini
+#   offsite serve     on the computer that runs the browser (sets it up as a login service)
+#   offsite client    on the computer you sit at
 #
-# server: builds offsited and runs scripts/install-daemon.sh with the remaining arguments
-#         (--chrome PATH or --blood-browser PATH, plus e.g. --port N, --allow-downloads).
-# client: builds offsite into ~/.local/bin; with --host HOST (a Tailscale name, or ssh:HOST) it remembers it as the
-#         server, and on macOS also installs ~/Applications/Offsite.app.
+#   curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh
 #
-# Needs git, Blood 0.0.30 on PATH (https://github.com/anomalyco/blood/releases) and Clang 20+ in
-# $BLOOD_CC (on macOS the Xcode clang is used). The source goes to $OFFSITE_DIR
-# (default ~/.local/src/offsite); running the script again updates and rebuilds it.
+# Where a prebuilt archive exists (macOS on Apple silicon) it is downloaded from the latest GitHub
+# release; elsewhere the source is built, which needs git, Blood 0.0.30 and Clang 20+ (in
+# $BLOOD_CC). Running it again updates. Environment:
+#   PREFIX=DIR            install into DIR/bin (default ~/.local)
+#   OFFSITE_ARCHIVE=PATH  install from this archive instead of downloading one
+#   OFFSITE_FROM_SOURCE=1 build from source even where an archive exists
+#   OFFSITE_NO_APP=1      skip Offsite.app on macOS
 set -eu
 
-repo=${OFFSITE_REPO:-https://github.com/cesarferreira/offsite.git}
-dir=${OFFSITE_DIR:-$HOME/.local/src/offsite}
+repo=cesarferreira/offsite
+prefix=${PREFIX:-$HOME/.local}
+src=${OFFSITE_DIR:-$HOME/.local/src/offsite}
 
-usage() { sed -n '2,16p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true; }
 die() { echo "install.sh: $*" >&2; exit 1; }
+case ${1:-} in -h|--help) sed -n '2,18p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+[ $# -eq 0 ] || echo "install.sh: note: arguments are no longer needed (ignored: $*); run 'offsite serve' on the server" >&2
 
-role=${1:-}
-case $role in
-    server|client) shift ;;
-    -h|--help) usage; exit 0 ;;
-    *) echo "usage: install.sh server --chrome PATH | --blood-browser PATH [install-daemon options]" >&2
-       echo "       install.sh client [--host HOST]" >&2
-       exit 2 ;;
+os=$(uname -s)
+arch=$(uname -m)
+case "$os-$arch" in
+    Darwin-arm64) name=offsite-darwin-arm64 ;;
+    *) name="" ;;
 esac
 
-command -v git >/dev/null || die "git is needed"
-[ -x "$HOME/.blood/bin/blood" ] && PATH="$HOME/.blood/bin:$PATH"
-[ -x "$HOME/.local/blood/blood" ] && PATH="$HOME/.local/blood:$PATH"
-command -v blood >/dev/null || die "Blood 0.0.30 is needed: see https://github.com/anomalyco/blood/releases"
-case $(blood --version 2>/dev/null) in
-    *0.0.30*) ;;
-    *) echo "install.sh: warning: built and tested with Blood 0.0.30; found $(blood --version 2>/dev/null | head -1)" >&2 ;;
-esac
-if [ -z "${BLOOD_CC:-}" ] && [ "$(uname -s)" != Darwin ]; then die "set BLOOD_CC to Clang 20 or newer"; fi
-export PATH
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
 
-if [ -d "$dir/.git" ]; then
-    echo "updating $dir"
-    git -C "$dir" pull --ff-only -q
+# Puts a new file at $2 by moving it into place: macOS kills a signed binary whose file was
+# changed in place, and a running offsite keeps its old copy.
+put() {
+    cp "$1" "$(dirname "$2")/.$(basename "$2").new"
+    chmod 0755 "$(dirname "$2")/.$(basename "$2").new"
+    mv -f "$(dirname "$2")/.$(basename "$2").new" "$2"
+}
+
+# The archive: given, downloaded from the latest release, or "" to build from source.
+archive=""
+if [ -n "${OFFSITE_ARCHIVE:-}" ]; then
+    archive=$OFFSITE_ARCHIVE
+elif [ -n "$name" ] && [ -z "${OFFSITE_FROM_SOURCE:-}" ]; then
+    url="https://github.com/$repo/releases/latest/download/$name.tar.gz"
+    echo "downloading $name"
+    if curl -fsSL -o "$tmp/$name.tar.gz" "$url" 2>/dev/null; then
+        archive="$tmp/$name.tar.gz"
+    elif command -v gh >/dev/null && gh release download -R "$repo" -p "$name.tar.gz" -D "$tmp" 2>/dev/null; then
+        # The repository is private: gh downloads with your GitHub login.
+        archive="$tmp/$name.tar.gz"
+    else
+        echo "no prebuilt archive could be downloaded; building from source" >&2
+    fi
+fi
+
+if [ -n "$archive" ]; then
+    tar -C "$tmp" -xzf "$archive"
+    dir=$(find "$tmp" -maxdepth 2 -name offsited -type f -exec dirname {} \; | head -1)
+    [ -n "$dir" ] || die "the archive holds no offsited"
 else
-    echo "cloning $repo into $dir"
-    mkdir -p "$(dirname "$dir")"
-    git clone -q "$repo" "$dir"
+    command -v git >/dev/null || die "git is needed to build from source"
+    [ -x "$HOME/.blood/bin/blood" ] && PATH="$HOME/.blood/bin:$PATH"
+    [ -x "$HOME/.local/blood/blood" ] && PATH="$HOME/.local/blood:$PATH"
+    export PATH
+    command -v blood >/dev/null || die "building from source needs Blood 0.0.30: https://github.com/anomalyco/blood/releases"
+    if [ -z "${BLOOD_CC:-}" ] && [ "$os" != Darwin ]; then die "set BLOOD_CC to Clang 20 or newer"; fi
+    if [ -d "$src/.git" ]; then
+        echo "updating $src"
+        git -C "$src" pull --ff-only -q
+    else
+        echo "cloning into $src"
+        mkdir -p "$(dirname "$src")"
+        git clone -q "https://github.com/$repo.git" "$src"
+    fi
+    (cd "$src" && blood pkg fetch >/dev/null && scripts/build.sh daemon)
+    # The window needs desktop libraries a headless server may lack; the server does not.
+    rm -f "$src/bin/offsite"
+    (cd "$src" && scripts/build.sh client) || echo "install.sh: the window client did not build (see Requirements in the README); installing the server only" >&2
+    dir="$src/bin"
+    if [ "$os" = Darwin ] && [ -z "${OFFSITE_NO_APP:-}" ] && [ -x "$dir/offsite" ]; then
+        (cd "$src" && scripts/make-app.sh --out "$tmp" >/dev/null)
+        dir_app="$tmp"
+    fi
 fi
-cd "$dir"
-# Blood's package dependencies (pkg/ui, pkg/bsqlite, ...) into its cache; a new machine has none.
-echo "fetching Blood packages"
-blood pkg fetch >/dev/null
 
-if [ "$role" = server ]; then
-    scripts/build.sh daemon
-    scripts/install-daemon.sh "$@"
-    exit 0
+mkdir -p "$prefix/bin"
+put "$dir/offsited" "$prefix/bin/offsited"
+client=""
+if [ -x "$dir/offsite" ]; then
+    put "$dir/offsite" "$prefix/bin/offsite"
+    client=1
+    echo "installed $prefix/bin/offsite and $prefix/bin/offsited"
+else
+    rm -f "$prefix/bin/offsite"
+    echo "installed $prefix/bin/offsited (server only)"
 fi
 
-host=""
-while [ $# -gt 0 ]; do
-    case $1 in
-        --host) host=${2:?--host takes a value}; shift 2 ;;
-        *) die "unknown client option: $1" ;;
-    esac
-done
-scripts/build.sh client
-mkdir -p "$HOME/.local/bin"
-install -m 0755 bin/offsite "$HOME/.local/bin/offsite"
-echo "installed $HOME/.local/bin/offsite"
-if [ -n "$host" ]; then
-    mkdir -p "$HOME/.offsite"
-    printf '%s\n' "$host" > "$HOME/.offsite/address"
-    echo "server: $host (in ~/.offsite/address)"
+app_from=${dir_app:-$dir}
+if [ "$os" = Darwin ] && [ -z "${OFFSITE_NO_APP:-}" ] && [ -d "$app_from/Offsite.app" ]; then
+    # Update the copy already in /Applications (where the Dock points) rather than add a second.
+    apps="$HOME/Applications"
+    if [ -d /Applications/Offsite.app ] && [ -w /Applications ]; then apps=/Applications; fi
+    mkdir -p "$apps"
+    rm -rf "$apps/Offsite.app"
+    cp -R "$app_from/Offsite.app" "$apps/"
+    echo "installed $apps/Offsite.app"
 fi
-if [ "$(uname -s)" = Darwin ]; then
-    if [ -n "$host" ]; then scripts/make-app.sh --addr "$host"; else scripts/make-app.sh; fi
-    mkdir -p "$HOME/Applications"
-    rm -rf "$HOME/Applications/Offsite.app"
-    cp -R dist/Offsite.app "$HOME/Applications/"
-    echo "installed $HOME/Applications/Offsite.app"
+
+# An installed service keeps running the old binary: restart it on the new one, with its flags.
+if [ -f "$HOME/Library/LaunchAgents/dev.offsite.offsited.plist" ] || [ -f "$HOME/.config/systemd/user/offsited.service" ]; then
+    echo "restarting the offsited service on the new version"
+    "$prefix/bin/offsited" serve || echo "install.sh: warning: restarting the service failed; run: offsite serve" >&2
 fi
-echo "run: offsite${host:+ $host}   (a device of another Tailscale account first runs: offsite pair ${host:-HOST} CODE)"
+
+case ":$PATH:" in
+    *":$prefix/bin:"*) ;;
+    *) echo "note: $prefix/bin is not on your PATH; add it (e.g. in ~/.zshrc: export PATH=\"$prefix/bin:\$PATH\")" ;;
+esac
+command -v tailscale >/dev/null || [ -d /Applications/Tailscale.app ] || \
+    echo "note: install Tailscale on both computers (https://tailscale.com/download) and sign in to the same account"
+echo
+echo "next:"
+if [ -n "$client" ]; then
+    echo "  on the computer that runs the browser:  offsite serve"
+    echo "  on the computer you sit at:             offsite client"
+else
+    echo "  here, the computer that runs the browser:  offsited serve"
+fi

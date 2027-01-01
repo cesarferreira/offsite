@@ -21,123 +21,84 @@ The browser engine runs on a server (say a Mac mini at home) under `offsited`. T
 fetched by the server, so the machine you sit at never contacts the sites you visit. Both sides
 are written in [Blood](https://github.com/anomalyco/blood).
 
-Engines: Chromium (`--engine chromium`, tested) or Context.dev's Blood Browser (the default,
-experimental). The engine is never switched or substituted silently.
+Engines: Chromium (what `offsite serve` sets up, tested) or Context.dev's Blood Browser
+(experimental; the default of a bare `offsited run`). The engine is never switched or substituted
+silently.
 
 ## Install
 
-Both machines build from source and need [Blood 0.0.30](https://github.com/anomalyco/blood) and
-Clang 20+ (on macOS the Xcode clang works). Both should be on the same
-[Tailscale](https://tailscale.com) tailnet; without Tailscale, the client reaches the server over
-SSH instead.
+You need [Tailscale](https://tailscale.com/download) on both computers, signed in to the same
+account. Then:
 
-On the server (clones into `~/.local/src/offsite`, builds, installs a login service):
+**1. Install** (on both computers):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- server --chrome PATH
+curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh
 ```
 
-On the client (builds `~/.local/bin/offsite`; on macOS also `~/Applications/Offsite.app`):
+**2. Start the server** (on the computer that runs the browser, say a Mac mini):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/cesarferreira/offsite/main/scripts/install.sh | sh -s -- client --host mac-mini
+offsite serve
 ```
+
+**3. Open the window** (on the computer you sit at):
+
+```sh
+offsite client
+```
+
+That's it. `offsite serve` downloads Chromium (`chrome-headless-shell`, into `~/.offsite/chrome`)
+the first time, then installs the server as a login service: it starts now, at every login, and
+again if it exits. It listens on `127.0.0.1:7330` and on the machine's Tailscale address, never on a
+plain LAN address (WireGuard encrypts the tailnet, and Offsite wraps its own connection in TLS).
+`offsite client` finds the one device on your tailnet running the server, remembers it, and gets
+its token by itself, since the device belongs to the same Tailscale account. On macOS the install
+also puts **Offsite.app** in `~/Applications` (or updates the one in `/Applications`) to open from the Dock.
 
 > [!NOTE]
-> While the repository is private, `raw.githubusercontent.com` needs credentials. Fetch the
-> script with `gh api repos/cesarferreira/offsite/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh -s -- client --host mac-mini`
-> instead (git then clones with your GitHub credentials).
+> While the repository is private, `raw.githubusercontent.com` needs credentials. With the
+> [GitHub CLI](https://cli.github.com) signed in, run
+> `gh api repos/cesarferreira/offsite/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh`
+> instead; the script then downloads the release through `gh`.
 
-Or by hand:
+The install script downloads a prebuilt archive for macOS on Apple silicon. Elsewhere it builds
+from source, which needs git, [Blood 0.0.30](https://github.com/anomalyco/blood) and Clang 20+ (see
+[Requirements](#requirements)). Running it again updates, and restarts an installed server on the
+new version. It installs into `~/.local/bin` (`PREFIX=/usr/local` changes that).
 
-```sh
-git clone https://github.com/cesarferreira/offsite && cd offsite
-blood pkg fetch    # once per machine: Blood's package dependencies
-make install       # both into ~/.local/bin (PREFIX=/usr/local for elsewhere)
-```
-
-`offsite` is the one command for both roles: `offsite mac-mini` opens the window, and
-`offsite server start --tailscale` (or `status`, `pair`, `doctor`, ...) runs the server, the
-`offsited` installed next to it. To build without installing: `make daemon` (bin/offsited) and
-`make client` (bin/offsite).
-
-Verify:
+### More ways to run it
 
 ```sh
-offsited doctor            # server: checks the setup, changes nothing
-offsite doctor mac-mini    # client: checks Tailscale, the token, and that offsited would let it in
+offsite client mac-mini                # a specific server, by its Tailscale machine or MagicDNS name
+offsite serve --port 7400              # another port; run again later and the flags you set are kept
+offsite serve --allow-downloads        # any daemon flag (see Options) goes into the service
+offsite serve --chrome PATH            # your own chrome-headless-shell instead of the downloaded one
+offsite serve --blood-browser PATH     # Context.dev's Blood Browser engine (experimental)
+offsite serve --foreground             # run in this terminal instead of as a service
+offsite serve --print                  # show the service file, change nothing
+offsite serve --uninstall              # stop and remove the service (keeps ~/.offsite)
+offsite doctor mac-mini                # client: checks Tailscale, the token, and that the server lets it in
+offsite server doctor                  # server: checks the setup, changes nothing (also: status, logs -f)
 ```
-
-<a id="quickstart"></a>
-## Quick start
-
-### 1. Server
-
-Get an engine. Chromium is the tested one: download `chrome-headless-shell` for your platform from
-[Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) and unzip it.
-
-Install the daemon as a login service, naming the engine:
-
-```sh
-make install-daemon ARGS="--chrome $HOME/chrome-headless-shell-mac-arm64/chrome-headless-shell"
-# or, experimental:
-make install-daemon ARGS="--blood-browser $HOME/bin/blood-browser"
-```
-
-This copies `offsited` to `~/.local/bin`, starts it now and at every login, and restarts it if it
-exits. It listens on `127.0.0.1:7330` and on the machine's Tailscale address, never on a plain LAN
-address (WireGuard encrypts the tailnet, and Offsite wraps its own connection in TLS). Check it:
-
-```sh
-~/.local/bin/offsited doctor
-~/.local/bin/offsited status
-```
-
-To try it without a service:
-
-```sh
-bin/offsited start --tailscale --engine chromium --chrome PATH    # background; `bin/offsited stop` stops it
-bin/offsited run --tailscale --engine chromium --chrome PATH      # foreground
-```
-
-### 2. Client
-
-```sh
-offsite mac-mini
-```
-
-`mac-mini` is the server's name on your tailnet (its machine or MagicDNS name). The client looks
-it up with `tailscale status` and connects straight to it. A device signed in to the same
-Tailscale account as the server is let in by itself: the daemon asks `tailscale whois` who owns
-the device and hands it the token (saved to `~/.offsite/token`, mode 0600). With no name at all,
-`offsite` finds the one tailnet device running offsited and remembers it.
 
 A device of another Tailscale account pairs once:
 
 ```sh
-offsited pair                     # on the server: prints a 6-digit code, valid 5 minutes, one try
+offsite server pair               # on the server: prints a 6-digit code, valid 5 minutes, one try
 offsite pair mac-mini 042917      # on the client
 ```
-
-On macOS, make it an app you can open from the Dock:
-
-```sh
-make app ARGS="--addr mac-mini"   # writes dist/Offsite.app and ~/.offsite/address
-cp -R dist/Offsite.app /Applications/
-```
-
-The app's icon is `assets/icon.png`, drawn by `swift scripts/make-icon.swift assets/icon.png`.
 
 <details>
 <summary>Without Tailscale: over SSH</summary>
 
-Install the daemon with `--no-tailscale` (it then listens on loopback only), turn on **Remote
-Login** for your account (System Settings → General → Sharing → Remote Login) and allow only your
-own keys. Then:
+Start the server with `offsite serve --no-tailscale` (it then listens on loopback only), turn on
+**Remote Login** for your account (System Settings → General → Sharing → Remote Login) and allow
+only your own keys. Then on the client:
 
 ```sh
 ssh mini true                     # once: accept the host key, check that keys work
-offsite ssh:mini
+offsite client ssh:mini
 ```
 
 `mini` is whatever `ssh` reaches without a password prompt. On first connect the client fetches
@@ -146,15 +107,31 @@ is tried this way too.
 
 </details>
 
+<details>
+<summary>From a checkout</summary>
+
+```sh
+git clone https://github.com/cesarferreira/offsite && cd offsite
+blood pkg fetch    # once per machine: Blood's package dependencies
+make install       # both binaries into ~/.local/bin (PREFIX=/usr/local for elsewhere)
+make app           # dist/Offsite.app (ARGS="--addr mac-mini" to name the server)
+```
+
+`scripts/release.sh` builds the archive the install script downloads
+(`dist/offsite-darwin-arm64.tar.gz`); `--publish` uploads it as a GitHub release.
+
+</details>
+
 ## Commands
 
 `offsited help` lists them. With no command, or only flags, the daemon runs in the foreground
-(this is how the installed service starts it). `offsite server COMMAND` runs the same commands
+(this is how the installed service starts it). `offsite serve` is `offsited serve`. `offsite server COMMAND` runs the same commands
 (`offsite server start --tailscale`, `offsite server pair`, ...), finding `offsited` next to
 `offsite`, on `PATH` or in `~/.local/bin` (`$OFFSITED` overrides).
 
 | Command | What |
 |---|---|
+| `offsited serve [FLAGS]` | Set this machine up as the server: download Chromium if no engine is named, install and (re)start the login service with the service's flags plus the ones given; `--foreground`, `--print`, `--uninstall` |
 | `offsited run [FLAGS]` | Run in the foreground |
 | `offsited start [FLAGS]` | Run in the background, output appended to `~/.offsite/offsited.log`; returns once it accepts connections |
 | `offsited stop` | SIGTERM the running daemon and wait (it shuts its engine down) |
@@ -169,7 +146,8 @@ With no flags, `status`, `doctor` and `pair` use the installed service's flags (
 The client:
 
 ```sh
-offsite [HOST] [--token-file PATH] [--downloads DIR] [--screenshot PNG] [--no-local-scroll]   # same as `offsite connect`
+offsite client [HOST] [--token-file PATH] [--downloads DIR] [--screenshot PNG] [--no-local-scroll]   # also `offsite [HOST]`, `offsite connect`
+offsite serve [FLAGS]                        # offsited serve: this machine becomes the server
 offsite pair HOST CODE
 offsite doctor [HOST] [--token-file PATH]   # checks Tailscale, HOST, the token and offsited there
 offsite server COMMAND [FLAGS]               # runs offsited on this machine
@@ -403,7 +381,7 @@ for local test pages.
 
 - Blood 0.0.30 and Clang 20 or newer (Clang 17 fails: Blood's IR uses intrinsics without declaring
   them). On macOS the build defaults to the Xcode clang; elsewhere set `BLOOD_CC`.
-- An engine on the server: `chrome-headless-shell` or `blood-browser`.
+- An engine on the server: `chrome-headless-shell` (downloaded by `offsite serve`) or `blood-browser`.
 - Tailscale on both machines, or SSH from client to server (Remote Login on macOS) with keys.
 - On Linux, the window client also needs desktop headers and wgpu-native v29:
 
@@ -426,10 +404,9 @@ make install       # both binaries into PREFIX/bin (default ~/.local/bin); make 
 make help          # every target: check, lint, app, install-daemon, uninstall-daemon, clean
 ```
 
-`scripts/install-daemon.sh` (behind `make install-daemon`) installs a launchd agent
-(`~/Library/LaunchAgents/dev.offsite.offsited.plist`) on macOS or a systemd user unit on Linux.
-`--port` changes the port, `--print` shows the service file without installing, `--uninstall`
-removes it (keeping `~/.offsite`). Toolchain quirks on Linux: [docs/toolchain.md](docs/toolchain.md).
+`offsite serve` installs a launchd agent (`~/Library/LaunchAgents/dev.offsite.offsited.plist`) on
+macOS or a systemd user unit on Linux, running the `offsited` next to it. From a checkout,
+`make install-daemon` copies `bin/offsited` to `~/.local/bin` and runs `offsited serve` with `ARGS`. Toolchain quirks on Linux: [docs/toolchain.md](docs/toolchain.md).
 
 ## Troubleshooting
 
@@ -438,7 +415,7 @@ removes it (keeping `~/.offsite`). Toolchain quirks on Linux: [docs/toolchain.md
 - **"offsited refused the connection: bad token":** after `offsited token rotate`, `ssh:HOST`
   clients fetch the new token on their own; otherwise copy `~/.offsite/token` again.
 - **"protocol version N, daemon speaks M":** the client and daemon are from different releases;
-  update both (`install.sh server` and `install.sh client`).
+  update both by running the install script again on each.
 - **"this device is not paired":** it belongs to another Tailscale account than the server; run
   `offsited pair` on the server, then `offsite pair HOST CODE`.
 - **"HOST is not on your tailnet; trying ssh:HOST":** Tailscale isn't running on the client, or the
