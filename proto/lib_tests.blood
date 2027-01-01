@@ -52,7 +52,7 @@ test "round-trips server messages, including a frame" {
     let sent: Vec<ServerMsg> = [
         ServerMsg.Welcome { version: VERSION, width: 1280, height: 800, scale: 2, url: "about:blank" },
         ServerMsg.Reject { why: "bad token" },
-        ServerMsg.Frame(FrameHeader { t_ns: 7, input_ns: 9, width: 2560, height: 1600, tab: 4, rev: 2 }, [0xffu8, 0xd8u8, 0xd9u8]),
+        ServerMsg.Frame(FrameHeader { t_ns: 7, input_ns: 9, width: 2560, height: 1600, tab: 4, rev: 2, scroll_y: 1234 }, [0xffu8, 0xd8u8, 0xd9u8]),
         ServerMsg.Done(7),
         ServerMsg.Token("abc123"),
         ServerMsg.Failed { id: 8, why: "blocked: private address" },

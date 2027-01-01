@@ -1,0 +1,87 @@
+namespace offsite
+
+const MS: u64 = 1_000_000
+const RTT: u64 = 10 * MS
+
+test "the lead grows with the wheel and shrinks as frames show the page move" {
+    let ls: LocalScroll = LocalScroll {}
+    ls.frame(0, 0)
+    ls.wheel(100, 800.0, 1 * MS)
+    ls.wheel(50, 800.0, 2 * MS)
+    assert ls.lead == 150.0
+    ls.frame(100, 30 * MS)
+    assert ls.lead == 50.0
+    ls.frame(150, 40 * MS)
+    assert ls.lead == 0.0
+    assert !ls.tick(RTT, 1000 * MS)
+}
+
+test "no lead before a frame has said where the page is" {
+    let ls: LocalScroll = LocalScroll {}
+    ls.wheel(100, 800.0, 0)
+    assert ls.lead == 0.0
+    ls.frame(proto.NO_SCROLL, 0)
+    ls.wheel(100, 800.0, 0)
+    assert ls.lead == 0.0
+}
+
+test "not above the top of the page, and at most a screenful ahead" {
+    let ls: LocalScroll = LocalScroll {}
+    ls.frame(30, 0)
+    ls.wheel(-100, 800.0, 0)
+    assert ls.lead == -30.0
+    ls.frame(0, 10 * MS)
+    ls.wheel(5000, 800.0, 20 * MS)
+    assert ls.lead == 800.0
+}
+
+test "a lead no frame follows is dropped, and the page end is remembered" {
+    let ls: LocalScroll = LocalScroll {}
+    ls.frame(500, 0)
+    ls.wheel(100, 800.0, 0)
+    assert !ls.tick(RTT, 100 * MS)
+    assert ls.tick(RTT, 200 * MS)
+    assert ls.lead == 0.0
+    assert !ls.off
+    assert ls.end_y == 500
+    // Past the end nothing is predicted; upwards still is.
+    ls.wheel(100, 800.0, 300 * MS)
+    assert ls.lead == 0.0
+    ls.wheel(-40, 800.0, 300 * MS)
+    assert ls.lead == -40.0
+}
+
+test "frames that arrive while the page stays put turn local scroll off for the page" {
+    let ls: LocalScroll = LocalScroll {}
+    ls.frame(0, 0)
+    ls.wheel(100, 800.0, 0)
+    ls.frame(0, 30 * MS)
+    ls.frame(0, 60 * MS)
+    assert ls.tick(RTT, 200 * MS)
+    assert ls.off
+    ls.wheel(100, 800.0, 300 * MS)
+    assert ls.lead == 0.0
+    ls.reset()
+    ls.frame(0, 400 * MS)
+    ls.wheel(100, 800.0, 400 * MS)
+    assert ls.lead == 100.0
+}
+
+test "a page that grew scrolls past its old end again" {
+    let ls: LocalScroll = LocalScroll {}
+    ls.frame(500, 0)
+    ls.wheel(100, 800.0, 0)
+    assert ls.tick(RTT, 200 * MS)
+    ls.frame(560, 300 * MS)
+    assert ls.end_y == proto.NO_SCROLL
+    ls.wheel(100, 800.0, 310 * MS)
+    assert ls.lead == 100.0
+}
+
+test "scrolling further than predicted leaves no lead" {
+    let ls: LocalScroll = LocalScroll {}
+    ls.frame(0, 0)
+    ls.wheel(100, 800.0, 0)
+    ls.frame(130, 30 * MS)
+    assert ls.lead == 0.0
+}

@@ -1826,6 +1826,10 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             let meta: std.json.Cursor = params.field("metadata")?
             let input_ns: u64 = if s.pending_input_ns > 0 { now - s.pending_input_ns } else { 0 }
             s.pending_input_ns = 0
+            // Where the page is scrolled to, so the client can tell how much of its local
+            // scroll this frame already shows.
+            let sy: f64 = meta.f64_or("scrollOffsetY", -1.0)?
+            let scroll_y: u32 = if sy < 0.0 { proto.NO_SCROLL } else { (sy + 0.5).to_u64().to_u32() }
             let mw: f64 = meta.f64_or("deviceWidth", 0.0)?
             let mh: f64 = meta.f64_or("deviceHeight", 0.0)?
             // A frame still at the old size belongs to the old revision.
@@ -1838,6 +1842,7 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
                 height: (mh * frame_scale(s).to_f64()).to_u64().to_u32(),
                 tab: s.active.to_u32(),
                 rev: s.frame_rev,
+                scroll_y,
             }, jpeg.view_of(), mut clients[i].out)
             let end: u64 = clients[i].out.len()
             clients[i].acks.push(PendingAck { end, sid })

@@ -4,7 +4,7 @@
 
 | Path | What |
 |---|---|
-| `proto/` | Wire protocol (version 4) shared by both sides: typed client and daemon messages, framing, handshake; `secure.blood` is the TLS layer |
+| `proto/` | Wire protocol (version 5) shared by both sides: typed client and daemon messages, framing, handshake; `secure.blood` is the TLS layer |
 | `offsited/` | Daemon: launches Chromium, speaks CDP over WebSocket, keeps the tabs, screencasts the shown one to one authenticated client, translates input, adapts JPEG quality |
 | `offsite/` | Client: `connect` (native window via `pkg/ui`), `pair`, `doctor`, `server` (runs offsited), and `probe` (headless measurement harness); `tailnet.blood` finds the server through `tailscale status` |
 | `offsited/tailnet.blood` | The daemon's Tailscale address, `whois` owner checks, pairing codes |
@@ -21,7 +21,7 @@ Every message is `u32 length | u8 kind | body`, with little-endian fields and le
 UTF-8 strings (`proto/lib.blood`). The client's first message must be HELLO with the protocol
 version and the token (or PAIR or CHECK, below). The daemon answers WELCOME, or REJECT and closes. Unknown kinds are
 skipped, so either side can add messages. A version mismatch is refused with REJECT rather than
-half-understood; the current version is 4.
+half-understood; the current version is 5 (FRAME carries the page's scroll position).
 
 ### TLS
 
@@ -84,6 +84,19 @@ The daemon is one thread with one poll loop over the listener, the DevTools sock
 every client socket. Client sockets are non-blocking with a send queue. A screencast frame is
 acked to Chromium only once the queue has handed it to the kernel, so a slow link slows Chromium
 down instead of piling up frames, and input is still read while a frame is on the wire.
+
+### Local scroll
+
+Each FRAME carries the page's vertical scroll position when it was taken (the screencast's
+`scrollOffsetY`, in CSS pixels). When the user scrolls, the client moves the frame on screen by
+the amount it sent (`offsite/scroll.blood`, the lead), so the page answers the wheel at once
+rather than a round trip and a Chromium frame later. Each frame that shows the page further
+along shrinks the lead by that much. A lead no frame follows for the round trip plus 150 ms is
+dropped: if no frame came, the page is at its end, which is remembered so later scrolling stops
+there; if frames came and the page did not move, the wheel scrolls something inside the page (a
+panel, a map) and local scroll is off for that page. A new page, tab or viewport size starts
+over. Over Wi-Fi to a Mac mini, frames trailed the wheel by 300 px (p50) while scrolling
+steadily, which the lead covers. `offsite --no-local-scroll` turns it off.
 
 ### Soft input
 

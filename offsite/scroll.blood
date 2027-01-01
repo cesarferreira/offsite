@@ -1,0 +1,89 @@
+namespace offsite
+
+// Local scroll: when the user scrolls, the frame on screen moves at once by the amount sent, and
+// frames from the daemon take over as they arrive. Each FRAME says where the page was scrolled
+// to, so the client knows how much of its lead a frame already shows. When the page stops
+// moving (its end, or a wheel that scrolls a panel or map inside it), the lead is dropped.
+
+/// How long a lead may go without a frame showing the page move, beyond the round trip, before
+/// it is dropped.
+pub const LEAD_GRACE_NS: u64 = 150_000_000
+
+pub struct LocalScroll {
+    /// How far (points, which are CSS pixels) the page is predicted to be scrolled beyond the
+    /// frame on screen. Positive is down the page.
+    pub lead: f32 = 0.0,
+    /// The scroll position of the last frame (`proto.NO_SCROLL` until one says).
+    pub frame_y: u32 = proto.NO_SCROLL,
+    /// The furthest the page scrolled before a lead was dropped at it: its end, as far as is
+    /// known (`proto.NO_SCROLL` = not known).
+    pub end_y: u32 = proto.NO_SCROLL,
+    /// Off for this page: frames arrived but the page did not move, so the wheel scrolls
+    /// something inside it.
+    pub off: bool = false,
+    /// When the lead last made progress: started from zero, or a frame showed the page move.
+    priv since: u64 = 0,
+    /// Frames since then that showed no movement.
+    priv still: u64 = 0,
+}
+
+/// A wheel event sent to the page: `dy` pixels down (negative up), at most `max` ahead.
+pub fn LocalScroll.wheel(mut ls: LocalScroll, dy: i32, max: f32, now: u64) {
+    if ls.off || ls.frame_y == proto.NO_SCROLL || dy == 0 { return }
+    if ls.lead == 0.0 {
+        ls.since = now
+        ls.still = 0
+    }
+    // Never above the top of the page, nor past its known end.
+    let low: f32 = std.num.max(0.0 - ls.frame_y.to_f32(), 0.0 - max)
+    let high: f32 = if ls.end_y != proto.NO_SCROLL && ls.end_y >= ls.frame_y { std.num.min(max, (ls.end_y - ls.frame_y).to_f32()) } else { max }
+    ls.lead = std.num.clamp(ls.lead + dy.to_f32(), low, std.num.max(high, low))
+}
+
+/// A frame arrived, taken at scroll position `scroll_y`.
+pub fn LocalScroll.frame(mut ls: LocalScroll, scroll_y: u32, now: u64) {
+    if scroll_y == proto.NO_SCROLL {
+        ls.lead = 0.0
+        ls.frame_y = proto.NO_SCROLL
+        return
+    }
+    // A page that grew (more loaded) scrolls past where it used to end.
+    if ls.end_y != proto.NO_SCROLL && scroll_y > ls.end_y { ls.end_y = proto.NO_SCROLL }
+    if ls.frame_y != proto.NO_SCROLL && ls.lead != 0.0 {
+        let moved: f32 = scroll_y.to_f32() - ls.frame_y.to_f32()
+        if moved == 0.0 {
+            ls.still += 1
+        } else {
+            let left: f32 = ls.lead - moved
+            // Past the prediction, or the other way: nothing is left to lead by.
+            ls.lead = if (ls.lead > 0.0 && left < 0.0) || (ls.lead < 0.0 && left > 0.0) { 0.0 } else { left }
+            ls.since = now
+            ls.still = 0
+        }
+    }
+    ls.frame_y = scroll_y
+}
+
+/// Drops a lead no frame has caught up with for the round trip `rtt` plus `LEAD_GRACE_NS`.
+/// True when the lead changed.
+pub fn LocalScroll.tick(mut ls: LocalScroll, rtt: u64, now: u64) -> bool {
+    if ls.lead == 0.0 || now - ls.since <= rtt + LEAD_GRACE_NS { return false }
+    if ls.still > 0 {
+        // Frames came and the page itself did not move: the wheel moves something inside it.
+        ls.off = true
+    } else if ls.lead > 0.0 {
+        // No frame at all: nothing changed, so the page is at its end.
+        ls.end_y = ls.frame_y
+    }
+    ls.lead = 0.0
+    true
+}
+
+/// Another page or tab, or a new size: nothing learned about the old one applies.
+pub fn LocalScroll.reset(mut ls: LocalScroll) {
+    ls.lead = 0.0
+    ls.frame_y = proto.NO_SCROLL
+    ls.end_y = proto.NO_SCROLL
+    ls.off = false
+    ls.still = 0
+}

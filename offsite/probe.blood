@@ -157,15 +157,29 @@ pub fn probe(cfg: ProbeConfig) -> str
     drain(mut l)?
     let bytes0: u64 = l.bytes_in
     let t0: u64 = std.sys.Clock.now()
+    // Each frame says where the page was scrolled to: how far it trails the wheel events sent is
+    // what the client's local scroll covers.
+    let first_y: u32 = proto.NO_SCROLL
+    let last_y: u32 = proto.NO_SCROLL
+    let trail: Vec<u64> = []
     let frames: u64 = loop (sent: u64 = 0, frames: u64 = 0) {
         let now: u64 = std.sys.Clock.now()
         if now - t0 >= cfg.scroll_secs * 1_000_000_000 { break frames }
         let due: u64 = (now - t0) / 16_000_000
         if sent <= due { l.send(proto.ClientMsg.Wheel { x: 640, y: 400, dx: 0, dy: 60, mods: 0 })? }
         let next_send: u64 = if sent <= due { sent + 1 } else { sent }
-        let got: u64 = loop (n: u64 = 0) {
-            let .Some(m) = l.next(0)? else { break n }
-            continue(if m is proto.ServerMsg.Frame(_, _) { n + 1 } else { n })
+        let got: u64 = 0
+        loop {
+            let .Some(m) = l.next(0)? else { break }
+            let proto.ServerMsg.Frame(h, _) = m else { continue }
+            got += 1
+            if h.scroll_y != proto.NO_SCROLL {
+                if first_y == proto.NO_SCROLL { first_y = h.scroll_y }
+                last_y = h.scroll_y
+                let wheeled: u64 = next_send * 60
+                let shown: u64 = (h.scroll_y - first_y).to_u64()
+                if wheeled > shown { trail.push(wheeled - shown) } else { trail.push(0) }
+            }
         }
         std.sys.Clock.sleep(std.time.nanos(500_000))
         continue(next_send, frames + got)
@@ -173,6 +187,12 @@ pub fn probe(cfg: ProbeConfig) -> str
     let secs10: u64 = (std.sys.Clock.now() - t0) / 100_000_000
     let mbits10: u64 = ((l.bytes_in - bytes0) * 8 * 10) / (secs10 * 100_000)
     r.push("## Scrolling (wheel every 16 ms for ${cfg.scroll_secs} s)\n\nframes=$frames fps=${(frames * 10) / secs10} bandwidth=${mbits10 / 10}.${mbits10 % 10} Mbit/s avg frame=${if frames > 0 { (l.bytes_in - bytes0) / frames / 1024 } else { 0 }} KiB\n\n")
+    if last_y != proto.NO_SCROLL {
+        let tr: Stats = stats(trail)
+        r.push("frames report the scroll position: page moved ${last_y - first_y} px; frames trail the wheel by p50=${tr.p50} px p95=${tr.p95} px (local scroll shows this at once)\n")
+    } else {
+        r.push("frames do not report the scroll position (no local scroll)\n")
+    }
     // After the last wheel event: when a frame at the full requested size arrives (the daemon may
     // send smaller frames while input flows, then one sharp frame).
     let stop_at: u64 = std.sys.Clock.now()

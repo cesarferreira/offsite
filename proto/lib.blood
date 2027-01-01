@@ -13,7 +13,8 @@ namespace proto
 /// 3: REQ / DONE / FAILED request ids; FRAME names its tab and viewport revision; SEEN; PAIR and
 /// TOKEN for Tailscale direct connections.
 /// 4: the whole connection inside TLS 1.3 (secure.blood).
-pub const VERSION: u16 = 4
+/// 5: FRAME carries the page's vertical scroll position, for the client's local scroll.
+pub const VERSION: u16 = 5
 
 // Client -> daemon.
 pub const HELLO: u8 = 1
@@ -219,7 +220,8 @@ pub enum ServerMsg {
 /// `t_ns`: daemon clock when the frame arrived. `input_ns`: time from the daemon dispatching the
 /// oldest input not yet answered to this frame (0 when none). Width and height are device pixels.
 /// `tab` is the id (as in TABS) of the tab shown, `rev` the daemon's viewport revision the frame
-/// was rendered at; the client echoes both in SEEN.
+/// was rendered at; the client echoes both in SEEN. `scroll_y` is the page's vertical scroll
+/// position in CSS pixels when the frame was taken, or `NO_SCROLL` when the engine did not say.
 @derive(Copy, Eq, Show)
 pub struct FrameHeader {
     pub t_ns: u64,
@@ -228,7 +230,11 @@ pub struct FrameHeader {
     pub height: u32,
     pub tab: u32 = 0,
     pub rev: u32 = 0,
+    pub scroll_y: u32 = NO_SCROLL,
 }
+
+/// `FrameHeader.scroll_y` when the scroll position is not known.
+pub const NO_SCROLL: u32 = 0xffffffff
 
 @derive(Copy)
 pub struct TooLarge {
@@ -388,7 +394,7 @@ pub fn encode_client(m: ClientMsg, mut out: std.bytes.Bytes) {
     }
 }
 
-pub const FRAME_HEADER_LEN: u64 = 32
+pub const FRAME_HEADER_LEN: u64 = 36
 
 /// Appends one framed daemon message to `out`. Frames are written with `encode_frame` instead,
 /// which avoids copying the JPEG into a `ServerMsg` first.
@@ -512,6 +518,7 @@ pub fn encode_frame(h: FrameHeader, jpeg: [u8], mut out: std.bytes.Bytes) {
     out.push_u32_le(h.height)
     out.push_u32_le(h.tab)
     out.push_u32_le(h.rev)
+    out.push_u32_le(h.scroll_y)
     out.push_bytes(jpeg)
 }
 
@@ -715,6 +722,7 @@ pub fn frame_header(payload: [u8]) -> Option<FrameHeader> {
         height: read_u32_le(payload, 20),
         tab: read_u32_le(payload, 24),
         rev: read_u32_le(payload, 28),
+        scroll_y: read_u32_le(payload, 32),
     })
 }
 

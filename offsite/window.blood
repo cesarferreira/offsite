@@ -59,6 +59,9 @@ pub struct Viewer {
     pub linked: bool = false,
     /// The last measured round trip (ns, 0 = none yet).
     pub rtt: u64 = 0,
+    /// Local scroll: how far (points) the page is predicted to have scrolled beyond the frame on
+    /// screen, which is drawn moved by that much until frames catch up. Positive is down the page.
+    pub lead: f32 = 0.0,
 }
 
 /// The remote session's accent: the route chip and the shown tab.
@@ -113,6 +116,7 @@ impl ui.App<Msg> for Viewer {
         let dot: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(link_color(s.linked, s.offline != ""), 1.0)) })
         let rtt_text: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(rtt_color(s.rtt), 1.0)) })
         let accent: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ACCENT, 1.0)) })
+        let clip: ui.StyleId = v.style(ui.Style { clip_children: true, bg: .Some(ui.Color.from_rgb(0x1a1b1e, 1.0)) })
         v.col("root", ui.Box { gap: 0.0 }) { mut v =>
             v.row("strip", ui.Box { w: .Fill, h: .Fixed(TABBAR_H), gap: 0.0, style: strip }) { mut v =>
                 if inset > 0.0 { v.row("buttons", ui.Box { w: .Fixed(inset), h: .Fixed(TABBAR_H), gap: 0.0 }) { mut v => } }
@@ -175,7 +179,18 @@ impl ui.App<Msg> for Viewer {
                     }
                 }
             } else if !s.frame.is_none() {
-                v.image("frame", ui.Size { w: s.fw, h: s.fh }, s.frame)
+                if s.lead == 0.0 {
+                    v.image("frame", ui.Size { w: s.fw, h: s.fh }, s.frame)
+                } else {
+                    // The frame moved by the lead inside a clipped page area: aligned to the end
+                    // with a gap after it, it overflows the top (scrolling down); after a gap, the
+                    // bottom (scrolling up). The uncovered strip shows the window's background.
+                    v.col("page", ui.Box { w: .Fixed(s.fw), h: .Fixed(s.fh), gap: 0.0, justify: if s.lead > 0.0 { .End } else { .Start }, style: clip }) { mut v =>
+                        if s.lead < 0.0 { v.row("lead", ui.Box { w: .Fixed(s.fw), h: .Fixed(0.0 - s.lead), gap: 0.0 }) { mut v => } }
+                        v.image("frame", ui.Size { w: s.fw, h: s.fh }, s.frame)
+                        if s.lead > 0.0 { v.row("lead", ui.Box { w: .Fixed(s.fw), h: .Fixed(s.lead), gap: 0.0 }) { mut v => } }
+                    }
+                }
             }
         }
     }
@@ -198,6 +213,8 @@ pub struct WindowConfig {
     pub label: str = "",
     /// Reached over Tailscale: connecting without a token is fine, the daemon may hand one over.
     pub tailnet: bool = false,
+    /// Move the frame on screen with the wheel before the daemon's frames show it.
+    pub local_scroll: bool = true,
 }
 
 /// Everything the window keeps across connections.
@@ -262,6 +279,9 @@ pub struct WinState {
     pub suggest_due: bool = false,
     /// A token the daemon handed over on this connection, saved once the connection ends.
     pub new_token: str = "",
+    /// Local scroll: the frame on screen moves with the wheel until frames catch up.
+    pub scroll: LocalScroll = LocalScroll {},
+    pub local_scroll: bool = true,
     /// The last present asked the display link to keep running.
     pub presented_active: bool = false,
 }
@@ -361,6 +381,7 @@ fn run_window_with(cfg: WindowConfig, first_token: str) -> u8
         trace: std.sys.Env.var("OFFSITE_TRACE_EVENTS") is .Some(_),
     }
     st.app.route = st.host.clone()
+    st.local_scroll = cfg.local_scroll
     // Retina displays get frames at their full pixel density.
     st.scale = if cfg.screenshot != "" { 1 } else {
         let d: f32 = (sh.display_at_pointer() ?? ui.DisplayMetrics.zero()).scale
@@ -451,6 +472,8 @@ fn poll_wait_ms(st: WinState, w: ui.Scene<Msg>, can_wake: bool, now: u64) -> u64
     let until: u64 = std.num.min(now + IDLE_POLL_NS, st.window_start + 1_000_000_000)
     if st.resize_at > 0 { until = std.num.min(until, st.resize_at + RESIZE_SETTLE_NS) }
     if w.next_deadline_ns() is .Some(d) { until = std.num.min(until, d) }
+    // A local scroll lead is dropped on a timer when frames stop following it.
+    if st.scroll.lead != 0.0 { until = std.num.min(until, now + 10_000_000) }
     if until <= now { 0 } else { std.num.max((until - now) / 1_000_000, 1) }
 }
 
@@ -507,6 +530,8 @@ fn serve(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowC
     st.pending.clear()
     // The daemon has not heard which frame is shown: the first frame here says it.
     st.seen_tab = 0
+    st.scroll.reset()
+    st.app.lead = 0.0
     st.seen_rev = 0
     st.seen_dirty = false
     w.invalidate()
@@ -695,6 +720,12 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
         dirty = true
     }
     let now0: u64 = std.sys.Clock.now()
+    // Scrolling moves the frame on screen now; frames from the daemon take over as they come.
+    if st.local_scroll {
+        for m in st.outgoing {
+            if m is proto.ClientMsg.Wheel { dy, mods, .. } && mods == 0 { st.scroll.wheel(dy, st.view_h.to_f32(), now0) }
+        }
+    }
     if now0 - st.ping_at >= PING_EVERY_NS {
         st.outgoing.push(proto.ClientMsg.Ping(now0))
         st.ping_at = now0
@@ -718,6 +749,9 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
         let .Some(m) = l.next(0)? else { break }
         match m {
             proto.ServerMsg.Frame(h, jpeg) => {
+                // Another tab or size: what was predicted for the old one does not apply.
+                if h.tab != st.seen_tab || h.rev != st.seen_rev { st.scroll.reset() }
+                st.scroll.frame(h.scroll_y, std.sys.Clock.now())
                 latest = jpeg
                 latest_h = h
             },
@@ -739,6 +773,12 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
         }
     }
     let now: u64 = std.sys.Clock.now()
+    let _ = st.scroll.tick(if st.rtt > 0 { st.rtt } else { 100_000_000 }, now)
+    if st.app.lead != st.scroll.lead {
+        if st.trace { std.sys.Stdio.eprintln("offsite: local scroll lead ${st.scroll.lead.to_i64()} (frame at ${st.scroll.frame_y}${if st.scroll.off { ", off for this page" } else { "" }})") }
+        st.app.lead = st.scroll.lead
+        dirty = true
+    }
     if now - st.window_start >= 1_000_000_000 {
         let per: u64 = if st.window_frames > 0 { st.window_frames } else { 1 }
         let timing: str = "${st.window_frames} fps  ${st.link}  decode ${ms(st.t_decode / per)} ms  upload ${ms(st.t_upload / per)} ms  draw ${ms(st.t_draw / per)} ms"
@@ -785,6 +825,8 @@ fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bo
         proto.ServerMsg.Url(u) => {
             // A page arriving in a blank tab the cursor was put in for you takes the cursor back.
             if st.auto_edit && st.app.editing && st.app.draft == "" && u != "" && u != "about:blank" { stop_editing(mut st) }
+            // A new page starts scrolled wherever it starts, with nothing learned about it.
+            if u != st.app.url { st.scroll.reset() }
             st.app.url = u
             true
         },

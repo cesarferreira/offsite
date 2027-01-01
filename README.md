@@ -169,7 +169,7 @@ With no flags, `status`, `doctor` and `pair` use the installed service's flags (
 The client:
 
 ```sh
-offsite [HOST] [--token-file PATH] [--downloads DIR] [--screenshot PNG]   # same as `offsite connect`
+offsite [HOST] [--token-file PATH] [--downloads DIR] [--screenshot PNG] [--no-local-scroll]   # same as `offsite connect`
 offsite pair HOST CODE
 offsite doctor [HOST] [--token-file PATH]   # checks Tailscale, HOST, the token and offsited there
 offsite server COMMAND [FLAGS]               # runs offsited on this machine
@@ -285,6 +285,11 @@ Shortcuts use Cmd on macOS, Ctrl on Linux:
 - **Where the page runs:** the address starts with a `via mac-mini` chip naming the machine
   that loads and renders it; its dot is green while connected, amber while connecting and red
   when the connection is lost. The shown tab has the same teal accent.
+- **Scrolling:** the page moves the moment you scroll, before the server's frame arrives: the
+  client shifts the frame on screen by the amount sent, and frames take over as they show the
+  page there. A strip the shift uncovers stays dark until then. At the end of a page the
+  shift springs back; where the wheel scrolls a panel or map inside the page rather than the
+  page, it is off for that page. `offsite --no-local-scroll` turns it off.
 - **Status line:** drawn by the client, never by the page: the round trip to the server
   (green under 40 ms, amber under 120 ms, red beyond), then the engine. A failed navigation
   says why (`could not open the page: net::ERR_NAME_NOT_RESOLVED`) and keeps the failed address
