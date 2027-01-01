@@ -107,9 +107,18 @@ if [ "$os" = Darwin ] && [ -z "${OFFSITE_NO_APP:-}" ] && [ -d "$app_from/Offsite
     apps="$HOME/Applications"
     if [ -d /Applications/Offsite.app ] && [ -w /Applications ]; then apps=/Applications; fi
     mkdir -p "$apps"
+    replaced=""
+    [ -d "$apps/Offsite.app" ] && replaced=1
     rm -rf "$apps/Offsite.app"
     cp -R "$app_from/Offsite.app" "$apps/"
     echo "installed $apps/Offsite.app"
+    # While the old app was gone, the Dock cached a blank icon for it. Its cache is only a
+    # cache: drop it and restart the Dock, which redraws every icon from the apps.
+    if [ -n "$replaced" ]; then
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$apps/Offsite.app" 2>/dev/null || true
+        rm -f "$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)com.apple.dock.iconcache"
+        killall Dock 2>/dev/null || true
+    fi
 fi
 
 # An installed service keeps running the old binary: restart it on the new one, with its flags.
