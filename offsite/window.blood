@@ -22,6 +22,8 @@ const PING_EVERY_NS: u64 = 2_000_000_000
 
 /// How long the window size must hold still before the page is resized to it.
 const RESIZE_SETTLE_NS: u64 = 150_000_000
+/// The longest the window loop sleeps when nothing is due.
+const IDLE_POLL_NS: u64 = 100_000_000
 
 /// How long after the first frame --screenshot is taken when the page sends too few to count on.
 const SCREENSHOT_SETTLE_NS: u64 = 3_000_000_000
@@ -218,6 +220,8 @@ pub struct WinState {
     pub suggest_due: bool = false,
     /// A token the daemon handed over on this connection, saved once the connection ends.
     pub new_token: str = "",
+    /// The last present asked the display link to keep running.
+    pub presented_active: bool = false,
 }
 
 /// An action waiting for the daemon's answer: what it was (for the status line) and when it went.
@@ -278,7 +282,7 @@ const RECONNECT_MAX_NS: u64 = 5_000_000_000
 /// Opens the client window and runs until it is closed, reconnecting when the link drops.
 /// Returns the exit status.
 pub fn run_window(cfg: WindowConfig) -> u8
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, std.sys.Random }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, std.sys.Random, std.os.Libc }
     fails { LinkError } {
     let token: str = load_token(cfg.token_file) catch {
         LinkError { why, fatal } => {
@@ -294,7 +298,7 @@ pub fn run_window(cfg: WindowConfig) -> u8
 }
 
 fn run_window_with(cfg: WindowConfig, first_token: str) -> u8
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, std.sys.Random }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, std.sys.Random, std.os.Libc }
     fails { LinkError } {
     let token: str = first_token.clone()
     let width: f32 = 1280.0
@@ -378,8 +382,32 @@ fn idle(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, until: u64) -
             if e.kind == EV_KEY && e.a == 114 && (e.mods & MOD_CMD) != 0 { return .Retry }
         }
         let kind: ui.engine.FrameKind = w.step_host(st.app, mut sh)
-        let _ = sh.present(mut w, kind, w.wants_frame())
+        present_if_needed(mut st, mut sh, mut w, kind)
     }
+}
+
+/// Presents only when the scene changed, a submit is pending, or the display link has to be
+/// turned off, as `pkg/ui`'s own loop does. Presenting every turn renders a Metal frame and
+/// waits for the display even when nothing moved.
+fn present_if_needed(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, kind: ui.engine.FrameKind) needs { ui.WindowHost } {
+    let active: bool = w.wants_frame()
+    if kind is ui.engine.FrameKind.Idle && !sh.has_pending_submit() && !(st.presented_active && !active) { return }
+    let _ = sh.present(mut w, kind, active)
+    st.presented_active = active
+}
+
+fn close_wake(move wake: Option<ui.FdWake>) needs { ui.WindowHost } {
+    if wake is .Some(k) { k.close() }
+}
+
+/// How long the next `poll` may wait, in ms: the socket and input wake it sooner, so this only
+/// bounds the timers (resize settle, the once-a-second status, pings, the scene's own).
+fn poll_wait_ms(st: WinState, w: ui.Scene<Msg>, can_wake: bool, now: u64) -> u64 {
+    if !can_wake || w.wants_frame() { return 1 }
+    let until: u64 = std.num.min(now + IDLE_POLL_NS, st.window_start + 1_000_000_000)
+    if st.resize_at > 0 { until = std.num.min(until, st.resize_at + RESIZE_SETTLE_NS) }
+    if w.next_deadline_ns() is .Some(d) { until = std.num.min(until, d) }
+    if until <= now { 0 } else { std.num.max((until - now) / 1_000_000, 1) }
 }
 
 fn note_resize(mut st: WinState, e: ui.engine.HostEvent) needs { std.sys.Clock } {
@@ -391,7 +419,7 @@ fn note_resize(mut st: WinState, e: ui.engine.HostEvent) needs { std.sys.Clock }
 /// One connection through a fresh SSH tunnel, closed when the connection ends. A tunnel that
 /// dies drops the connection, which the caller retries like any other.
 fn serve_tunnelled(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowConfig, token: str) -> Outcome
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, ui.WindowHost, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, ui.WindowHost, std.sys.Random, std.os.Libc } {
     st.app.status = "opening ssh tunnel to ${cfg.ssh}"
     w.invalidate()
     let kind: ui.engine.FrameKind = w.step_host(st.app, mut sh)
@@ -407,11 +435,14 @@ fn serve_tunnelled(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cf
 
 /// One connection: connect, stream until it ends, say how.
 fn serve(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowConfig, token: str) -> Outcome
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, ui.WindowHost, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, ui.WindowHost, std.sys.Random, std.os.Libc } {
     let (l, welcome) = Link.connect(cfg.addr, token) catch {
         LinkError { why, fatal } => return if fatal { Outcome.Ended(why) } else { Outcome.Lost(why) },
     }
     defer l.close()
+    // Wakes the window loop when the daemon sends something (macOS; elsewhere it polls every 1 ms).
+    let wake: Option<ui.FdWake> = sh.watch_fd(l.fd.borrow().raw_fd())
+    defer close_wake(move wake)
     std.sys.Stdio.eprintln("offsite: connected to ${cfg.addr}")
     if welcome.token != "" && welcome.token != token {
         // Saved now, so the next start (or reconnect) presents it.
@@ -442,7 +473,7 @@ fn serve(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowC
     }
     st.resize_at = 1
     loop {
-        let r: u8 = try { tick(mut st, mut sh, mut w, mut l, cfg)? } catch {
+        let r: u8 = try { tick(mut st, mut sh, mut w, mut l, cfg, wake)? } catch {
             LinkError { why, .. } => return Outcome.Lost(why),
             std.sys.IoError { kind, .. } => return Outcome.Lost("connection error: ${std.text.show(kind)}"),
             proto.TooLarge { len } => return Outcome.Lost("daemon sent an oversized message ($len bytes)"),
@@ -454,13 +485,14 @@ fn serve(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowC
 
 /// One turn of the window loop: 0 to continue, 1 when the window closed (or the screenshot is
 /// taken), 2 when the daemon said BYE.
-fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, cfg: WindowConfig) -> u8
+fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, cfg: WindowConfig, wake: Option<ui.FdWake>) -> u8
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, ui.WindowHost }
     fails { std.sys.IoError, proto.TooLarge, LinkError } {
     if !sh.is_open() { return 1 }
     let dirty: bool = false
     // 1. Host input -> daemon.
-    let n: u64 = sh.poll(1, mut st.ev.items.slice_mut(0, 64))
+    // Sleeps until input, the daemon's socket (through `wake`) or the next timer.
+    let n: u64 = sh.poll(poll_wait_ms(st, w, wake is .Some(_), std.sys.Clock.now()), mut st.ev.items.slice_mut(0, 64))
     let quit: bool = false
     st.outgoing.clear()
     if st.suggest_due {
@@ -626,11 +658,12 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
             let id: u32 = st.next_req
             st.next_req = if st.next_req == std.u32.MAX { 1 } else { st.next_req + 1 }
             st.pending.push(Pending { id, label: request_label(m), at: now0 })
-            l.send(proto.ClientMsg.Req { id, msg: Box.new(move m) })?
+            l.queue(proto.ClientMsg.Req { id, msg: Box.new(move m) })
         } else {
-            l.send(m)?
+            l.queue(m)
         }
     }
+    l.flush()?
     if quit { return 1 }
     // 2. Daemon -> screen. Only the newest frame is worth decoding.
     let latest: Vec<u8> = []
@@ -649,6 +682,8 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
             other => if on_server(mut st, mut sh, move other) { dirty = true },
         }
     }
+    // Drained: the next bytes wake `poll` again.
+    if wake is .Some(k) { let _ = k.rearm() }
     if !latest.is_empty() && show_frame(mut st, mut sh, latest) {
         dirty = true
         if latest_h.tab != st.seen_tab || latest_h.rev != st.seen_rev {
@@ -686,7 +721,7 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
     let kind: ui.engine.FrameKind = w.step_host(st.app, mut sh)
     if !(kind is ui.engine.FrameKind.Idle) { st.window_draws += 1 }
     if w.wants_frame() { st.window_wants += 1 }
-    let _ = sh.present(mut w, kind, w.wants_frame())
+    present_if_needed(mut st, mut sh, mut w, kind)
     if dirty { st.t_draw += std.sys.Clock.now() - td }
     // A still page (a blank tab) sends few frames: settle for the first one after a while.
     if st.frames > 0 && st.first_frame_at == 0 { st.first_frame_at = std.sys.Clock.now() }
