@@ -159,6 +159,12 @@ printf '%s\n' "$content" > "$target"
 if [ "$os" = Darwin ]; then
     plutil -lint "$target" >/dev/null
     launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    # bootout returns before launchd has removed the service; bootstrapping
+    # while it is still there fails with "Input/output error".
+    n=0
+    while launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 && [ $n -lt 50 ]; do
+        sleep 0.2; n=$((n + 1))
+    done
     launchctl bootstrap "gui/$(id -u)" "$target"
 else
     systemctl --user daemon-reload
