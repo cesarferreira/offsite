@@ -24,6 +24,7 @@ pub struct Config {
     pub frames: Option<FrameSource> = .None,
     pub chrome: str = "chrome-headless-shell",
     pub chrome_given: bool = false,
+    pub engine_given: bool = false,
     pub profile: str = "",
     pub token_file: str = "",
     /// The state database: saved tabs, history, bookmarks.
@@ -125,7 +126,10 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
                 c.chrome = v
                 c.chrome_given = true
             },
-            "--engine" => c.engine = parse_engine(v) ?? fail DaemonError { why: "--engine takes blood or chromium" },
+            "--engine" => {
+                c.engine = parse_engine(v) ?? fail DaemonError { why: "--engine takes blood or chromium" }
+                c.engine_given = true
+            },
             "--blood-browser" => c.blood_browser = v,
             "--engine-port" => {
                 c.engine_port = std.num.parse_u64(v) catch { _ => fail DaemonError { why: "bad --engine-port" } }
@@ -174,7 +178,9 @@ pub fn parse_args(args: Vec<str>, home: str) -> Config fails { DaemonError } {
         continue(i + 2)
     }
     // Naming a Chromium binary is not choosing Chromium: the engine is only ever chosen by name.
-    if c.chrome_given && c.engine != .Chromium { fail DaemonError { why: "--chrome needs --engine chromium (the default engine is blood)" } }
+    // With the engine named, a --chrome for the other engine is kept but unused (the service
+    // remembers both binaries, so `offsite serve --engine` can switch back).
+    if c.chrome_given && !c.engine_given && c.engine != .Chromium { fail DaemonError { why: "--chrome needs --engine chromium (the default engine is blood)" } }
     c
 }
 

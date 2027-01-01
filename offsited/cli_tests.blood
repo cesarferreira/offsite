@@ -43,3 +43,11 @@ test "service flags come from the systemd unit" {
     assert service_args(unit) == ["--chrome", "/x y/\"c\"%", "--tailscale"]
     assert service_args("nothing here").is_empty()
 }
+
+test "a Chromium binary alone does not pick Chromium, but may sit beside a named engine" {
+    let r: Result<Config, DaemonError> = try parse_args(["--chrome", "/c"], "/h")
+    assert r.is_err()
+    let c: Config = parse_args(["--engine", "blood", "--blood-browser", "/b", "--chrome", "/c"], "/h")?
+    assert c.engine == .Blood
+    assert c.blood_browser == "/b"
+}
