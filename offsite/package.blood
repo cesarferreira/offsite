@@ -2,6 +2,8 @@ Package {
     name: "offsite"
     version: "0.1.0"
     entry: "offsite.main"
+    // setsockopt (TCP_NODELAY) in link.blood.
+    ffi: Ffi {}
     deps: [
         Dep { name: "proto", caps: [.Fs] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

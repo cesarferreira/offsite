@@ -41,7 +41,7 @@ pub fn load_token(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Li
 
 /// Connects and authenticates. Fails with the daemon's reason when it refuses.
 pub fn Link.connect(addr: str, token: str) -> (Link, Welcome)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { LinkError } {
     Link.open(addr, proto.ClientMsg.Hello { version: proto.VERSION, token: token.clone() })?
 }
@@ -67,7 +67,7 @@ fn without_token(m: proto.ClientMsg) -> proto.ClientMsg {
 
 /// Connects and sends `first` (HELLO, or PAIR with a pairing code), then waits for WELCOME.
 pub fn Link.open(addr: str, first: proto.ClientMsg) -> (Link, Welcome)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { LinkError } {
     let token: str = token_in(first)
     let l: Link = Link.secure(addr, token, 1 << 20) catch {
@@ -105,7 +105,7 @@ pub fn Link.open(addr: str, first: proto.ClientMsg) -> (Link, Welcome)
 /// Opens TCP to `addr` and completes the TLS handshake: on the CA derived from `token`, or the
 /// bootstrap CA when it is "". A failure to verify the server says "TLS ...".
 fn Link.secure(addr: str, token: str, buf_cap: u64) -> Link
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { LinkError } {
     let colon: u64 = addr.find(":") catch { NotFound { .. } => fail LinkError { why: "address must be HOST:PORT" } }
     let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(addr[0..colon].clone()) catch { _ => fail LinkError { why: "host must be an IPv4 address" } }
@@ -124,6 +124,7 @@ fn Link.secure(addr: str, token: str, buf_cap: u64) -> Link
             fail LinkError { why: "cannot reach offsited at $addr: ${std.text.show(kind)}" }
         },
     }
+    no_delay(fd)
     let l: Link = Link { fd, sec, dec: proto.Decoder.new(), buf: std.bytes.Bytes.with_capacity(buf_cap), plain: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), bytes_in: 0 }
     errdefer l.close()
     let deadline: u64 = std.sys.Clock.now() + 5_000_000_000
@@ -137,6 +138,12 @@ fn Link.secure(addr: str, token: str, buf_cap: u64) -> Link
         if !more { fail LinkError { why: "TLS handshake failed: offsited did not answer (is it from before TLS? update it: git pull, then reinstall the daemon)" } }
     }
     l
+}
+
+/// Turns off Nagle's algorithm, best effort: with it on, a small write that follows another
+/// (a mouse-up after its mouse-down, a run of moves) waits a round trip for the daemon's ACK.
+fn no_delay(fd: std.os.Fd) needs { std.os.Libc } {
+    std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1) catch { _ => () }
 }
 
 pub fn Link.close(move l: Link) needs { std.sys.Net } {
@@ -154,9 +161,20 @@ fn Link.push_out(mut l: Link) needs { std.sys.Net } fails { std.sys.IoError } {
 }
 
 pub fn Link.send(mut l: Link, m: proto.ClientMsg) needs { std.sys.Net } fails { std.sys.IoError } {
-    l.out.clear()
+    l.queue(m)
+    l.flush()?
+}
+
+/// Adds `m` to what the next `flush` sends.
+pub fn Link.queue(mut l: Link, m: proto.ClientMsg) {
     proto.encode_client(m, mut l.out)
+}
+
+/// Sends everything queued as one TLS record and one write, rather than a packet per message.
+pub fn Link.flush(mut l: Link) needs { std.sys.Net } fails { std.sys.IoError } {
+    if l.out.len() == 0 { return }
     l.sec.seal(l.out.view_of()) catch { proto.SecureError { .. } => fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
+    l.out.clear()
     l.push_out()?
 }
 
@@ -215,7 +233,7 @@ pub fn Link.next(mut l: Link, deadline: u64) -> Option<proto.ServerMsg>
 /// Asks the daemon whether `token` (or this device) would be let in, without taking over from
 /// the client already connected: its "ok: ..." summary, or a failure with its reason.
 pub fn Link.check(addr: str, token: str) -> str
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { LinkError } {
     let l: Link = Link.secure(addr, token, 65536) catch {
         // As in `open`: a server that cannot prove this token is asked without it.

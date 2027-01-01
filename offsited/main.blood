@@ -1092,6 +1092,9 @@ fn accept_all(listener: std.os.Fd, tailnet: bool, mut poller: std.sys.Poller, mu
             _ => ?,
         }
         let .Some(fd) = move accepted else { break }
+        // Nagle off: a small write that follows another (the tail of a frame, PONG) would
+        // otherwise wait a round trip for the client's ACK.
+        std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1) catch { _ => () }
         if clients.len() >= MAX_CLIENTS {
             log("refusing connection: too many open connections")
             std.sys.Net.close_quiet(move fd)
