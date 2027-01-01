@@ -5,7 +5,7 @@
   </p>
 
   <p>
-    <img alt="Blood" src="https://img.shields.io/badge/Blood-0.0.19-8b0000">
+    <img alt="Blood" src="https://img.shields.io/badge/Blood-0.0.30-8b0000">
     <img alt="macOS" src="https://img.shields.io/badge/macOS-arm64-000000?logo=apple">
     <img alt="Linux" src="https://img.shields.io/badge/Linux-x86--64-333333?logo=linux&logoColor=white">
     <img alt="Chromium" src="https://img.shields.io/badge/engine-Chromium%20%7C%20Blood%20Browser-4285F4?logo=googlechrome&logoColor=white">
@@ -26,7 +26,7 @@ experimental). The engine is never switched or substituted silently.
 
 ## Install
 
-Both machines build from source and need [Blood 0.0.19](https://github.com/anomalyco/blood) and
+Both machines build from source and need [Blood 0.0.30](https://github.com/anomalyco/blood) and
 Clang 20+ (on macOS the Xcode clang works). Both should be on the same
 [Tailscale](https://tailscale.com) tailnet; without Tailscale, the client reaches the server over
 SSH instead.
@@ -362,7 +362,7 @@ for local test pages.
 
 ## Requirements
 
-- Blood 0.0.19 and Clang 20 or newer (Clang 17 fails: Blood's IR uses intrinsics without declaring
+- Blood 0.0.30 and Clang 20 or newer (Clang 17 fails: Blood's IR uses intrinsics without declaring
   them). On macOS the build defaults to the Xcode clang; elsewhere set `BLOOD_CC`.
 - An engine on the server: `chrome-headless-shell` or `blood-browser`.
 - Tailscale on both machines, or SSH from client to server (Remote Login on macOS) with keys.

@@ -6,7 +6,7 @@
 #   scripts/build.sh client     build only offsite
 #   scripts/build.sh test       run the unit tests only
 #
-# Needs Blood 0.0.19 on PATH and Clang 20+ in $BLOOD_CC (on macOS the Xcode clang works).
+# Needs Blood 0.0.30 on PATH and Clang 20+ in $BLOOD_CC (on macOS the Xcode clang works).
 set -eu
 cd "$(dirname "$0")/.."
 

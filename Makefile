@@ -1,5 +1,5 @@
 # Offsite: build, test and package. Wraps scripts/ so there is one way to do each thing.
-# Needs Blood 0.0.19 on PATH and Clang 20+ in $$BLOOD_CC (on macOS the Xcode clang is found).
+# Needs Blood 0.0.30 on PATH and Clang 20+ in $$BLOOD_CC (on macOS the Xcode clang is found).
 # Pass script options through ARGS, e.g. `make install-daemon ARGS="--chrome /path/to/chrome"`.
 
 ARGS ?=

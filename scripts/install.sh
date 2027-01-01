@@ -10,7 +10,7 @@
 # client: builds offsite into ~/.local/bin; with --host HOST (a Tailscale name, or ssh:HOST) it remembers it as the
 #         server, and on macOS also installs ~/Applications/Offsite.app.
 #
-# Needs git, Blood 0.0.19 on PATH (https://github.com/anomalyco/blood/releases) and Clang 20+ in
+# Needs git, Blood 0.0.30 on PATH (https://github.com/anomalyco/blood/releases) and Clang 20+ in
 # $BLOOD_CC (on macOS the Xcode clang is used). The source goes to $OFFSITE_DIR
 # (default ~/.local/src/offsite); running the script again updates and rebuilds it.
 set -eu
@@ -33,10 +33,10 @@ esac
 command -v git >/dev/null || die "git is needed"
 [ -x "$HOME/.blood/bin/blood" ] && PATH="$HOME/.blood/bin:$PATH"
 [ -x "$HOME/.local/blood/blood" ] && PATH="$HOME/.local/blood:$PATH"
-command -v blood >/dev/null || die "Blood 0.0.19 is needed: see https://github.com/anomalyco/blood/releases"
+command -v blood >/dev/null || die "Blood 0.0.30 is needed: see https://github.com/anomalyco/blood/releases"
 case $(blood --version 2>/dev/null) in
-    *0.0.19*) ;;
-    *) echo "install.sh: warning: built and tested with Blood 0.0.19; found $(blood --version 2>/dev/null | head -1)" >&2 ;;
+    *0.0.30*) ;;
+    *) echo "install.sh: warning: built and tested with Blood 0.0.30; found $(blood --version 2>/dev/null | head -1)" >&2 ;;
 esac
 if [ -z "${BLOOD_CC:-}" ] && [ "$(uname -s)" != Darwin ]; then die "set BLOOD_CC to Clang 20 or newer"; fi
 export PATH
