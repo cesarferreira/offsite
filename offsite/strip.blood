@@ -8,8 +8,16 @@ pub const NEW_TAB_W: f32 = 32.0
 pub const CLOSE_W: f32 = 22.0
 const TAB_MIN_W: f32 = 48.0
 const TAB_MAX_W: f32 = 220.0
+/// Room left of the first tab for the macOS window buttons, which the window draws over its
+/// content's top-left corner.
+pub const MAC_BUTTONS_W: f32 = 78.0
 /// Rough advance of one character of the toolbar font, for cutting labels to fit.
 const CHAR_W: f32 = 7.5
+
+/// Room left of the first tab on this platform.
+pub fn strip_inset() -> f32 {
+    if std.os.target() == .MacOs { MAC_BUTTONS_W } else { 0.0 }
+}
 
 /// The width every tab gets when `n` tabs share a window `win_w` points wide.
 pub fn tab_width(win_w: f32, n: u64) -> f32 {
@@ -25,8 +33,11 @@ pub enum StripHit {
     New,
 }
 
-/// What a click at `x` points from the left of the strip lands on.
-pub fn strip_hit(tabs: Vec<proto.TabInfo>, win_w: f32, x: f32) -> StripHit {
+/// What a click at `x` points from the window's left edge lands on, with the strip starting
+/// `inset` points in.
+pub fn strip_hit(tabs: Vec<proto.TabInfo>, win_w: f32, inset: f32, at: f32) -> StripHit {
+    let x: f32 = at - inset
+    let win_w: f32 = win_w - inset
     if x < 0.0 { return .Nothing }
     let tw: f32 = tab_width(win_w, tabs.len())
     let all: f32 = tw * tabs.len().to_f64().to_f32()
@@ -71,4 +82,14 @@ pub fn tab_cycle(tabs: Vec<proto.TabInfo>, active: u32, forward: bool) -> Option
     }
     let next: u64 = if forward { (at + 1) % tabs.len() } else { (at + tabs.len() - 1) % tabs.len() }
     .Some(tabs[next].id)
+}
+
+/// Whether a tab switch should put the cursor in the address bar, as browsers do for a blank
+/// tab: the active tab changed to one that shows nothing and is not about to load a page.
+pub fn wants_address_focus(prev_active: u32, active: u32, tabs: Vec<proto.TabInfo>) -> bool {
+    if active == 0 || active == prev_active { return false }
+    for t in tabs {
+        if t.id == active { return !t.loading && (t.url == "" || t.url == "about:blank") }
+    }
+    false
 }

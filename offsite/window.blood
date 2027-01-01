@@ -23,6 +23,9 @@ const PING_EVERY_NS: u64 = 2_000_000_000
 /// How long the window size must hold still before the page is resized to it.
 const RESIZE_SETTLE_NS: u64 = 150_000_000
 
+/// How long after the first frame --screenshot is taken when the page sends too few to count on.
+const SCREENSHOT_SETTLE_NS: u64 = 3_000_000_000
+
 @derive(Copy, Eq)
 pub enum Msg { Noop }
 
@@ -52,7 +55,15 @@ pub struct Viewer {
 
 impl ui.App<Msg> for Viewer {
     fn draw(s: Viewer, mut v: ui.View<Msg>) {
-        let bar: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1f2023, 1.0)), pad: ui.Insets.xy(12.0, 9.0) })
+        let bar: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1f2023, 1.0)), pad: ui.Insets.xy(12.0, 5.0) })
+        // The address field: a box, lit up while typing, so it reads as the place to type.
+        let field: ui.StyleId = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(if s.editing { 0x2b2d31 } else { 0x27282c }, 1.0)),
+            border: .Some(ui.Color.from_rgb(if s.editing { 0x4a7bd0 } else { 0x3a3b40 }, 1.0)),
+            border_w: 1.0,
+            radius: 6.0,
+            pad: ui.Insets.xy(10.0, 4.0),
+        })
         let addr: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(if s.editing { 0xffffff } else { 0xc8c8c8 }, 1.0)) })
         let stat: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x8a8a8a, 1.0)) })
         let strip: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x111214, 1.0)) })
@@ -60,7 +71,8 @@ impl ui.App<Msg> for Viewer {
         let tab_off: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x17181a, 1.0)), pad: ui.Insets.xy(10.0, 7.0) })
         let label_on: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xe8e8e8, 1.0)) })
         let label_off: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x8a8a8a, 1.0)) })
-        let tw: f32 = tab_width(s.win_w, s.tabs.len())
+        let inset: f32 = strip_inset()
+        let tw: f32 = tab_width(s.win_w - inset, s.tabs.len())
         let star_on: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xf2c94c, 1.0)) })
         let sug_off: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1a1b1e, 1.0)), pad: ui.Insets.xy(12.0, 5.0) })
         let veil: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.72)) })
@@ -70,6 +82,7 @@ impl ui.App<Msg> for Viewer {
         let sug_on: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2d4a7a, 1.0)), pad: ui.Insets.xy(12.0, 5.0) })
         v.col("root", ui.Box { gap: 0.0 }) { mut v =>
             v.row("strip", ui.Box { w: .Fill, h: .Fixed(TABBAR_H), gap: 0.0, style: strip }) { mut v =>
+                if inset > 0.0 { v.row("buttons", ui.Box { w: .Fixed(inset), h: .Fixed(TABBAR_H), gap: 0.0 }) { mut v => } }
                 for i in 0..s.tabs.len() {
                     let t: proto.TabInfo = s.tabs[i].clone()
                     let on: bool = t.id == s.active_tab
@@ -84,11 +97,13 @@ impl ui.App<Msg> for Viewer {
                     v.text("plus", "+", label_off)
                 }
             }
-            v.row("bar", ui.Box { w: .Fill, h: .Fixed(TOOLBAR_H), gap: 12.0, style: bar }) { mut v =>
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed(TOOLBAR_H), gap: 12.0, align: .Center, style: bar }) { mut v =>
                 v.text("star", if s.bookmarked { "★" } else { "☆" }, if s.bookmarked { star_on } else { stat })
                 v.text("reload", if s.loading { "✕" } else { "↻" }, stat)
                 let (shown, hint) = address_label(s.editing, s.draft, s.url)
-                v.text("addr", shown, if hint { stat } else { addr })
+                v.row("field", ui.Box { w: .Fixed(address_width(s.win_w)), gap: 0.0, style: field }) { mut v =>
+                    v.text("addr", shown, if hint { stat } else { addr })
+                }
                 v.text("status", s.status.clone(), stat)
             }
             if s.editing {
@@ -195,6 +210,12 @@ pub struct WinState {
     pub seen_tab: u32 = 0,
     pub seen_rev: u32 = 0,
     pub seen_dirty: bool = false,
+    /// When the first frame arrived (0 = not yet), for --screenshot on a still page.
+    pub first_frame_at: u64 = 0,
+    /// The address bar was opened for typing because a blank tab came up, not by the user.
+    pub auto_edit: bool = false,
+    /// Suggestions for an empty query are to be asked for with the next batch of input.
+    pub suggest_due: bool = false,
     /// A token the daemon handed over on this connection, saved once the connection ends.
     pub new_token: str = "",
 }
@@ -442,6 +463,10 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
     let n: u64 = sh.poll(1, mut st.ev.items.slice_mut(0, 64))
     let quit: bool = false
     st.outgoing.clear()
+    if st.suggest_due {
+        st.outgoing.push(proto.ClientMsg.Suggest(""))
+        st.suggest_due = false
+    }
     // Input below was aimed at the frame now on screen: say which, first.
     if st.seen_dirty {
         st.outgoing.push(proto.ClientMsg.Seen { tab: st.seen_tab, rev: st.seen_rev })
@@ -459,7 +484,7 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
             let x: f32 = e.a.to_f32() / 16.0
             let y: f32 = e.b.to_f32() / 16.0
             if y < TABBAR_H {
-                match strip_hit(st.app.tabs, st.app.win_w, x) {
+                match strip_hit(st.app.tabs, st.app.win_w, strip_inset(), x) {
                     StripHit.Select(id) => st.outgoing.push(proto.ClientMsg.TabSelect(id)),
                     StripHit.Close(id) => st.outgoing.push(proto.ClientMsg.TabClose(id)),
                     StripHit.New => {
@@ -663,7 +688,10 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
     if w.wants_frame() { st.window_wants += 1 }
     let _ = sh.present(mut w, kind, w.wants_frame())
     if dirty { st.t_draw += std.sys.Clock.now() - td }
-    if cfg.screenshot != "" && st.frames >= cfg.screenshot_after_frames {
+    // A still page (a blank tab) sends few frames: settle for the first one after a while.
+    if st.frames > 0 && st.first_frame_at == 0 { st.first_frame_at = std.sys.Clock.now() }
+    let settled: bool = st.first_frame_at > 0 && std.sys.Clock.now() - st.first_frame_at >= SCREENSHOT_SETTLE_NS
+    if cfg.screenshot != "" && (st.frames >= cfg.screenshot_after_frames || settled) {
         let _ = sh.screenshot(cfg.screenshot)
         return 1
     }
@@ -673,7 +701,12 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
 /// Applies one non-frame daemon message. Returns true when the window needs redrawing.
 fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bool needs { std.sys.Clock, std.sys.Fs, ui.WindowHost } {
     match m {
-        proto.ServerMsg.Url(u) => { st.app.url = u; true },
+        proto.ServerMsg.Url(u) => {
+            // A page arriving in a blank tab the cursor was put in for you takes the cursor back.
+            if st.auto_edit && st.app.editing && st.app.draft == "" && u != "" && u != "about:blank" { stop_editing(mut st) }
+            st.app.url = u
+            true
+        },
         proto.ServerMsg.Title(t) => {
             st.app.title = t
             true
@@ -731,6 +764,10 @@ fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bo
             true
         },
         proto.ServerMsg.Tabs { active, tabs } => {
+            if !st.app.editing && wants_address_focus(st.app.active_tab, active, tabs) {
+                start_editing(mut st)
+                st.auto_edit = true
+            }
             st.app.active_tab = active
             st.app.loading = false
             for t in tabs {
@@ -771,11 +808,14 @@ fn start_editing(mut st: WinState) {
     st.app.draft = ""
     st.app.selected = -1
     st.app.suggestions = []
-    st.outgoing.push(proto.ClientMsg.Suggest(""))
+    st.auto_edit = false
+    // Sent with the next batch of input, so this also works while daemon messages are handled.
+    st.suggest_due = true
 }
 
 fn stop_editing(mut st: WinState) {
     st.app.editing = false
+    st.auto_edit = false
     st.app.selected = -1
     st.app.suggestions = []
 }
@@ -843,4 +883,9 @@ fn edit_address(mut app: Viewer, e: ui.engine.HostEvent) -> Option<str> {
         },
         _ => .None,
     }
+}
+
+/// The address field's width: half the window, within limits.
+fn address_width(win_w: f32) -> f32 {
+    std.num.clamp(win_w * 0.5, 260.0, 640.0)
 }

@@ -18,13 +18,13 @@ test "sizes tabs to share the window, within limits" {
 test "hits tabs, their close boxes and the new-tab button" {
     let tabs: Vec<proto.TabInfo> = strip_tabs()
     // 3 tabs in 1280 pt are 220 wide; the strip ends at 660, the + button at 692.
-    assert strip_hit(tabs, 1280.0, 10.0) == StripHit.Select(5)
-    assert strip_hit(tabs, 1280.0, 219.0) == StripHit.Close(5)
-    assert strip_hit(tabs, 1280.0, 230.0) == StripHit.Select(7)
-    assert strip_hit(tabs, 1280.0, 650.0) == StripHit.Close(9)
-    assert strip_hit(tabs, 1280.0, 670.0) == StripHit.New
-    assert strip_hit(tabs, 1280.0, 700.0) == StripHit.Nothing
-    assert strip_hit([], 1280.0, 5.0) == StripHit.New
+    assert strip_hit(tabs, 1280.0, 0.0, 10.0) == StripHit.Select(5)
+    assert strip_hit(tabs, 1280.0, 0.0, 219.0) == StripHit.Close(5)
+    assert strip_hit(tabs, 1280.0, 0.0, 230.0) == StripHit.Select(7)
+    assert strip_hit(tabs, 1280.0, 0.0, 650.0) == StripHit.Close(9)
+    assert strip_hit(tabs, 1280.0, 0.0, 670.0) == StripHit.New
+    assert strip_hit(tabs, 1280.0, 0.0, 700.0) == StripHit.Nothing
+    assert strip_hit([], 1280.0, 0.0, 5.0) == StripHit.New
 }
 
 test "labels tabs by title, then URL, cut to fit" {
@@ -49,4 +49,21 @@ test "picks tabs for Cmd+digit and Ctrl+Tab" {
 test "a loading tab is marked" {
     assert tab_label(proto.TabInfo { id: 1, title: "Alpha", url: "", loading: true }, 200.0) == "◌ Alpha"
     assert tab_label(proto.TabInfo { id: 1, title: "Alpha", url: "" }, 200.0) == "Alpha"
+}
+
+test "the strip starts after the window buttons" {
+    let tabs: Vec<proto.TabInfo> = strip_tabs()
+    // The buttons' corner is not a tab; everything else moves right by the inset.
+    assert strip_hit(tabs, 1358.0, 78.0, 40.0) == StripHit.Nothing
+    assert strip_hit(tabs, 1358.0, 78.0, 88.0) == StripHit.Select(5)
+    assert strip_hit(tabs, 1358.0, 78.0, 748.0) == StripHit.New
+}
+
+test "a blank tab takes the cursor to the address bar" {
+    let tabs: Vec<proto.TabInfo> = strip_tabs()
+    assert wants_address_focus(0, 9, tabs)
+    assert wants_address_focus(5, 9, tabs)
+    assert !wants_address_focus(9, 9, tabs)
+    assert !wants_address_focus(9, 5, tabs)
+    assert !wants_address_focus(0, 9, [proto.TabInfo { id: 9, title: "", url: "about:blank", loading: true }])
 }
