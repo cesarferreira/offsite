@@ -15,6 +15,8 @@ pub struct ProbeConfig {
     pub token_file: str = "",
     pub clicks: u64 = 40,
     pub scroll_secs: u64 = 3,
+    /// Device pixels per point asked for: 2 measures what a Retina window gets.
+    pub scale: u8 = 1,
 }
 
 @derive(Copy)
@@ -71,11 +73,11 @@ pub fn centre_brightness(jpeg: [u8]) -> u64 {
 pub fn probe(cfg: ProbeConfig) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc }
     fails { std.sys.IoError, proto.TooLarge, LinkError } {
-    let r: str = "# Offsite probe\n\ndaemon: ${cfg.addr}\n\n"
+    let r: str = "# Offsite probe\n\ndaemon: ${cfg.addr}, 1280x800 at ${cfg.scale}x\n\n"
     let (l, _) = Link.connect(cfg.addr, load_token(cfg.token_file)?)?
     defer l.close()
     std.sys.Fs.make_dir_all(cfg.out)?
-    l.send(proto.ClientMsg.Viewport { width: 1280, height: 800, scale: 1 })?
+    l.send(proto.ClientMsg.Viewport { width: 1280, height: 800, scale: cfg.scale })?
     settle(mut l, 300_000_000, 3_000_000_000)?
 
     // 1. Network round trip through the daemon, no Chromium involved.
@@ -171,6 +173,16 @@ pub fn probe(cfg: ProbeConfig) -> str
     let secs10: u64 = (std.sys.Clock.now() - t0) / 100_000_000
     let mbits10: u64 = ((l.bytes_in - bytes0) * 8 * 10) / (secs10 * 100_000)
     r.push("## Scrolling (wheel every 16 ms for ${cfg.scroll_secs} s)\n\nframes=$frames fps=${(frames * 10) / secs10} bandwidth=${mbits10 / 10}.${mbits10 % 10} Mbit/s avg frame=${if frames > 0 { (l.bytes_in - bytes0) / frames / 1024 } else { 0 }} KiB\n\n")
+    // After the last wheel event: when a frame at the full requested size arrives (the daemon may
+    // send smaller frames while input flows, then one sharp frame).
+    let stop_at: u64 = std.sys.Clock.now()
+    let full_w: u32 = (1280 * cfg.scale.to_u64()).to_u32()
+    let sharp: str = loop {
+        let .Some(m) = l.next(stop_at + 2_000_000_000)? else { break "none within 2 s" }
+        let proto.ServerMsg.Frame(h, _) = m else { continue }
+        if h.width == full_w { break "${ms(std.sys.Clock.now() - stop_at)} ms" }
+    }
+    r.push("full-size frame after scrolling stopped: $sharp\n\n")
     save_last(mut l, std.path.join(cfg.out, "scroll.jpg"))?
 
     // 5. Real sites: time to first frame and to a quiet page; last frame saved.

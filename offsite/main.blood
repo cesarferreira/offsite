@@ -1,6 +1,6 @@
 namespace offsite
 
-const USAGE: str = "usage:\n  offsite [HOST]                 open the browser window on HOST's offsited\n  offsite connect [HOST] [--token-file PATH] [--downloads DIR] [--screenshot PNG]\n  offsite pair HOST CODE         let this device in with a code from `offsited pair` on HOST\n  offsite doctor [HOST]          check Tailscale, HOST, the token and offsited there; changes nothing\n  offsite server COMMAND...      run offsited here (offsite server start --tailscale, status, pair, ...)\n  offsite probe [--addr HOST:PORT] [--token-file PATH] [--out DIR] [--clicks N] [--scroll-secs N] [SITE...]   measure latency and fps\n\nHOST is a device on your tailnet (its machine or MagicDNS name, e.g. mac-mini), reached directly\nwhen offsited runs with --tailscale; a name Tailscale does not know is tried as ssh:HOST. Forms:\n  mac-mini          Tailscale name (port 7330), else ssh:mac-mini\n  NAME:PORT, IP:PORT  directly\n  ssh:HOST          through an ssh tunnel to the daemon's loopback port (token fetched over ssh)\nWithout HOST: $$OFFSITE_ADDR, else ~/.offsite/address, else the one tailnet device running offsited.\nThe token is $$OFFSITE_TOKEN, else ~/.offsite/token; over Tailscale a device of the server's own\nTailscale user gets it handed over, and any other device pairs once.\n"
+const USAGE: str = "usage:\n  offsite [HOST]                 open the browser window on HOST's offsited\n  offsite connect [HOST] [--token-file PATH] [--downloads DIR] [--screenshot PNG]\n  offsite pair HOST CODE         let this device in with a code from `offsited pair` on HOST\n  offsite doctor [HOST]          check Tailscale, HOST, the token and offsited there; changes nothing\n  offsite server COMMAND...      run offsited here (offsite server start --tailscale, status, pair, ...)\n  offsite probe [--addr HOST:PORT] [--token-file PATH] [--out DIR] [--clicks N] [--scroll-secs N] [--scale 1|2] [SITE...]   measure latency and fps\n\nHOST is a device on your tailnet (its machine or MagicDNS name, e.g. mac-mini), reached directly\nwhen offsited runs with --tailscale; a name Tailscale does not know is tried as ssh:HOST. Forms:\n  mac-mini          Tailscale name (port 7330), else ssh:mac-mini\n  NAME:PORT, IP:PORT  directly\n  ssh:HOST          through an ssh tunnel to the daemon's loopback port (token fetched over ssh)\nWithout HOST: $$OFFSITE_ADDR, else ~/.offsite/address, else the one tailnet device running offsited.\nThe token is $$OFFSITE_TOKEN, else ~/.offsite/token; over Tailscale a device of the server's own\nTailscale user gets it handed over, and any other device pairs once.\n"
 
 pub fn parse_window_args(args: Vec<str>, home: str) -> WindowConfig fails { LinkError } {
     let c: WindowConfig = WindowConfig { addr: "", token_file: std.path.join(home, ".offsite/token"), download_dir: std.path.join(home, "Downloads") }
@@ -37,6 +37,11 @@ pub fn parse_probe_args(args: Vec<str>, home: str) -> ProbeConfig fails { LinkEr
             "--clicks" => c.clicks = std.num.parse_u64(v) catch { _ => fail LinkError { why: "bad --clicks" } },
             "--token-file" => c.token_file = v,
             "--scroll-secs" => c.scroll_secs = std.num.parse_u64(v) catch { _ => fail LinkError { why: "bad --scroll-secs" } },
+            "--scale" => {
+                let n: u64 = std.num.parse_u64(v) catch { _ => fail LinkError { why: "bad --scale" } }
+                if n != 1 && n != 2 { fail LinkError { why: "--scale takes 1 or 2" } }
+                c.scale = n.to_u8()
+            },
             _ => fail LinkError { why: "unknown flag $a\n$USAGE" },
         }
         continue(i + 2)
