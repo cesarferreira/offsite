@@ -53,9 +53,13 @@ Or by hand:
 ```sh
 git clone https://github.com/cesarferreira/offsite && cd offsite
 blood pkg fetch    # once per machine: Blood's package dependencies
-make daemon        # server: bin/offsited
-make client        # client: bin/offsite
+make install       # both into ~/.local/bin (PREFIX=/usr/local for elsewhere)
 ```
+
+`offsite` is the one command for both roles: `offsite mac-mini` opens the window, and
+`offsite server start --tailscale` (or `status`, `pair`, `doctor`, ...) runs the server, the
+`offsited` installed next to it. To build without installing: `make daemon` (bin/offsited) and
+`make client` (bin/offsite).
 
 Verify:
 
@@ -411,6 +415,7 @@ make all           # both binaries + the unit tests (scripts/build.sh)
 make daemon        # only bin/offsited (all the server needs)
 make client        # only bin/offsite
 make test          # unit tests only
+make install       # both binaries into PREFIX/bin (default ~/.local/bin); make uninstall removes them
 make help          # every target: check, lint, app, install-daemon, uninstall-daemon, clean
 ```
 

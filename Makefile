@@ -3,9 +3,11 @@
 # Pass script options through ARGS, e.g. `make install-daemon ARGS="--chrome /path/to/chrome"`.
 
 ARGS ?=
+# Where `make install` puts offsite and offsited (PREFIX/bin).
+PREFIX ?= $(HOME)/.local
 
 .DEFAULT_GOAL := help
-.PHONY: help all build daemon client test check lint app install-daemon uninstall-daemon clean
+.PHONY: help all build daemon client test check lint app install uninstall install-daemon uninstall-daemon clean
 
 help: ## List the targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-17s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -32,6 +34,16 @@ lint: ## Lint every package
 
 app: client ## Wrap the client into dist/Offsite.app (ARGS: --addr ssh:HOST, --out DIR)
 	scripts/make-app.sh $(ARGS)
+
+install: build ## Install offsite and offsited into PREFIX/bin (default ~/.local/bin): `offsite` is the client, `offsite server ...` the server
+	install -d "$(PREFIX)/bin"
+	install -m 0755 bin/offsite "$(PREFIX)/bin/offsite"
+	install -m 0755 bin/offsited "$(PREFIX)/bin/offsited"
+	@echo "installed $(PREFIX)/bin/offsite and $(PREFIX)/bin/offsited"
+	@case ":$$PATH:" in *":$(PREFIX)/bin:"*) ;; *) echo "note: $(PREFIX)/bin is not on PATH";; esac
+
+uninstall: ## Remove offsite and offsited from PREFIX/bin (not the service: see uninstall-daemon)
+	rm -f "$(PREFIX)/bin/offsite" "$(PREFIX)/bin/offsited"
 
 install-daemon: daemon ## Install offsited as a login service (ARGS: --blood-browser PATH | --chrome PATH ...)
 	scripts/install-daemon.sh $(ARGS)
