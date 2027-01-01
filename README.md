@@ -122,6 +122,8 @@ make app ARGS="--addr mac-mini"   # writes dist/Offsite.app and ~/.offsite/addre
 cp -R dist/Offsite.app /Applications/
 ```
 
+The app's icon is `assets/icon.png`, drawn by `swift scripts/make-icon.swift assets/icon.png`.
+
 <details>
 <summary>Without Tailscale: over SSH</summary>
 

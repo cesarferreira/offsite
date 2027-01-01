@@ -50,6 +50,8 @@ cat > "$app/Contents/Info.plist" <<EOF
     <string>Offsite</string>
     <key>CFBundleIdentifier</key>
     <string>dev.offsite.client</string>
+    <key>CFBundleIconFile</key>
+    <string>Offsite</string>
     <key>CFBundleExecutable</key>
     <string>Offsite</string>
     <key>CFBundlePackageType</key>
@@ -67,6 +69,18 @@ cat > "$app/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+
+# The icon: assets/icon.png (drawn by scripts/make-icon.swift) at every size macOS asks for.
+if [ "$(uname -s)" = Darwin ] && [ -f "$here/assets/icon.png" ]; then
+    set_dir=$(mktemp -d)/Offsite.iconset
+    mkdir -p "$set_dir"
+    for n in 16 32 128 256 512; do
+        sips -z $n $n "$here/assets/icon.png" --out "$set_dir/icon_${n}x${n}.png" >/dev/null
+        sips -z $((n * 2)) $((n * 2)) "$here/assets/icon.png" --out "$set_dir/icon_${n}x${n}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$set_dir" -o "$app/Contents/Resources/Offsite.icns"
+    rm -rf "$(dirname "$set_dir")"
+fi
 
 if [ -n "$addr" ]; then
     mkdir -p "$HOME/.offsite"
