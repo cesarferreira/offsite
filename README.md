@@ -56,12 +56,6 @@ plain LAN address (WireGuard encrypts the tailnet, and Offsite wraps its own con
 its token by itself, since the device belongs to the same Tailscale account. On macOS the install
 also puts **Offsite.app** in `~/Applications` (or updates the one in `/Applications`) to open from the Dock.
 
-> [!NOTE]
-> While the repository is private, `raw.githubusercontent.com` needs credentials. With the
-> [GitHub CLI](https://cli.github.com) signed in, run
-> `gh api repos/cesarferreira/offsite/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh`
-> instead; the script then downloads the release through `gh`.
-
 The install script downloads a prebuilt archive for macOS on Apple silicon. Elsewhere it builds
 from source, which needs git, [Blood 0.0.30](https://github.com/anomalyco/blood) and Clang 20+ (see
 [Requirements](#requirements)). Running it again updates, and restarts an installed server on the

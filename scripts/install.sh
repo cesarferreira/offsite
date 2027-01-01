@@ -51,9 +51,6 @@ elif [ -n "$name" ] && [ -z "${OFFSITE_FROM_SOURCE:-}" ]; then
     echo "downloading $name"
     if curl -fsSL -o "$tmp/$name.tar.gz" "$url" 2>/dev/null; then
         archive="$tmp/$name.tar.gz"
-    elif command -v gh >/dev/null && gh release download -R "$repo" -p "$name.tar.gz" -D "$tmp" 2>/dev/null; then
-        # The repository is private: gh downloads with your GitHub login.
-        archive="$tmp/$name.tar.gz"
     else
         echo "no prebuilt archive could be downloaded; building from source" >&2
     fi
