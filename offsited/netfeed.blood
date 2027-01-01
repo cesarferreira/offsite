@@ -1,0 +1,107 @@
+namespace offsited
+
+// The network feed for the client's inspector: while it is open, the page's requests (from CDP's
+// Network domain, and the ones the policy blocked) are gathered here and sent in small batches.
+// URLs lose their query string and fragment before they are kept, and nothing here is logged.
+
+/// How often a batch goes out, at most.
+pub const NET_BATCH_NS: u64 = 250_000_000
+/// Requests tracked while waiting for their end; past this, the oldest are forgotten.
+pub const NET_TRACKED: u64 = 512
+/// Events held between batches; past this, new ones are dropped until the next batch.
+pub const NET_HELD: u64 = 256
+/// The longest URL sent.
+pub const NET_URL_MAX: u64 = 200
+
+/// A request seen starting, waiting for its end.
+pub struct NetReq {
+    pub id: str,
+    pub method: str,
+    pub url: str,
+    pub rtype: str,
+    pub status: u16 = 0,
+}
+
+pub struct NetFeed {
+    /// The client's inspector is open.
+    pub on: bool = false,
+    pub reqs: Vec<NetReq> = [],
+    pub held: Vec<proto.NetEvent> = [],
+    /// Requests the policy blocked, in case their Network events come after the block.
+    pub blocked_ids: Vec<str> = [],
+    pub sent_at: u64 = 0,
+}
+
+fn net_hold(mut f: NetFeed, move e: proto.NetEvent) {
+    if f.held.len() < NET_HELD { f.held.push(e) }
+}
+
+/// A URL as the feed shows it: no query or fragment, and a `data:` URL only by its type.
+pub fn net_url(url: str) -> str {
+    if url.starts_with("data:") {
+        let end: u64 = std.num.min(url.find(";") ?? url.len(), url.find(",") ?? url.len())
+        return proto.bare_url(url[0..end].clone(), 60)
+    }
+    proto.bare_url(url, NET_URL_MAX)
+}
+
+fn net_req(reqs: Vec<NetReq>, id: str) -> Option<u64> {
+    for i in 0..reqs.len() { if reqs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// A request started (`Network.requestWillBeSent`). A redirect reuses its id: the old hop ends.
+pub fn NetFeed.started(mut f: NetFeed, id: str, method: str, url: str, rtype: str) {
+    if !f.on || f.blocked_ids.contains(id) { return }
+    let bare: str = net_url(url)
+    let kept: Vec<NetReq> = []
+    let from: u64 = if f.reqs.len() >= NET_TRACKED { 1 } else { 0 }
+    for i in from..f.reqs.len() { if f.reqs[i].id != id { kept.push(f.reqs[i].clone()) } }
+    kept.push(NetReq { id: id.clone(), method: method.clone(), url: bare.clone(), rtype: rtype.clone() })
+    f.reqs = kept
+    net_hold(mut f, proto.NetEvent { state: .Sent, method: method.clone(), url: bare, rtype: rtype.clone() })
+}
+
+/// Its response headers arrived (`Network.responseReceived`).
+pub fn NetFeed.responded(mut f: NetFeed, id: str, status: u64) {
+    if net_req(f.reqs, id) is .Some(k) { f.reqs[k].status = std.num.min(status, 999).to_u16() }
+}
+
+/// It ended: `Network.loadingFinished` (ok, with its bytes on the wire) or `loadingFailed`.
+pub fn NetFeed.ended(mut f: NetFeed, id: str, ok: bool, bytes: u64) {
+    let .Some(k) = net_req(f.reqs, id) else { return }
+    let r: NetReq = f.reqs.remove(k) catch { _ => return }
+    if !f.on { return }
+    net_hold(mut f, proto.NetEvent { state: if ok { .Done } else { .Failed }, method: r.method, url: r.url, rtype: r.rtype, status: r.status, bytes })
+}
+
+/// The policy refused it before it left the machine. `id` is its Network request id ("" when
+/// unknown): the failure that follows is the block, not a second event.
+pub fn NetFeed.blocked(mut f: NetFeed, id: str, method: str, url: str, rtype: str) {
+    if id != "" && net_req(f.reqs, id) is .Some(k) { let _ = f.reqs.remove(k) catch { _ => return } }
+    if !f.on { return }
+    if id != "" {
+        f.blocked_ids.push(id.clone())
+        if f.blocked_ids.len() > 64 { f.blocked_ids = f.blocked_ids.slice(f.blocked_ids.len() - 64, f.blocked_ids.len()) }
+    }
+    net_hold(mut f, proto.NetEvent { state: .Blocked, method: method.clone(), url: net_url(url), rtype: rtype.clone() })
+}
+
+/// The inspector opened or closed. Closing forgets everything held.
+pub fn NetFeed.set(mut f: NetFeed, on: bool) {
+    f.on = on
+    if !on {
+        f.reqs.clear()
+        f.held.clear()
+        f.blocked_ids.clear()
+    }
+}
+
+/// The batch due at `now`, if one is.
+pub fn NetFeed.take(mut f: NetFeed, now: u64) -> Option<Vec<proto.NetEvent>> {
+    if f.held.is_empty() || now - f.sent_at < NET_BATCH_NS { return .None }
+    f.sent_at = now
+    let out: Vec<proto.NetEvent> = f.held.clone()
+    f.held.clear()
+    .Some(out)
+}

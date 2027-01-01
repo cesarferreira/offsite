@@ -1,0 +1,76 @@
+namespace offsited
+
+test "the feed keeps nothing while the inspector is closed" {
+    let f: NetFeed = NetFeed {}
+    f.started("1", "GET", "https://a.example/x?q=secret", "Document")
+    f.blocked("", "GET", "http://10.0.0.1/", "Image")
+    assert f.held.is_empty()
+    assert f.reqs.is_empty()
+}
+
+test "a request is sent, answered and ended, its URL bare" {
+    let f: NetFeed = NetFeed {}
+    f.set(true)
+    f.started("1", "GET", "https://a.example/x?q=secret#frag", "Document")
+    f.responded("1", 200)
+    f.ended("1", true, 5120)
+    assert f.held.len() == 2
+    assert f.held[0].state == proto.NetState.Sent
+    assert f.held[0].url == "https://a.example/x"
+    assert f.held[1].state == proto.NetState.Done
+    assert f.held[1].status == 200
+    assert f.held[1].bytes == 5120
+    assert f.reqs.is_empty()
+}
+
+test "a redirect reuses its id without a duplicate, and failures and blocks are kept" {
+    let f: NetFeed = NetFeed {}
+    f.set(true)
+    f.started("1", "GET", "http://a.example/", "Document")
+    f.started("1", "GET", "https://a.example/", "Document")
+    assert f.reqs.len() == 1
+    f.ended("1", false, 0)
+    f.started("2", "GET", "http://192.168.1.1/admin?x=1", "Image")
+    f.blocked("2", "GET", "http://192.168.1.1/admin?x=1", "Image")
+    // The block ends it: its loadingFailed adds nothing.
+    f.ended("2", false, 0)
+    assert f.held.len() == 5
+    assert f.held[2].state == proto.NetState.Failed
+    assert f.held[3].url == "http://192.168.1.1/admin"
+    assert f.held[4].state == proto.NetState.Blocked
+    assert f.reqs.is_empty()
+}
+
+test "batches go out at most every 250 ms, and closing forgets them" {
+    let f: NetFeed = NetFeed {}
+    f.set(true)
+    assert f.take(NET_BATCH_NS) is .None
+    f.started("1", "GET", "https://a.example/", "Script")
+    let b: Vec<proto.NetEvent> = f.take(NET_BATCH_NS) ?? []
+    assert b.len() == 1
+    f.started("2", "GET", "https://b.example/", "Script")
+    assert f.take(NET_BATCH_NS + 1) is .None
+    f.set(false)
+    assert f.take(3 * NET_BATCH_NS) is .None
+    assert f.reqs.is_empty()
+}
+
+test "tracking and holding are bounded" {
+    let f: NetFeed = NetFeed {}
+    f.set(true)
+    for i in 0..(NET_TRACKED + 10) { f.started("$i", "GET", "https://a.example/", "Image") }
+    assert f.reqs.len() == NET_TRACKED
+    assert f.held.len() == NET_HELD
+}
+
+test "a block reported before its request hides the request, and data URLs keep only their type" {
+    let f: NetFeed = NetFeed {}
+    f.set(true)
+    f.blocked("9", "GET", "chrome-extension://abc/x.js", "Script")
+    f.started("9", "GET", "chrome-extension://abc/x.js", "Script")
+    f.ended("9", false, 0)
+    assert f.held.len() == 1
+    assert f.held[0].state == proto.NetState.Blocked
+    assert net_url("data:image/svg+xml;base64,PHN2Zz4=") == "data:image/svg+xml"
+    assert net_url("data:text/plain,hello") == "data:text/plain"
+}

@@ -1,0 +1,265 @@
+namespace offsite
+
+// Drawing the inspector: the back of the window, and the card turning between the two faces.
+
+/// The back face's "back to the page" button: a click left of this (past the window's own
+/// buttons) in its header flips back.
+pub const BACK_W: f32 = 130.0
+const PAD: f32 = 14.0
+const LOG_ROW_H: f32 = 16.0
+
+fn ink(mut v: ui.View<Msg>, rgb: u32, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ui.Color.from_rgb(rgb, 1.0)), font: ui.Font.sized(size, face) })
+}
+
+fn fill(mut v: ui.View<Msg>, rgb: u32, a: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.from_rgb(rgb, a)) })
+}
+
+/// The window mid-turn: the face showing, squeezed and shaded, on the backdrop.
+pub fn draw_turning(s: Viewer, mut v: ui.View<Msg>) {
+    let w: f32 = s.win_w
+    let h: f32 = s.view_h + CHROME_H
+    let (share, shrink, back) = flip_face(s.flip)
+    let cw: f32 = std.num.max(w * share, 2.0)
+    let backdrop: ui.StyleId = fill(mut v, C_BACKDROP, 1.0)
+    v.row("turn", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 0.0, justify: .Center, style: backdrop }) { mut v =>
+        v.stack("card", ui.Box { w: .Fixed(cw), h: .Fixed(h) }) { mut v =>
+            if back { back_sketch(s, mut v, cw, h) } else { front_sketch(s, mut v, cw, h) }
+            // Perspective: the far edge (the right one going away, then the left one coming back)
+            // is shorter, and the face darkens towards it.
+            let d: f32 = shrink * h * 0.5
+            let far_right: bool = !back
+            let dim: f32 = 0.15 + 0.6 * shrink / 0.22
+            v.canvas("persp", ui.Size { w: cw, h }) { mut c, _ =>
+                let near_x: f32 = if far_right { 0.0 } else { cw }
+                let far_x: f32 = if far_right { cw } else { 0.0 }
+                let clear: ui.Color = ui.Color.from_rgb(0x000000, 0.0)
+                let dark: ui.Color = ui.Color.from_rgb(0x000000, dim)
+                let a: ui.canvas.Pt = ui.canvas.Pt.new(near_x, 0.0)
+                let b: ui.canvas.Pt = ui.canvas.Pt.new(far_x, 0.0)
+                let cc: ui.canvas.Pt = ui.canvas.Pt.new(far_x, h)
+                let dd: ui.canvas.Pt = ui.canvas.Pt.new(near_x, h)
+                c.tri(a, b, cc, clear, dark, dark, 0)
+                c.tri(a, cc, dd, clear, dark, clear, 0)
+                let bg: ui.Color = ui.Color.from_rgb(C_BACKDROP, 1.0)
+                c.tri_solid(a, b, ui.canvas.Pt.new(far_x, d), bg, 0)
+                c.tri_solid(dd, cc, ui.canvas.Pt.new(far_x, h - d), bg, 0)
+                // A lit rim along the near edge.
+                c.line(ui.canvas.Pt.new(near_x, 0.0), ui.canvas.Pt.new(near_x, h), ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(0xffffff, 0.35) })
+            }
+        }
+    }
+}
+
+/// The page side mid-turn: the chrome as plain shapes (text cannot squeeze) and the frame,
+/// stretched to the card.
+fn front_sketch(s: Viewer, mut v: ui.View<Msg>, cw: f32, h: f32) {
+    let strip: ui.StyleId = fill(mut v, 0x111214, 1.0)
+    let bar: ui.StyleId = fill(mut v, 0x1f2023, 1.0)
+    let field: ui.StyleId = fill(mut v, 0x27282c, 1.0)
+    let page: ui.StyleId = fill(mut v, 0x1a1b1e, 1.0)
+    let accent: ui.StyleId = fill(mut v, ACCENT, 1.0)
+    v.col("front", ui.Box { w: .Fixed(cw), h: .Fixed(h), gap: 0.0, style: page }) { mut v =>
+        v.col("fstrip", ui.Box { w: .Fixed(cw), h: .Fixed(TABBAR_H), gap: 0.0, style: strip }) { mut v =>
+            v.row("facc", ui.Box { w: .Fixed(cw * 0.18), h: .Fixed(2.0), gap: 0.0, style: accent }) { mut v => }
+        }
+        v.row("fbar", ui.Box { w: .Fixed(cw), h: .Fixed(TOOLBAR_H), gap: 0.0, align: .Center, justify: .Center, style: bar }) { mut v =>
+            v.row("ffield", ui.Box { w: .Fixed(cw * 0.5), h: .Fixed(24.0), gap: 0.0, style: field }) { mut v => }
+        }
+        if !s.frame.is_none() { v.image("fimg", ui.Size { w: cw, h: s.fh }, s.frame) }
+    }
+}
+
+/// The inspector side mid-turn: its layout as coloured bars.
+fn back_sketch(s: Viewer, mut v: ui.View<Msg>, cw: f32, h: f32) {
+    let panel: ui.StyleId = fill(mut v, C_PANEL, 1.0)
+    let head: ui.StyleId = fill(mut v, 0x161b22, 1.0)
+    let colors: Vec<u32> = [C_OUT, C_IN, C_FRAME, C_WARN, C_NET, C_PING]
+    v.col("back", ui.Box { w: .Fixed(cw), h: .Fixed(h), gap: 10.0, style: panel }) { mut v =>
+        v.row("bhead", ui.Box { w: .Fixed(cw), h: .Fixed(CHROME_H), gap: 0.0, style: head }) { mut v => }
+        v.row("btiles", ui.Box { w: .Fixed(cw), h: .Fixed(54.0), gap: cw * 0.015 }) { mut v =>
+            for i in 0..colors.len() {
+                let st: ui.StyleId = fill(mut v, colors[i], 0.3)
+                v.row("bt$i", ui.Box { w: .Fixed(cw * 0.15), h: .Fixed(54.0), gap: 0.0, style: st }) { mut v => }
+            }
+        }
+        for i in 0u64..18 {
+            let st: ui.StyleId = fill(mut v, colors[i % colors.len()], 0.55)
+            let frac: f32 = 0.2 + ((i * 37) % 23).to_f64().to_f32() / 23.0 * 0.25
+            v.row("bl$i", ui.Box { w: .Fixed(cw), h: .Fixed(4.0), gap: cw * 0.08 }) { mut v =>
+                v.row("bla$i", ui.Box { w: .Fixed(cw * frac), h: .Fixed(4.0), gap: 0.0, style: st }) { mut v => }
+                v.row("blb$i", ui.Box { w: .Fixed(cw * (0.45 - frac * 0.5)), h: .Fixed(4.0), gap: 0.0, style: st }) { mut v => }
+            }
+        }
+    }
+}
+
+/// The inspector, facing us.
+pub fn draw_inspector(s: Viewer, mut v: ui.View<Msg>) {
+    let i: Inspector = s.insp.clone()
+    let w: f32 = s.win_w
+    let h: f32 = s.view_h + CHROME_H
+    let panel: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(C_PANEL, 1.0)) })
+    let body: ui.StyleId = v.style(ui.Style { pad: ui.Insets { left: PAD, top: 0.0, right: PAD, bottom: PAD, specified: true } })
+    // Clear of the window's own buttons, as the tab strip is.
+    let head: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x161b22, 1.0)), pad: ui.Insets { left: PAD + strip_inset(), top: 0.0, right: PAD, bottom: 0.0, specified: true } })
+    let button: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x21262d, 1.0)),
+        border: .Some(ui.Color.from_rgb(0x30363d, 1.0)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    let tile: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x161b22, 1.0)),
+        border: .Some(ui.Color.from_rgb(0x30363d, 1.0)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 7.0),
+    })
+    let title: ui.StyleId = ink(mut v, 0xf0f6fc, 15.0, ui.FACE_SEMIBOLD)
+    let sub: ui.StyleId = ink(mut v, C_DIM, 11.0, ui.FACE_REGULAR)
+    let text: ui.StyleId = ink(mut v, C_TEXT, 12.0, ui.FACE_MEDIUM)
+    let label: ui.StyleId = ink(mut v, C_DIM, 10.0, ui.FACE_SEMIBOLD)
+    let small: ui.StyleId = ink(mut v, C_DIM, 11.0, ui.FACE_TABULAR_MONO)
+    let inner: f32 = w - 2.0 * PAD
+    let gap: f32 = 10.0
+    let tw: f32 = (inner - 5.0 * gap) / 6.0
+    let lw: f32 = (inner - gap) / 2.0
+    // Rows that fit under the header (66), tiles (~70), sparklines (~76), log titles (~44) and
+    // the footer (~30), with the gaps between.
+    let rows: u64 = std.num.max(((h - CHROME_H - 70.0 - 76.0 - 44.0 - 30.0 - 60.0) / LOG_ROW_H).to_i64(), 3).cast_unsigned()
+    v.col("insp", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: gap, style: panel }) { mut v =>
+        v.row("ihead", ui.Box { w: .Fixed(w), h: .Fixed(CHROME_H), gap: 14.0, align: .Center, style: head }) { mut v =>
+            v.row("iback", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: button }) { mut v =>
+                v.text("ibackt", "↺  the page", text)
+            }
+            v.col("ititle", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                v.row("ititle1r", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                    v.text("ititle1", "LINK INSPECTOR", title)
+                    if s.offline != "" { v.text("ioffline", "●  ${s.offline}", ink(mut v, C_BAD, 12.0, ui.FACE_MEDIUM)) }
+                }
+                v.text("ititle2", "this machine  ⇄  ${if s.route != "" { s.route.clone() } else { "the server" }}   ·   one encrypted link, pixels in, input out   ·   the server does all the networking", sub)
+            }
+            v.col("iclock", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                v.text("iclock1", "${if i.engine != "" { i.engine.clone() } else { "engine ?" }}", text)
+                v.text("iclock2", "open ${i.stamp(i.now_ns)}   ·   Cmd+Shift+I or Esc flips back", sub)
+            }
+        }
+        v.col("ibody", ui.Box { w: .Fixed(w), h: .Fill, gap: gap, style: body }) { mut v =>
+        v.row("itiles", ui.Box { w: .Fixed(inner), gap: gap }) { mut v =>
+            stat_tile(mut v, "tout", tw, tile, label, small, "▲ OUT  to the server", human_rate(i.rate_out), C_OUT, "${human_bytes(i.wire_out)}  ·  ${i.msgs_out} msgs")
+            stat_tile(mut v, "tin", tw, tile, label, small, "▼ IN  from the server", human_rate(i.rate_in), C_IN, "${human_bytes(i.wire_in)}  ·  ${i.msgs_in} msgs")
+            stat_tile(mut v, "tfr", tw, tile, label, small, "FRAMES", "${i.fps} fps", C_FRAME, "${i.frames} total  ·  avg ${human_bytes(if i.frames > 0 { i.frame_bytes / i.frames } else { 0 })}")
+            stat_tile(mut v, "trtt", tw, tile, label, small, "ROUND TRIP", if i.rtt_ns > 0 { "${ms(i.rtt_ns)} ms" } else { "…" }, rtt_color(i.rtt_ns), "frame: decode ${i.decode_ms} · up ${i.upload_ms} · draw ${i.draw_ms}")
+            stat_tile(mut v, "tenc", tw, tile, label, small, "SERVER ENCODER", "JPEG q${i.quality}", C_WARN, "${human_rate(i.server_kbit.to_u64() * 1000)}  ·  ${i.server_fps} fps sent")
+            stat_tile(mut v, "tnet", tw, tile, label, small, "SERVER ⇄ INTERNET", "${i.net_requests} requests", C_NET, "${human_bytes(i.net_bytes)} in  ·  ${i.net_blocked} blocked")
+        }
+        v.row("ispark", ui.Box { w: .Fixed(inner), gap: gap }) { mut v =>
+            let sw: f32 = (inner - 2.0 * gap) / 3.0
+            spark_tile(mut v, "sin", sw, tile, label, "▼ IN, last minute", i.hist_in, C_IN, true)
+            spark_tile(mut v, "sout", sw, tile, label, "▲ OUT, last minute", i.hist_out, C_OUT, true)
+            spark_tile(mut v, "srtt", sw, tile, label, "ROUND TRIP, last minute", i.hist_rtt, C_PING, false)
+        }
+        v.row("ilogs", ui.Box { w: .Fixed(inner), h: .Fill, gap: gap }) { mut v =>
+            v.col("llink", ui.Box { w: .Fixed(lw), h: .Fill, gap: 1.0, style: tile }) { mut v =>
+                v.text("llt", "THIS MACHINE  ⇄  SERVER", ink(mut v, C_IN, 11.0, ui.FACE_SEMIBOLD))
+                v.text("lls", "every message on the encrypted link, newest first (repeats folded)", sub)
+                v.row("llg", ui.Box { w: .Fill, h: .Fixed(4.0) }) { mut v => }
+                log_rows(mut v, "l", i, i.link, rows, lw - 20.0)
+            }
+            v.col("lnet", ui.Box { w: .Fixed(lw), h: .Fill, gap: 1.0, style: tile }) { mut v =>
+                v.text("lnt", "SERVER  ⇄  INTERNET", ink(mut v, C_NET, 11.0, ui.FACE_SEMIBOLD))
+                v.text("lns", "what the server fetched for you; this machine never saw these", sub)
+                v.row("lng", ui.Box { w: .Fill, h: .Fixed(4.0) }) { mut v => }
+                if i.net.is_empty() {
+                    v.text("lnw", if i.net_feed { "nothing fetched yet" } else { "waiting for the server's requests: load a page (an older server, or an engine that does not report them, sends none)" }, small)
+                } else {
+                    log_rows(mut v, "n", i, i.net, rows, lw - 20.0)
+                }
+            }
+        }
+        v.text("ifoot", "Nothing here is saved or logged. Typed text shows as a byte count; the server's URLs arrive without query strings, and only while this side is showing.", sub)
+        }
+    }
+}
+
+fn stat_tile(mut v: ui.View<Msg>, key: str, w: f32, tile: ui.StyleId, label: ui.StyleId, small: ui.StyleId, name: str, value: str, rgb: u32, detail: str) {
+    let big: ui.StyleId = ink(mut v, rgb, 19.0, ui.FACE_TABULAR_MONO)
+    v.col(key, ui.Box { w: .Fixed(w), gap: 3.0, style: tile }) { mut v =>
+        v.text("${key}n", name, label)
+        v.text("${key}v", value, big)
+        v.text("${key}d", cut_text(detail, (w / 6.8).to_u64()), small)
+    }
+}
+
+fn spark_value(x: f32, rate: bool) -> str {
+    if rate { human_rate((x.to_f64() * 1000.0).to_u64()) } else { "${tenths(x.to_f64())} ms" }
+}
+
+/// A sparkline of the last minute: kbit/s when `rate`, else ms.
+fn spark_tile(mut v: ui.View<Msg>, key: str, w: f32, tile: ui.StyleId, label: ui.StyleId, name: str, vals: Vec<f32>, rgb: u32, rate: bool) {
+    let last: f32 = if vals.is_empty() { 0.0 } else { vals[vals.len() - 1] }
+    let peak: f32 = 1.0
+    for x in vals { peak = std.num.max(peak, x) }
+    let cw: f32 = w - 20.0
+    let ch: f32 = 38.0
+    let pts: Vec<f32> = vals.clone()
+    let now_ink: ui.StyleId = ink(mut v, rgb, 11.0, ui.FACE_TABULAR_MONO)
+    v.col(key, ui.Box { w: .Fixed(w), gap: 4.0, style: tile }) { mut v =>
+        v.row("${key}h", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            v.row("${key}hl", ui.Box { w: .Fill }) { mut v => v.text("${key}n", name, label) }
+            v.text("${key}v", "now ${spark_value(last, rate)}  ·  peak ${spark_value(peak, rate)}", now_ink)
+        }
+        v.canvas("${key}c", ui.Size { w: cw, h: ch }) { mut c, _ =>
+            let line: ui.Color = ui.Color.from_rgb(rgb, 1.0)
+            let top: ui.Color = ui.Color.from_rgb(rgb, 0.28)
+            let bottom: ui.Color = ui.Color.from_rgb(rgb, 0.0)
+            c.line(ui.canvas.Pt.new(0.0, ch - 0.5), ui.canvas.Pt.new(cw, ch - 0.5), ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(0x30363d, 1.0) })
+            let n: u64 = pts.len()
+            if n >= 2 {
+                let step: f32 = cw / (HISTORY - 1).to_f64().to_f32()
+                for k in 1..n {
+                    let x0: f32 = cw - (n - k).to_f64().to_f32() * step
+                    let x1: f32 = x0 + step
+                    let y0: f32 = ch - 1.0 - (pts[k - 1] / peak) * (ch - 4.0)
+                    let y1: f32 = ch - 1.0 - (pts[k] / peak) * (ch - 4.0)
+                    let a: ui.canvas.Pt = ui.canvas.Pt.new(x0, y0)
+                    let b: ui.canvas.Pt = ui.canvas.Pt.new(x1, y1)
+                    c.tri(a, b, ui.canvas.Pt.new(x1, ch), top, top, bottom, 0)
+                    c.tri(a, ui.canvas.Pt.new(x1, ch), ui.canvas.Pt.new(x0, ch), top, bottom, bottom, 0)
+                    c.line(a, b, ui.canvas.StrokeStyle { width: 1.5, ink: line })
+                }
+            }
+        }
+    }
+}
+
+/// The newest `max` rows of a log, newest first, coloured by what they are.
+fn log_rows(mut v: ui.View<Msg>, key: str, i: Inspector, rows: Vec<Row>, max: u64, w: f32) {
+    let time: ui.StyleId = ink(mut v, 0x484f58, 11.0, ui.FACE_TABULAR_MONO)
+    let detail: ui.StyleId = ink(mut v, C_TEXT, 11.0, ui.FACE_TABULAR_MONO)
+    let dim: ui.StyleId = ink(mut v, C_DIM, 11.0, ui.FACE_TABULAR_MONO)
+    let chars: u64 = std.num.max(((w - 64.0 - 110.0 - 72.0) / 6.7).to_i64(), 8).cast_unsigned()
+    let n: u64 = rows.len()
+    let shown: u64 = std.num.min(n, max)
+    for j in 0..shown {
+        let r: Row = rows[n - 1 - j].clone()
+        let rgb: u32 = row_color(r)
+        let kind_ink: ui.StyleId = ink(mut v, rgb, 11.0, ui.FACE_TABULAR_MONO)
+        let arrow: str = match r.dir { Dir.Out => "▲", Dir.In => "▼", Dir.Net => "◆" }
+        let arrow_ink: ui.StyleId = ink(mut v, match r.dir { Dir.Out => C_OUT, Dir.In => C_IN, Dir.Net => C_NET }, 11.0, ui.FACE_TABULAR_MONO)
+        v.row("$key$j", ui.Box { w: .Fixed(w), h: .Fixed(LOG_ROW_H - 1.0), gap: 6.0, align: .Center }) { mut v =>
+            v.row("${key}t$j", ui.Box { w: .Fixed(58.0) }) { mut v => v.text("${key}tt$j", i.stamp(r.at_ns), time) }
+            v.text("${key}a$j", arrow, arrow_ink)
+            v.row("${key}k$j", ui.Box { w: .Fixed(104.0) }) { mut v =>
+                v.text("${key}kk$j", cut_text("${r.kind}${if r.count > 1 { " ×${r.count}" } else { "" }}", 16), kind_ink)
+            }
+            v.row("${key}d$j", ui.Box { w: .Fill }) { mut v => v.text("${key}dd$j", cut_text(r.detail, chars), detail) }
+            v.row("${key}b$j", ui.Box { w: .Fixed(66.0), justify: .End }) { mut v =>
+                v.text("${key}bb$j", if r.bytes > 0 { human_bytes(r.bytes) } else { "" }, dim)
+            }
+        }
+    }
+}

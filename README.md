@@ -254,6 +254,7 @@ Shortcuts use Cmd on macOS, Ctrl on Linux:
 | W | Close the tab |
 | 1–8 / 9 | Show that tab / the last tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Shift+I | Flip the window over to the link inspector and back (Escape also flips back) |
 
 - **Address bar:** the box under the tabs. A blank tab (including the one the window opens on)
   puts the cursor there, so you can type straight away; elsewhere click it or press Cmd+L. Type,
@@ -264,7 +265,16 @@ Shortcuts use Cmd on macOS, Ctrl on Linux:
 - **Suggestions:** while editing, matching bookmarks (★) and history appear below; Up/Down pick,
   Enter or a click opens. An empty address lists bookmarks and recent pages.
 - **Tabs and toolbar:** click a tab to show it, × closes it, + opens one. The button after the
-  star reloads (↻), or stops (✕) while loading; a loading tab shows ◌.
+  star reloads (↻), or stops (✕) while loading; a loading tab shows ◌. The ⇄ after it flips the
+  window over to the link inspector.
+- **Link inspector:** the back of the window. It turns over like a card and shows, live and
+  colour-coded, what crosses the encrypted link: every message each way with its size (repeats
+  folded), rates and totals in and out, frames, fps, JPEG quality, round trip, a minute of
+  history, and, from the server, each request its browser made to the internet (method, type,
+  status, bytes; blocked ones marked). Page input is paused while it shows. It stores nothing:
+  typed text appears as a byte count, the page's own address as its host, and the server sends its
+  requests (without query strings) only while the inspector is open. A server older than 0.1.5
+  sends no requests; the link side still works.
 - **Where the page runs:** the address starts with a `via mac-mini` chip naming the machine
   that loads and renders it; its dot is green while connected, amber while connecting and red
   when the connection is lost. The shown tab has the same teal accent.
@@ -311,8 +321,10 @@ How the protocol, the daemon loop, tabs and downloads work in detail:
 The server fetches every page, so sites and their trackers see the server's address, never the
 client's. The client machine's network sees only the encrypted connection to the server (TLS inside
 Tailscale or SSH): no DNS lookups, no connections to sites, no cookies. The client receives frames plus the current tab's URL
-and title, keeps them in memory only, and writes no history, cache or cookies. History, bookmarks
-and tabs live in the server's database. Neither side logs URLs or titles.
+and title (and, only while the link inspector is open, the addresses the server's browser
+requests, trackers included, without query strings), keeps them in memory only, and writes no history, cache or cookies. History, bookmarks
+and tabs live in the server's database. Neither side logs URLs or titles. The link inspector
+(Cmd+Shift+I) shows this split as it happens, and keeps what it shows in memory only.
 
 Limits:
 

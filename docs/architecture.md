@@ -12,8 +12,8 @@
 | `scripts/` | `build.sh` (both binaries into `bin/`, unit tests), `install.sh` (curl installer: the release archive, else a source build), `release.sh` (that archive), `install-daemon.sh` (a checkout's `bin/offsited` as the service, through `offsited serve`), `make-app.sh` (macOS app) |
 
 ```
-offsite (client)  --TLS over TCP: HELLO/PAIR/CHECK, MOUSE, KEY, REQ(NAV, TAB_*...), SEEN, VIEWPORT-->  offsited  --CDP/WebSocket-->  Chromium (headless)
-                    <--TOKEN, WELCOME, FRAME, DONE/FAILED, URL, TITLE, TABS, DOWNLOAD, FILE, BYE--     <--screencastFrame--
+offsite (client)  --TLS over TCP: HELLO/PAIR/CHECK, MOUSE, KEY, REQ(NAV, TAB_*...), SEEN, VIEWPORT, INSPECT-->  offsited  --CDP/WebSocket-->  Chromium (headless)
+                    <--TOKEN, WELCOME, FRAME, DONE/FAILED, URL, TITLE, TABS, DOWNLOAD, FILE, NET, BYE--     <--screencastFrame--
 ```
 
 ## Protocol
@@ -63,6 +63,18 @@ command it sent for it, or FAILED(id, why) when it refused it (blocked address, 
 tab) or the engine reported an error (for a navigation: `could not open the page: net::…`).
 Requests are never resent: the client forgets unanswered ones when the connection drops, and says
 so in the status line if one goes 10 s without an answer.
+
+### Link inspector
+
+INSPECT(on) (kind 20) turns the daemon's request feed on or off for the connected client. While
+on, the daemon enables CDP's Network domain in every tab (and in tabs attached later) and turns
+`requestWillBeSent`, `responseReceived`, `loadingFinished` and `loadingFailed`, plus requests its
+policy blocks in `Fetch.requestPaused`, into NET (kind 83) batches of {state (sent, done, failed,
+blocked), status, bytes, method, URL, resource type}, sent at most every 250 ms (`offsited/netfeed.blood`).
+URLs lose their query string and fragment, and a `data:` URL keeps only its type, before they are
+kept. A new client, or the client leaving, turns the feed off; nothing from it is logged. The
+client draws the inspector from these and from its own counts of every message it sends and
+receives (`offsite/inspect.blood`, `inspect_view.blood`); older daemons skip INSPECT as an unknown kind.
 
 An address typed right after opening a tab (Cmd+T, type, Enter) can reach the daemon before the
 new tab exists. It is held and loads in the new tab once that is shown, not in the tab that

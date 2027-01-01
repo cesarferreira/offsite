@@ -6,7 +6,8 @@ namespace offsite
 // Shortcuts (Cmd on macOS, Ctrl on Linux): L edit address, [ back, ] forward, R reload,
 // . stop loading, C copy the page selection to this machine's clipboard, V paste this machine's clipboard,
 // X copy then cut, D bookmark the page, T new tab, W close tab, 1-8 that tab, 9 the last tab, Ctrl+Tab and
-// Ctrl+Shift+Tab next and previous tab. Everything else goes to the page.
+// Ctrl+Shift+Tab next and previous tab, Shift+I (or the ⇄ button) flips the window over to the link
+// inspector and back. Everything else goes to the page.
 
 pub const TOOLBAR_H: f32 = 36.0
 /// Everything above the page: the tab strip and the address bar.
@@ -62,6 +63,11 @@ pub struct Viewer {
     /// Local scroll: how far (points) the page is predicted to have scrolled beyond the frame on
     /// screen, which is drawn moved by that much until frames catch up. Positive is down the page.
     pub lead: f32 = 0.0,
+    /// The page area's height in points (the window is this plus CHROME_H).
+    pub view_h: f32 = 800.0,
+    /// How far the window is turned over: 0 shows the page, 1 the inspector.
+    pub flip: f32 = 0.0,
+    pub insp: Inspector = Inspector {},
 }
 
 /// The remote session's accent: the route chip and the shown tab.
@@ -79,6 +85,8 @@ pub fn rtt_color(rtt_ns: u64) -> u32 {
 
 impl ui.App<Msg> for Viewer {
     fn draw(s: Viewer, mut v: ui.View<Msg>) {
+        if s.flip >= 1.0 { return draw_inspector(s, mut v) }
+        if s.flip > 0.0 { return draw_turning(s, mut v) }
         let bar: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1f2023, 1.0)), pad: ui.Insets.xy(12.0, 5.0) })
         // The address field: a box, lit up while typing, so it reads as the place to type.
         let field: ui.StyleId = v.style(ui.Style {
@@ -141,6 +149,7 @@ impl ui.App<Msg> for Viewer {
             v.row("bar", ui.Box { w: .Fill, h: .Fixed(TOOLBAR_H), gap: 12.0, align: .Center, style: bar }) { mut v =>
                 v.text("star", if s.bookmarked { "★" } else { "☆" }, if s.bookmarked { star_on } else { stat })
                 v.text("reload", if s.loading { "✕" } else { "↻" }, stat)
+                v.text("flip", "⇄", stat)
                 let (shown, hint) = address_label(s.editing, s.draft, s.url)
                 v.row("field", ui.Box { w: .Fixed(address_width(s.win_w)), gap: 8.0, align: .Center, style: field }) { mut v =>
                     if s.route != "" {
@@ -284,7 +293,46 @@ pub struct WinState {
     pub local_scroll: bool = true,
     /// The last present asked the display link to keep running.
     pub presented_active: bool = false,
+    /// The turn between page and inspector: where it started, where it goes, when it started,
+    /// and a fixed turn from OFFSITE_FLIP (-1 = none), for screenshots.
+    pub flip_from: f32 = 0.0,
+    pub flip_to: f32 = 0.0,
+    pub flip_at: u64 = 0,
+    pub flip_pin: f32 = -1.0,
 }
+
+/// Turns the window over, towards the inspector or back to the page, from wherever it is now.
+fn toggle_inspector(mut st: WinState) needs { std.sys.Clock } {
+    let to: f32 = if st.flip_to > 0.5 { 0.0 } else { 1.0 }
+    st.flip_from = st.app.flip
+    st.flip_to = to
+    st.flip_at = std.sys.Clock.now()
+    if to == 1.0 { stop_editing(mut st) }
+    st.outgoing.push(proto.ClientMsg.Inspect(to == 1.0))
+}
+
+/// Moves the turn on to `now`; true when it moved.
+fn advance_flip(mut st: WinState, now: u64) -> bool {
+    if st.flip_pin >= 0.0 {
+        st.app.flip = st.flip_pin
+        return false
+    }
+    if st.app.flip == st.flip_to { return false }
+    let t: f32 = (now - st.flip_at).to_f64().to_f32() / FLIP_NS.to_f64().to_f32()
+    st.app.flip = if t >= 1.0 { st.flip_to } else { st.flip_from + (st.flip_to - st.flip_from) * ease(t) }
+    true
+}
+
+/// Whether the inspector has the window (showing, or turning either way): page input is dropped.
+fn inspecting(st: WinState) -> bool { st.flip_to > 0.0 || st.app.flip > 0.0 }
+
+/// Cmd+Shift+I.
+fn is_inspect_key(e: ui.engine.HostEvent) -> bool {
+    e.kind == EV_KEY && (e.a == 105 || e.a == 73) && (e.mods & MOD_CMD) != 0 && (e.mods & MOD_SHIFT) != 0
+}
+
+/// The flip button's slot in the toolbar, right of reload.
+fn on_flip_button(x: f32) -> bool { x >= STAR_W + RELOAD_W && x < STAR_W + RELOAD_W + FLIP_W }
 
 /// An action waiting for the daemon's answer: what it was (for the status line) and when it went.
 pub struct Pending {
@@ -381,6 +429,17 @@ fn run_window_with(cfg: WindowConfig, first_token: str) -> u8
         trace: std.sys.Env.var("OFFSITE_TRACE_EVENTS") is .Some(_),
     }
     st.app.route = st.host.clone()
+    st.app.view_h = height
+    st.app.insp.started_ns = std.sys.Clock.now()
+    // For --screenshot only: OFFSITE_FLIP=0..1 holds the window that far turned.
+    if cfg.screenshot != "" && std.sys.Env.var("OFFSITE_FLIP") is .Some(f) {
+        let p: f64 = std.num.parse_f64(f.trim()) catch { _ => -1.0 }
+        if p >= 0.0 && p <= 1.0 {
+            st.flip_pin = p.to_f32()
+            st.app.flip = st.flip_pin
+            st.flip_to = if st.flip_pin > 0.0 { 1.0 } else { 0.0 }
+        }
+    }
     st.local_scroll = cfg.local_scroll
     // Retina displays get frames at their full pixel density.
     st.scale = if cfg.screenshot != "" { 1 } else {
@@ -439,13 +498,17 @@ fn idle(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, until: u64) -
     loop {
         if !sh.is_open() { return .Closed }
         if std.sys.Clock.now() >= until { return .Waited }
-        let n: u64 = sh.poll(16, mut st.ev.items.slice_mut(0, 64))
+        let n: u64 = sh.poll(if st.app.flip != st.flip_to { 1 } else { 16 }, mut st.ev.items.slice_mut(0, 64))
         for i in 0..n {
             let e: ui.engine.HostEvent = st.ev[i]
             if e.kind == ui.engine.EV_QUIT { return .Closed }
             if e.kind == EV_RESIZE { note_resize(mut st, e) }
             if e.kind == EV_KEY && e.a == 114 && (e.mods & MOD_CMD) != 0 { return .Retry }
+            // The inspector turns offline too (the next connection asks for its feed again).
+            if is_inspect_key(e) || (e.kind == EV_KEY && e.a == 27 && st.flip_to > 0.0) { toggle_inspector(mut st) }
+            if e.kind == EV_DOWN && st.flip_to > 0.0 && e.b.to_f32() / 16.0 < CHROME_H && e.a.to_f32() / 16.0 < strip_inset() + BACK_W { toggle_inspector(mut st) }
         }
+        if advance_flip(mut st, std.sys.Clock.now()) { w.invalidate() }
         let kind: ui.engine.FrameKind = w.step_host(st.app, mut sh)
         present_if_needed(mut st, mut sh, mut w, kind)
     }
@@ -468,7 +531,7 @@ fn close_wake(move wake: Option<ui.FdWake>) needs { ui.WindowHost } {
 /// How long the next `poll` may wait, in ms: the socket and input wake it sooner, so this only
 /// bounds the timers (resize settle, the once-a-second status, pings, the scene's own).
 fn poll_wait_ms(st: WinState, w: ui.Scene<Msg>, can_wake: bool, now: u64) -> u64 {
-    if !can_wake || w.wants_frame() { return 1 }
+    if !can_wake || w.wants_frame() || (st.app.flip != st.flip_to && st.flip_pin < 0.0) { return 1 }
     let until: u64 = std.num.min(now + IDLE_POLL_NS, st.window_start + 1_000_000_000)
     if st.resize_at > 0 { until = std.num.min(until, st.resize_at + RESIZE_SETTLE_NS) }
     if w.next_deadline_ns() is .Some(d) { until = std.num.min(until, d) }
@@ -543,6 +606,11 @@ fn serve(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowC
         st.resize_h = st.view_h
     }
     st.resize_at = 1
+    // A new link counts its bytes from zero.
+    st.app.insp.seen_in = 0
+    st.app.insp.seen_out = 0
+    // The daemon forgets the inspector with the connection: ask again.
+    if st.flip_to > 0.0 { l.queue(proto.ClientMsg.Inspect(true)) }
     loop {
         let r: u8 = try { tick(mut st, mut sh, mut w, mut l, cfg, wake)? } catch {
             LinkError { why, .. } => return Outcome.Lost(why),
@@ -583,6 +651,23 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
             note_resize(mut st, e)
             continue
         }
+        if is_inspect_key(e) {
+            toggle_inspector(mut st)
+            dirty = true
+            continue
+        }
+        if inspecting(st) {
+            // The page is not on screen: only the way back counts. Releases still reach the page,
+            // so nothing held down when the window turned stays held.
+            let back_click: bool = e.kind == EV_DOWN && e.b.to_f32() / 16.0 < CHROME_H && e.a.to_f32() / 16.0 < strip_inset() + BACK_W
+            if st.flip_to > 0.0 && (back_click || (e.kind == EV_KEY && e.a == 27)) {
+                toggle_inspector(mut st)
+                dirty = true
+            } else if e.kind == EV_UP || e.kind == EV_KEY_UP {
+                st.mapper.event(e.kind, e.mods, e.a, e.b, e.t_ns, mut st.outgoing)
+            }
+            continue
+        }
         if e.kind == EV_DOWN {
             let x: f32 = e.a.to_f32() / 16.0
             let y: f32 = e.b.to_f32() / 16.0
@@ -605,6 +690,8 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
                     st.bookmark_asked = true
                 } else if x < STAR_W + RELOAD_W && !st.app.editing {
                     st.outgoing.push(proto.ClientMsg.Nav { kind: if st.app.loading { .Stop } else { .Reload }, url: "" })
+                } else if on_flip_button(x) && !st.app.editing {
+                    toggle_inspector(mut st)
                 } else if !st.app.editing {
                     // A click on the address bar edits it, as Cmd+L does.
                     start_editing(mut st)
@@ -715,6 +802,7 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
         st.view_w = st.resize_w
         st.view_h = st.resize_h
         st.app.win_w = st.resize_w.to_f32()
+        st.app.view_h = st.resize_h.to_f32()
         w.input(mut st.app, ui.Input.Resize { width: st.resize_w.to_f32(), height: st.resize_h.to_f32() + CHROME_H })
         st.resize_at = 0
         dirty = true
@@ -735,9 +823,12 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
             let id: u32 = st.next_req
             st.next_req = if st.next_req == std.u32.MAX { 1 } else { st.next_req + 1 }
             st.pending.push(Pending { id, label: request_label(m), at: now0 })
-            l.queue(proto.ClientMsg.Req { id, msg: Box.new(move m) })
+            let req: proto.ClientMsg = proto.ClientMsg.Req { id, msg: Box.new(move m) }
+            let n: u64 = l.queue(req)
+            st.app.insp.sent(req, n, now0)
         } else {
-            l.queue(m)
+            let n: u64 = l.queue(m)
+            st.app.insp.sent(m, n, now0)
         }
     }
     l.flush()?
@@ -747,6 +838,8 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
     let latest_h: proto.FrameHeader = proto.FrameHeader { t_ns: 0, input_ns: 0, width: 0, height: 0 }
     loop {
         let .Some(m) = l.next(0)? else { break }
+        st.app.insp.received(m, l.last_size, std.sys.Clock.now())
+        if inspecting(st) { dirty = true }
         match m {
             proto.ServerMsg.Frame(h, jpeg) => {
                 // Another tab or size: what was predicted for the old one does not apply.
@@ -759,6 +852,7 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
                 st.bye = "offsited closed this window's connection: $why"
                 return 2
             },
+            proto.ServerMsg.Net(items) => st.app.insp.network(items, std.sys.Clock.now()),
             other => if on_server(mut st, mut sh, move other) { dirty = true },
         }
     }
@@ -773,6 +867,8 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
         }
     }
     let now: u64 = std.sys.Clock.now()
+    st.app.insp.wire(l.bytes_in, l.bytes_out)
+    if advance_flip(mut st, now) { dirty = true }
     let _ = st.scroll.tick(if st.rtt > 0 { st.rtt } else { 100_000_000 }, now)
     if st.app.lead != st.scroll.lead {
         if st.trace { std.sys.Stdio.eprintln("offsite: local scroll lead ${st.scroll.lead.to_i64()} (frame at ${st.scroll.frame_y}${if st.scroll.off { ", off for this page" } else { "" }})") }
@@ -791,6 +887,13 @@ fn tick(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut l: Link, 
         st.pending = keep
         if !late.is_empty() { set_notice(mut st, "offsited has not answered: ${std.text.join(late, ", ")}", 6_000_000_000) }
         st.app.status = if now < st.notice_until { st.notice.clone() } else { status_line(st, timing) }
+        st.app.insp.fps = st.window_frames
+        st.app.insp.decode_ms = ms(st.t_decode / per)
+        st.app.insp.upload_ms = ms(st.t_upload / per)
+        st.app.insp.draw_ms = ms(st.t_draw / per)
+        st.app.insp.engine = st.engine.clone()
+        st.app.insp.now_ns = now
+        st.app.insp.sample(st.rtt)
         if st.trace { std.sys.Stdio.eprintln("offsite: $timing  redraws ${st.window_draws}  wants ${st.window_wants}") }
         st.window_draws = 0
         st.window_wants = 0

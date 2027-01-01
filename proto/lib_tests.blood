@@ -38,6 +38,8 @@ test "round-trips every client message through a byte-at-a-time stream" {
         ClientMsg.Seen { tab: 3, rev: 12 },
         ClientMsg.Pair { version: VERSION, code: "042917" },
         ClientMsg.Check { version: VERSION, token: "t0k3n" },
+        ClientMsg.Inspect(true),
+        ClientMsg.Inspect(false),
     ]
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for m in sent { encode_client(m, mut out) }
@@ -74,6 +76,13 @@ test "round-trips server messages, including a frame" {
         ServerMsg.File { id: 4, offset: 0, total: 0, data: [] },
         ServerMsg.Bookmarked { url: "https://a/", on: true },
         ServerMsg.Suggestions { query: "a", items: [Suggestion { url: "https://a/", title: "A", bookmark: true }, Suggestion { url: "https://ab/", title: "", bookmark: false }] },
+        ServerMsg.Net([
+            NetEvent { state: .Sent, method: "GET", url: "https://a/x.js", rtype: "Script" },
+            NetEvent { state: .Done, method: "GET", url: "https://a/x.js", rtype: "Script", status: 200, bytes: 5000000000 },
+            NetEvent { state: .Failed, method: "POST", url: "https://b/", rtype: "" },
+            NetEvent { state: .Blocked, method: "GET", url: "http://10.0.0.1/", rtype: "Image" },
+        ]),
+        ServerMsg.Net([]),
     ]
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for m in sent { encode_server(m, mut out) }
@@ -172,4 +181,10 @@ test "actions are requests; releases are never stale" {
     assert !is_release(ClientMsg.Mouse { action: .Down, x: 0, y: 0, button: .Left, clicks: 1, mods: 0 })
     assert is_release(ClientMsg.Key { down: false, key: "a", code: "KeyA", vk: 65, text: "", mods: 0 })
     assert !is_release(ClientMsg.Text("a"))
+}
+
+test "bare URLs keep no query string or fragment" {
+    assert bare_url("https://a.example/p?q=secret#f", 200) == "https://a.example/p"
+    assert bare_url("https://a.example/p#f?x", 200) == "https://a.example/p"
+    assert bare_url("https://a.example/very/long/path", 20).len() <= 22
 }

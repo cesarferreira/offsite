@@ -36,6 +36,8 @@ pub const REQ: u8 = 16
 pub const SEEN: u8 = 17
 pub const PAIR: u8 = 18
 pub const CHECK: u8 = 19
+/// The client's inspector opened or closed: send (or stop sending) the server's own requests.
+pub const INSPECT: u8 = 20
 
 // Daemon -> client.
 pub const WELCOME: u8 = 64
@@ -57,6 +59,8 @@ pub const ENGINE: u8 = 79
 pub const DONE: u8 = 80
 pub const FAILED: u8 = 81
 pub const TOKEN: u8 = 82
+/// A batch of the requests the server's browser made, for the client's inspector.
+pub const NET: u8 = 83
 
 // Messages above this are refused, so a corrupt length cannot make a peer allocate gigabytes.
 pub const MAX_MESSAGE: u64 = 32 * 1024 * 1024
@@ -133,6 +137,9 @@ pub enum ClientMsg {
     /// Answered with BYE("ok: ...") describing the daemon, or REJECT, and the connection closes.
     /// Unlike HELLO it never takes over from the client already connected.
     Check { version: u16, token: str },
+    /// The inspector opened (true) or closed: while open, the daemon sends NET batches. An older
+    /// daemon ignores it, and the inspector says no feed came.
+    Inspect(bool),
     Unknown(u8),
 }
 
@@ -214,7 +221,42 @@ pub enum ServerMsg {
     /// The daemon's token, for the client to keep. Sent before WELCOME to a device let in by
     /// pairing or by its Tailscale identity, never otherwise.
     Token(str),
+    /// Requests the server's browser made since the last batch, sent only while the client asked
+    /// with INSPECT. URLs carry no query string or fragment.
+    Net(Vec<NetEvent>),
     Unknown(u8),
+}
+
+/// Where a request the server's browser made has got to.
+@derive(Copy, Eq, Show)
+pub enum NetState { Sent, Done, Failed, Blocked }
+
+/// One step of one request the server's browser made.
+@derive(Eq, Show)
+pub struct NetEvent {
+    pub state: NetState,
+    pub method: str,
+    /// Scheme, host and path only.
+    pub url: str,
+    /// What the engine calls it: Document, Script, Image, XHR, ...
+    pub rtype: str,
+    pub status: u16 = 0,
+    /// Bytes received for it on the wire (Done only).
+    pub bytes: u64 = 0,
+}
+
+/// `url` without its query string or fragment, at most `max` bytes.
+pub fn bare_url(url: str, max: u64) -> str {
+    let end: u64 = url.find("?") ?? url.len()
+    let h: u64 = url.find("#") ?? url.len()
+    if h < end { end = h }
+    let out: str = url[0..end].clone()
+    if out.len() > max { out = out[0..out.floor_char_boundary(max)].clone() }
+    out
+}
+
+fn net_state_code(s: NetState) -> u8 {
+    match s { NetState.Sent => 0, NetState.Done => 1, NetState.Failed => 2, NetState.Blocked => 3 }
 }
 
 /// `t_ns`: daemon clock when the frame arrived. `input_ns`: time from the daemon dispatching the
@@ -375,6 +417,11 @@ pub fn encode_client(m: ClientMsg, mut out: std.bytes.Bytes) {
             put_str(mut out, code)
             finish(mut out, at)
         },
+        ClientMsg.Inspect(on) => {
+            let at: u64 = begin(mut out, INSPECT)
+            out.push_byte(if on { 1 } else { 0 })
+            finish(mut out, at)
+        },
         ClientMsg.Check { version, token } => {
             let at: u64 = begin(mut out, CHECK)
             out.push_u16_le(version)
@@ -475,6 +522,19 @@ pub fn encode_server(m: ServerMsg, mut out: std.bytes.Bytes) {
             finish(mut out, at)
         },
         ServerMsg.Token(t) => text_msg(mut out, TOKEN, t),
+        ServerMsg.Net(items) => {
+            let at: u64 = begin(mut out, NET)
+            out.push_u32_le(items.len().to_u32())
+            for e in items {
+                out.push_byte(net_state_code(e.state))
+                out.push_u16_le(e.status)
+                out.push_u64_le(e.bytes)
+                put_str(mut out, e.method)
+                put_str(mut out, e.url)
+                put_str(mut out, e.rtype)
+            }
+            finish(mut out, at)
+        },
         ServerMsg.Done(id) => {
             let at: u64 = begin(mut out, DONE)
             out.push_u32_le(id)
@@ -622,6 +682,7 @@ pub fn decode_client(m: Message) -> ClientMsg fails { Malformed } {
         SEEN => ClientMsg.Seen { tab: r.u32()?, rev: r.u32()? },
         PAIR => ClientMsg.Pair { version: r.u16()?, code: r.str()? },
         CHECK => ClientMsg.Check { version: r.u16()?, token: r.str()? },
+        INSPECT => ClientMsg.Inspect(r.u8()? != 0),
         k => ClientMsg.Unknown(k),
     }
 }
@@ -694,6 +755,20 @@ pub fn decode_server(m: Message) -> ServerMsg fails { Malformed } {
                 STATS => ServerMsg.Stats { quality: r.u8()?, kbit_s: r.u32()?, fps: r.u16()? },
                 DONE => ServerMsg.Done(r.u32()?),
                 TOKEN => ServerMsg.Token(r.str()?),
+                NET => {
+                    let n: u32 = r.u32()?
+                    if n > 4096 { fail Malformed { at: 0 } }
+                    let items: Vec<NetEvent> = []
+                    for _ in 0..n.to_u64() {
+                        let state: NetState = match r.u8()? { 0 => .Sent, 1 => .Done, 2 => .Failed, 3 => .Blocked, _ => fail Malformed { at: 4 } }
+                        let status: u16 = r.u16()?
+                        let bytes: u64 = r.u64()?
+                        let method: str = r.str()?
+                        let url: str = r.str()?
+                        items.push(NetEvent { state, method, url, rtype: r.str()?, status, bytes })
+                    }
+                    ServerMsg.Net(items)
+                },
                 FAILED => {
                     let id: u32 = r.u32()?
                     ServerMsg.Failed { id, why: r.str()? }

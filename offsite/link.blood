@@ -9,7 +9,11 @@ pub struct Link {
     priv buf: std.bytes.Bytes,
     priv plain: std.bytes.Bytes,
     priv out: std.bytes.Bytes,
+    /// Bytes read from and written to the socket (TLS records included).
     pub bytes_in: u64,
+    pub bytes_out: u64 = 0,
+    /// The framed size of the last message `next` returned (before TLS).
+    pub last_size: u64 = 0,
 }
 
 pub struct LinkError {
@@ -158,6 +162,7 @@ fn Link.push_out(mut l: Link) needs { std.sys.Net } fails { std.sys.IoError } {
     let n: u64 = l.sec.pending()
     std.sys.Net.send(l.fd, l.sec.out.view_of()[l.sec.out_at..l.sec.out.len()])?
     l.sec.sent(n)
+    l.bytes_out += n
 }
 
 pub fn Link.send(mut l: Link, m: proto.ClientMsg) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -165,9 +170,11 @@ pub fn Link.send(mut l: Link, m: proto.ClientMsg) needs { std.sys.Net } fails { 
     l.flush()?
 }
 
-/// Adds `m` to what the next `flush` sends.
-pub fn Link.queue(mut l: Link, m: proto.ClientMsg) {
+/// Adds `m` to what the next `flush` sends, and says how many bytes it framed to (before TLS).
+pub fn Link.queue(mut l: Link, m: proto.ClientMsg) -> u64 {
+    let before: u64 = l.out.len()
     proto.encode_client(m, mut l.out)
+    l.out.len() - before
 }
 
 /// Sends everything queued as one TLS record and one write, rather than a packet per message.
@@ -221,6 +228,7 @@ pub fn Link.next(mut l: Link, deadline: u64) -> Option<proto.ServerMsg>
     fails { std.sys.IoError, proto.TooLarge, LinkError } {
     loop {
         if l.dec.next()? is .Some(m) {
+            l.last_size = m.payload.len() + 5
             let msg: proto.ServerMsg = proto.decode_server(m) catch {
                 std.Malformed { .. } => fail LinkError { why: "offsited sent a malformed message" },
             }

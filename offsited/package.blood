@@ -1,6 +1,6 @@
 Package {
     name: "offsited"
-    version: "0.1.4"
+    version: "0.1.5"
     entry: "offsited.main"
     // getpeername (std.os.peer_addr), to ask Tailscale whose device a connection comes from.
     ffi: Ffi {}

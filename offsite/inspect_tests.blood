@@ -1,0 +1,80 @@
+namespace offsite
+
+test "the inspector never shows what was typed" {
+    let (_, d1) = describe_client(proto.ClientMsg.Text("hunter2"))
+    assert !d1.contains("hunter2")
+    let (_, d2) = describe_client(proto.ClientMsg.Key { down: true, key: "q", code: "KeyQ", vk: 81, text: "q", mods: 0 })
+    assert !d2.contains("q,") && !d2.contains("KeyQ") && !d2.contains("81")
+    let (_, d3) = describe_client(proto.ClientMsg.Suggest("secret plans"))
+    assert !d3.contains("secret")
+    let (_, d4) = describe_client(proto.ClientMsg.Nav { kind: .Search, url: "secret plans" })
+    assert !d4.contains("secret")
+    let (_, d5) = describe_client(proto.ClientMsg.Req { id: 1, msg: Box.new(proto.ClientMsg.Nav { kind: .Go, url: "https://a.example/private?q=1" }) })
+    assert !d5.contains("private")
+    let (_, d6) = describe_client(proto.ClientMsg.Hello { version: 5, token: "s3cret-token" })
+    assert !d6.contains("s3cret")
+}
+
+test "the inspector shows where a page is, not what" {
+    let (_, d) = describe_server(proto.ServerMsg.Url("https://mail.example.com/inbox/123?q=x"))
+    assert d == "https://mail.example.com"
+    let (_, t) = describe_server(proto.ServerMsg.Title("My bank statement"))
+    assert !t.contains("bank")
+    let (_, c) = describe_server(proto.ServerMsg.Clipboard("copied secret"))
+    assert !c.contains("secret")
+}
+
+test "repeats fold into one line, and the log stays bounded" {
+    let rows: Vec<Row> = []
+    for k in 0u64..3 { push_row(mut rows, Row { at_ns: k, dir: .In, kind: "FRAME", detail: "f$k", bytes: 10 }) }
+    assert rows.len() == 1
+    assert rows[0].count == 3
+    assert rows[0].bytes == 30
+    assert rows[0].detail == "f2"
+    push_row(mut rows, Row { at_ns: 4, dir: .Out, kind: "FRAME", detail: "", bytes: 1 })
+    assert rows.len() == 2
+    for k in 0u64..100 { push_row(mut rows, Row { at_ns: k, dir: if k % 2 == 0 { Dir.In } else { Dir.Out }, kind: "PING", detail: "", bytes: 1 }) }
+    assert rows.len() == LOG_ROWS
+}
+
+test "link byte totals that restart with a new connection add up" {
+    let i: Inspector = Inspector {}
+    i.wire(1000, 100)
+    i.sample(0)
+    assert i.rate_in == 8000
+    i.wire(1500, 150)
+    // Reconnected: the link counts from zero again.
+    i.wire(200, 20)
+    assert i.wire_in == 1700
+    assert i.wire_out == 170
+    i.sample(5_000_000)
+    assert i.rate_in == 700 * 8
+    assert i.hist_rtt[1] == 5.0
+}
+
+test "the card turns: full width at the ends, edge-on halfway, back face past halfway" {
+    let (w0, s0, b0) = flip_face(0.0)
+    assert w0 == 1.0 && s0 == 0.0 && !b0
+    let (wh, _, _) = flip_face(0.5)
+    assert wh < 0.05
+    let (w1, _, b1) = flip_face(1.0)
+    assert w1 > 0.99 && b1
+    assert ease(0.0) == 0.0 && ease(1.0) == 1.0 && ease(0.5) == 0.5
+}
+
+test "server requests are coloured by outcome" {
+    let i: Inspector = Inspector {}
+    i.network([
+        proto.NetEvent { state: .Done, method: "GET", url: "https://a/", rtype: "Document", status: 200, bytes: 10 },
+        proto.NetEvent { state: .Done, method: "GET", url: "https://a/x", rtype: "Image", status: 404 },
+        proto.NetEvent { state: .Blocked, method: "GET", url: "http://10.0.0.1/", rtype: "Image" },
+        proto.NetEvent { state: .Sent, method: "GET", url: "https://a/y", rtype: "Script" },
+    ], 1)
+    assert i.net.len() == 4
+    assert row_color(i.net[0]) == C_NET
+    assert row_color(i.net[1]) == C_BAD
+    assert row_color(i.net[2]) == C_WARN
+    assert i.net_blocked == 1
+    assert i.net_requests == 1
+    assert i.net_bytes == 10
+}

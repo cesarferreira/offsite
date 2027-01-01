@@ -388,6 +388,8 @@ pub struct Session {
     pub owner: str = "",
     /// The `Page.navigate` the client asked for last, answered with an error text when it failed.
     pub nav_id: u64 = 0,
+    /// The page's requests, gathered for the client's inspector while it is open.
+    pub net: NetFeed = NetFeed {},
     /// The viewport revision: bumped whenever the page is resized. Frames carry the revision they
     /// were rendered at, and the client's SEEN says which one its input was aimed at.
     pub rev: u32 = 1,
@@ -786,6 +788,10 @@ fn step(
             c.why = "no handshake within 5s"
         }
     }
+    if active(clients) is .Some(i) && s.net.take(now) is .Some(batch) {
+        proto.encode_server(proto.ServerMsg.Net(batch), mut clients[i].out)
+        flush(mut clients[i], mut cdp, mut adapt)?
+    }
     if active(clients) is .Some(i) {
         // A queue that stays full all second never drains; charge its busy time so far.
         if clients[i].busy_since > 0 {
@@ -880,6 +886,8 @@ fn step(
             tell(mut clients, proto.ServerMsg.Bookmarked { url, on })
         }
     }
+    // The inspector belonged to the client that left.
+    if active(clients) is .None && s.net.on { set_inspect(mut cdp, mut s, false)? }
     if had_active && active(clients) is .None && s.streaming {
         if s.caps.frames == .Screencast { let _ = cdp.send("Page.stopScreencast", "{}", true)? }
         s.streaming = false
@@ -923,6 +931,8 @@ fn promote(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clie
         }
     }
     log("client ${clients[i].id} authenticated")
+    // A new client asks for the inspector's feed itself if it wants it.
+    if s.net.on { set_inspect(mut cdp, mut s, false)? }
     s.last_client_ns = std.sys.Clock.now()
     // Answers owed to the replaced client mean nothing to this one.
     s.reqs.clear()
@@ -1421,6 +1431,10 @@ fn on_client(mut c: Client, mut cdp: Cdp, mut s: Session, msg: proto.ClientMsg, 
             }
             return .Quiet
         },
+        proto.ClientMsg.Inspect(on) => {
+            if on != s.net.on { set_inspect(mut cdp, mut s, on)? }
+            return .Quiet
+        },
         _ => return .Quiet,
     }
     if cdp.session == "" { return .Quiet }
@@ -1638,6 +1652,17 @@ fn open_tab(mut cdp: Cdp, mut s: Session, url: str, select: bool)
     s.creates.push(Create { cmd, select })
 }
 
+/// Opens or closes the inspector's feed: the Network domain is on in every tab only while it is open.
+fn set_inspect(mut cdp: Cdp, mut s: Session, on: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    s.net.set(on)
+    let method: str = if on { "Network.enable" } else { "Network.disable" }
+    for t in s.tabs {
+        if t.session != "" { let _ = cdp.send_to(method, "{}", t.session)? }
+    }
+}
+
 /// Queues a message for the active client, if there is one.
 fn tell(mut clients: Vec<Client>, msg: proto.ServerMsg) {
     if active(clients) is .Some(i) { proto.encode_server(msg, mut clients[i].out) }
@@ -1843,6 +1868,7 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             let session: str = cur.field("result")?.field("sessionId")?.as_str()?
             s.tabs[t].session = session.clone()
             let _ = cdp.send_to("Page.enable", "{}", session)?
+            if s.net.on { let _ = cdp.send_to("Network.enable", "{}", session)? }
             let _ = cdp.send_to("Emulation.setDeviceMetricsOverride", metrics_params(s.width, s.height, s.device_scale), session)?
             if !s.restores.is_empty() { restore_scroll(mut cdp, mut s, t, false)? }
             log("opened tab ${s.tabs[t].id}")
@@ -1993,6 +2019,7 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
                     p.push_str(",\"errorReason\":\"BlockedByClient\"}")
                     let _ = cdp.send_to("Fetch.failRequest", p.to_str()?, from)?
                     let kind: str = params.opt_str("resourceType")? ?? ""
+                    s.net.blocked(params.opt_str("networkId")? ?? "", params.field("request")?.opt_str("method")? ?? "GET", url, kind)
                     log("blocked a request${if kind == "" { "" } else { " (${lower_ascii(kind)})" }}: $why")
                     if kind == "Document" && target is .Some(i) {
                         proto.encode_server(proto.ServerMsg.Error("blocked: $why"), mut clients[i].out)
@@ -2000,6 +2027,20 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
                     }
                 },
             }
+        },
+        "Network.requestWillBeSent" => {
+            let req: std.json.Cursor = params.field("request")?
+            s.net.started(params.opt_str("requestId")? ?? "", req.opt_str("method")? ?? "GET", req.opt_str("url")? ?? "", params.opt_str("type")? ?? "")
+        },
+        "Network.responseReceived" => {
+            s.net.responded(params.opt_str("requestId")? ?? "", (params.field("response")?.opt_f64("status")? ?? 0.0).to_u64())
+        },
+        "Network.loadingFinished" => {
+            // A number CDP may write with a fraction.
+            s.net.ended(params.opt_str("requestId")? ?? "", true, (params.opt_f64("encodedDataLength")? ?? 0.0).to_u64())
+        },
+        "Network.loadingFailed" => {
+            s.net.ended(params.opt_str("requestId")? ?? "", false, 0)
         },
         "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
             let .Some(t) = tab_by_session(s.tabs, cur.opt_str("sessionId")? ?? "") else { return }

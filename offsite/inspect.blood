@@ -1,0 +1,311 @@
+namespace offsite
+
+// The link inspector: the back of the window. A button (or Cmd+Shift+I) flips the whole window
+// over, as a card turning in 3D, to show what crosses the encrypted link between this machine and
+// the server, and what the server's browser fetched from the internet on this machine's behalf.
+//
+// pkg/ui has no 3D transforms, so the turn is drawn: the face is squeezed to |cos θ| of its width
+// (the image stretches, text does not, so a face mid-turn is a simplified copy of it), its far
+// edge is shortened by masking the corners with the background, and a gradient darkens it
+// towards that edge.
+//
+// Privacy: nothing here is logged or written anywhere; it lives in memory and on screen only.
+// Typed text and keys are shown as counts, never their content, and the server's requests arrive
+// without query strings or fragments, and only while the inspector is open.
+
+/// How long a flip takes.
+pub const FLIP_NS: u64 = 520_000_000
+/// The flip button's slot in the toolbar, right of reload.
+pub const FLIP_W: f32 = 28.0
+/// Rows kept for each log.
+pub const LOG_ROWS: u64 = 40
+/// Seconds of history the sparklines show.
+pub const HISTORY: u64 = 60
+
+/// Which way a logged message went.
+@derive(Copy, Eq)
+pub enum Dir { Out, In, Net }
+
+/// One line of a log. Repeats of the same kind in a row fold into one line with a count.
+pub struct Row {
+    pub at_ns: u64,
+    pub dir: Dir,
+    pub kind: str,
+    pub detail: str,
+    pub bytes: u64,
+    pub count: u64 = 1,
+    /// For server requests: the colour its status gives it (0 = by direction).
+    pub tint: u32 = 0,
+}
+
+/// What the inspector shows, gathered all the time (counters are cheap) and drawn when flipped.
+pub struct Inspector {
+    pub started_ns: u64 = 0,
+    pub link: Vec<Row> = [],
+    pub net: Vec<Row> = [],
+    pub msgs_in: u64 = 0,
+    pub msgs_out: u64 = 0,
+    pub wire_in: u64 = 0,
+    pub wire_out: u64 = 0,
+    /// Wire bytes at the last once-a-second sample, to turn totals into rates.
+    pub last_in: u64 = 0,
+    pub last_out: u64 = 0,
+    /// The last second's rates, in bits per second.
+    pub rate_in: u64 = 0,
+    pub rate_out: u64 = 0,
+    /// Per-second history: kbit/s in and out, and the round trip in ms.
+    pub hist_in: Vec<f32> = [],
+    pub hist_out: Vec<f32> = [],
+    pub hist_rtt: Vec<f32> = [],
+    pub frames: u64 = 0,
+    pub frame_bytes: u64 = 0,
+    pub quality: u8 = 0,
+    pub server_kbit: u32 = 0,
+    pub server_fps: u16 = 0,
+    pub fps: u64 = 0,
+    pub decode_ms: str = "",
+    pub upload_ms: str = "",
+    pub draw_ms: str = "",
+    pub rtt_ns: u64 = 0,
+    pub engine: str = "",
+    pub route: str = "",
+    /// The server's requests: how many, how many bytes came in for them, how many were blocked.
+    pub net_requests: u64 = 0,
+    pub net_bytes: u64 = 0,
+    pub net_blocked: u64 = 0,
+    /// Whether the server sends its requests (it does once asked, if its engine reports them).
+    pub net_feed: bool = false,
+    /// The link's own byte totals when last read: they restart with each connection.
+    pub seen_in: u64 = 0,
+    pub seen_out: u64 = 0,
+    /// When the inspector last drew, for its clock.
+    pub now_ns: u64 = 0,
+}
+
+// Colours: the link's two directions, the internet, and kinds of message.
+pub const C_OUT: u32 = 0xf472b6
+pub const C_IN: u32 = 0x22d3ee
+pub const C_NET: u32 = 0x4ade80
+pub const C_DIM: u32 = 0x6b7280
+pub const C_TEXT: u32 = 0xd1d5db
+pub const C_WARN: u32 = 0xfbbf24
+pub const C_BAD: u32 = 0xf87171
+pub const C_FRAME: u32 = 0x60a5fa
+pub const C_PANEL: u32 = 0x0d1117
+pub const C_BACKDROP: u32 = 0x050608
+pub const C_PING: u32 = 0xa78bfa
+
+/// The colour a log line's kind is drawn in.
+pub fn row_color(r: Row) -> u32 {
+    if r.tint != 0 { return r.tint }
+    match r.kind {
+        "FRAME" => C_FRAME,
+        "PING" | "PONG" => C_PING,
+        "STATS" => C_WARN,
+        "ERROR" | "REJECT" | "FAILED" | "BYE" => C_BAD,
+        _ => if r.dir == .Out { C_OUT } else { C_IN },
+    }
+}
+
+/// The link's byte totals now (they restart with each connection): adds what is new.
+pub fn Inspector.wire(mut i: Inspector, total_in: u64, total_out: u64) {
+    if total_in < i.seen_in { i.seen_in = 0 }
+    if total_out < i.seen_out { i.seen_out = 0 }
+    i.wire_in += total_in - i.seen_in
+    i.wire_out += total_out - i.seen_out
+    i.seen_in = total_in
+    i.seen_out = total_out
+}
+
+/// `ns` since the inspector started, as "t+12.3s".
+pub fn Inspector.stamp(i: Inspector, ns: u64) -> str {
+    let d: u64 = if ns > i.started_ns { ns - i.started_ns } else { 0 }
+    let t: u64 = d / 100_000_000
+    "t+${t / 10}.${t % 10}s"
+}
+
+/// Eases a flip: slow at both ends.
+pub fn ease(t: f32) -> f32 {
+    let x: f32 = std.num.clamp(t, 0.0, 1.0)
+    if x < 0.5 { 4.0 * x * x * x } else { 1.0 - (-2.0 * x + 2.0) * (-2.0 * x + 2.0) * (-2.0 * x + 2.0) / 2.0 }
+}
+
+/// The face of a card turned by `p` (0 = the page, 1 = the inspector): its width as a share of
+/// the window (|cos θ|), how much shorter its far edge is (a share of its height), and whether
+/// the back (the inspector) faces us.
+pub fn flip_face(p: f32) -> (f32, f32, bool) {
+    let theta: f32 = std.num.clamp(p, 0.0, 1.0) * 3.14159265
+    let c: f32 = std.f32.abs(std.f32.cos(theta))
+    let s: f32 = std.f32.sin(theta)
+    (std.num.max(c, 0.02), 0.22 * s, p > 0.5)
+}
+
+/// `n` bytes for people: B, KiB, MiB or GiB, with one decimal from KiB up.
+pub fn human_bytes(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    let units: Vec<str> = ["KiB", "MiB", "GiB", "TiB"]
+    let v: f64 = n.to_f64() / 1024.0
+    let i: u64 = 0
+    loop {
+        if v < 1024.0 || i + 1 >= units.len() { break }
+        v = v / 1024.0
+        i += 1
+    }
+    "${tenths(v)} ${units[i]}"
+}
+
+/// `bits` per second for people.
+pub fn human_rate(bits: u64) -> str {
+    if bits < 1000 { return "$bits bit/s" }
+    if bits < 1_000_000 { return "${tenths(bits.to_f64() / 1000.0)} kbit/s" }
+    "${tenths(bits.to_f64() / 1_000_000.0)} Mbit/s"
+}
+
+fn tenths(v: f64) -> str {
+    let t: u64 = (v * 10.0 + 0.5).to_u64()
+    "${t / 10}.${t % 10}"
+}
+
+/// Adds a row to `rows`, folding it into the last one when it is the same kind going the same
+/// way, and keeping the newest LOG_ROWS.
+pub fn push_row(mut rows: Vec<Row>, move r: Row) {
+    let n: u64 = rows.len()
+    if n > 0 && rows[n - 1].dir == r.dir && rows[n - 1].kind == r.kind && r.tint == rows[n - 1].tint {
+        let last: Row = rows[n - 1].clone()
+        last.count += 1
+        last.bytes += r.bytes
+        last.at_ns = r.at_ns
+        last.detail = r.detail.clone()
+        rows[n - 1] = last
+        return
+    }
+    rows.push(r)
+    if rows.len() > LOG_ROWS { rows = rows.slice(rows.len() - LOG_ROWS, rows.len()) }
+}
+
+fn push_hist(mut h: Vec<f32>, v: f32) {
+    h.push(v)
+    if h.len() > HISTORY { h = h.slice(h.len() - HISTORY, h.len()) }
+}
+
+/// Once a second: turns the wire totals into rates and extends the history.
+pub fn Inspector.sample(mut i: Inspector, rtt_ns: u64) {
+    i.rate_out = (i.wire_out - i.last_out) * 8
+    i.rate_in = (i.wire_in - i.last_in) * 8
+    i.last_out = i.wire_out
+    i.last_in = i.wire_in
+    i.rtt_ns = rtt_ns
+    push_hist(mut i.hist_in, (i.rate_in / 1000).to_f64().to_f32())
+    push_hist(mut i.hist_out, (i.rate_out / 1000).to_f64().to_f32())
+    push_hist(mut i.hist_rtt, (rtt_ns / 100_000).to_f64().to_f32() / 10.0)
+}
+
+/// A message the client sent, `bytes` long on the wire (before TLS).
+pub fn Inspector.sent(mut i: Inspector, m: proto.ClientMsg, bytes: u64, now: u64) {
+    i.msgs_out += 1
+    let (kind, detail) = describe_client(m)
+    push_row(mut i.link, Row { at_ns: now, dir: .Out, kind, detail, bytes })
+}
+
+/// A message the server sent, `bytes` long on the wire (before TLS).
+pub fn Inspector.received(mut i: Inspector, m: proto.ServerMsg, bytes: u64, now: u64) {
+    i.msgs_in += 1
+    if m is proto.ServerMsg.Frame(_, _) {
+        i.frames += 1
+        i.frame_bytes += bytes
+    }
+    if m is proto.ServerMsg.Stats { quality, kbit_s, fps } {
+        i.quality = quality
+        i.server_kbit = kbit_s
+        i.server_fps = fps
+    }
+    let (kind, detail) = describe_server(m)
+    push_row(mut i.link, Row { at_ns: now, dir: .In, kind, detail, bytes })
+}
+
+/// What a client message is, in a word and a few more. Never what was typed.
+pub fn describe_client(m: proto.ClientMsg) -> (str, str) {
+    match m {
+        proto.ClientMsg.Hello { version, .. } => ("HELLO", "protocol $version"),
+        proto.ClientMsg.Mouse { action, x, y, button, .. } => ("MOUSE", "${std.text.show(action)} ${std.text.show(button)} at $x,$y"),
+        proto.ClientMsg.Wheel { dx, dy, .. } => ("WHEEL", "dx $dx dy $dy"),
+        proto.ClientMsg.Key { down, text, .. } => ("KEY", "${if down { "down" } else { "up" }}${if text != "" { ", types a character" } else { "" }}"),
+        proto.ClientMsg.Text(t) => ("TEXT", "${t.len()} bytes of text"),
+        proto.ClientMsg.Nav { kind, .. } => ("NAV", std.text.show(kind)),
+        proto.ClientMsg.Viewport { width, height, scale } => ("VIEWPORT", "${width}x$height at ${scale}x"),
+        proto.ClientMsg.Ping(_) => ("PING", "round-trip probe"),
+        proto.ClientMsg.Copy => ("COPY", "the page selection"),
+        proto.ClientMsg.TabNew(_) => ("TAB_NEW", ""),
+        proto.ClientMsg.TabClose(id) => ("TAB_CLOSE", "tab $id"),
+        proto.ClientMsg.TabSelect(id) => ("TAB_SELECT", "tab $id"),
+        proto.ClientMsg.Bookmark => ("BOOKMARK", ""),
+        proto.ClientMsg.Suggest(q) => ("SUGGEST", "${q.len()} bytes typed"),
+        proto.ClientMsg.Export(id) => ("EXPORT", "download $id"),
+        proto.ClientMsg.Req { id, msg } => {
+            let (k, d) = describe_client(msg.get())
+            ("REQ", "#$id $k${if d != "" { " $d" } else { "" }}")
+        },
+        proto.ClientMsg.Seen { tab, rev } => ("SEEN", "tab $tab rev $rev"),
+        proto.ClientMsg.Pair { .. } => ("PAIR", ""),
+        proto.ClientMsg.Check { .. } => ("CHECK", ""),
+        proto.ClientMsg.Inspect(on) => ("INSPECT", if on { "send the server's requests" } else { "stop sending them" }),
+        proto.ClientMsg.Unknown(k) => ("?", "kind $k"),
+    }
+}
+
+/// What a server message is, in a word and a few more.
+pub fn describe_server(m: proto.ServerMsg) -> (str, str) {
+    match m {
+        proto.ServerMsg.Welcome { version, width, height, .. } => ("WELCOME", "protocol $version, ${width}x$height"),
+        proto.ServerMsg.Reject { why } => ("REJECT", why.clone()),
+        proto.ServerMsg.Frame(h, jpeg) => ("FRAME", "${h.width}x${h.height} JPEG ${human_bytes(jpeg.len())}, tab ${h.tab}${if h.scroll_y != proto.NO_SCROLL { ", scrolled ${h.scroll_y}" } else { "" }}"),
+        proto.ServerMsg.Url(u) => ("URL", host_of(u)),
+        proto.ServerMsg.Title(t) => ("TITLE", "${t.len()} bytes"),
+        proto.ServerMsg.Error(e) => ("ERROR", e.clone()),
+        proto.ServerMsg.Pong(_) => ("PONG", "round-trip answer"),
+        proto.ServerMsg.Clipboard(c) => ("CLIPBOARD", "${c.len()} bytes"),
+        proto.ServerMsg.Stats { quality, kbit_s, fps } => ("STATS", "JPEG q$quality, ${human_rate(kbit_s.to_u64() * 1000)}, $fps fps"),
+        proto.ServerMsg.Bye(_) => ("BYE", ""),
+        proto.ServerMsg.Tabs { tabs, .. } => ("TABS", "${tabs.len()} open"),
+        proto.ServerMsg.Download { received, total, .. } => ("DOWNLOAD", "${human_bytes(received)} of ${if total > 0 { human_bytes(total) } else { "?" }}"),
+        proto.ServerMsg.File { data, .. } => ("FILE", human_bytes(data.len())),
+        proto.ServerMsg.Bookmarked { on, .. } => ("BOOKMARKED", if on { "yes" } else { "no" }),
+        proto.ServerMsg.Suggestions { items, .. } => ("SUGGESTIONS", "${items.len()} items"),
+        proto.ServerMsg.Engine { name, experimental, .. } => ("ENGINE", "$name${if experimental { " (experimental)" } else { "" }}"),
+        proto.ServerMsg.Done(id) => ("DONE", "#$id"),
+        proto.ServerMsg.Failed { id, why } => ("FAILED", "#$id $why"),
+        proto.ServerMsg.Token(_) => ("TOKEN", "handed over"),
+        proto.ServerMsg.Net(items) => ("NET", "${items.len()} requests"),
+        proto.ServerMsg.Unknown(k) => ("?", "kind $k"),
+    }
+}
+
+/// The scheme and host of a URL ("" for none): the inspector shows where, not what.
+pub fn host_of(url: str) -> str {
+    let at: u64 = url.find("://") ?? return cut_text(url, 40)
+    let rest: str = url[at + 3..url.len()].clone()
+    let end: u64 = rest.find("/") ?? rest.len()
+    "${url[0..at].clone()}://${rest[0..end].clone()}"
+}
+
+/// The server's requests, as they arrive.
+pub fn Inspector.network(mut i: Inspector, items: Vec<proto.NetEvent>, now: u64) {
+    i.net_feed = true
+    for e in items {
+        let (kind, tint) = match e.state {
+            proto.NetState.Sent => ("→", C_DIM),
+            proto.NetState.Done => ("✓", if e.status >= 400 { C_BAD } else if e.status >= 300 { C_WARN } else { C_NET }),
+            proto.NetState.Failed => ("✗", C_BAD),
+            proto.NetState.Blocked => ("⊘", C_WARN),
+        }
+        if e.state == proto.NetState.Sent { i.net_requests += 1 }
+        if e.state == proto.NetState.Blocked { i.net_blocked += 1 }
+        i.net_bytes += e.bytes
+        let status: str = if e.status > 0 { "${e.status} " } else { "" }
+        let what: str = if e.rtype != "" { " ${e.rtype}" } else { "" }
+        let r: Row = Row { at_ns: now, dir: .Net, kind: "${e.method}${what}", detail: "$kind $status${e.url}", bytes: e.bytes, tint }
+        // Each request keeps its own line.
+        i.net.push(r)
+        if i.net.len() > LOG_ROWS { i.net = i.net.slice(i.net.len() - LOG_ROWS, i.net.len()) }
+    }
+}
