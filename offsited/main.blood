@@ -319,6 +319,8 @@ pub struct Session {
     pub next_tab: u64 = 1,
     /// `Target.createTarget` commands in flight, and whether each new tab should be shown.
     pub creates: Vec<Create> = [],
+    /// Saved scroll positions waiting for their reopened pages to load.
+    pub restores: Vec<Restore> = [],
     /// The tab list changed since it was last saved.
     pub tabs_dirty: bool = false,
     pub download_dir: str = "",
@@ -419,6 +421,16 @@ const REV_GRACE_NS: u64 = 1_000_000_000
 
 /// A tab we asked Chromium to open. Its `targetCreated` event and the command's response can
 /// arrive in either order; whichever comes second applies `select`.
+/// A reopened tab to scroll back to `y` once its page at `url` has loaded, until `until`.
+pub struct Restore {
+    pub url: str,
+    pub y: u32,
+    pub until: u64,
+}
+
+/// How long a reopened page has to load before its saved scroll position is forgotten.
+const RESTORE_NS: u64 = 30_000_000_000
+
 pub struct Create {
     pub cmd: u64,
     pub target_id: str = "",
@@ -633,7 +645,10 @@ fn run(cfg: Config, notice: str) needs { std.sys.Host, std.os.Libc }
         open_tab(mut cdp, mut s, cfg.start_url, true)?
     } else {
         log("restoring ${saved.len()} tabs")
-        for t in within_limit(saved, cfg.max_tabs) { open_tab(mut cdp, mut s, t.url, t.active)? }
+        for t in within_limit(saved, cfg.max_tabs) {
+            expect_scroll(mut s, t)
+            open_tab(mut cdp, mut s, t.url, t.active)?
+        }
     }
 
     let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 8 })?
@@ -1504,7 +1519,7 @@ fn save_now(mut db: bsqlite.Database, mut s: Session) needs { std.sys.Fs, std.sy
     let list: Vec<SavedTab> = []
     for t in s.tabs {
         if t.session == "" || t.url == "" { continue }
-        list.push(SavedTab { url: t.url.clone(), title: t.title.clone(), active: t.id == s.active })
+        list.push(SavedTab { url: t.url.clone(), title: t.title.clone(), active: t.id == s.active, scroll_y: t.scroll_y })
     }
     // While parked, the tabs to come back to are the parked ones, not the blank page holding on.
     if !s.parked.is_empty() { list = s.parked.clone() }
@@ -1524,7 +1539,7 @@ fn park(mut cdp: Cdp, mut s: Session)
     let list: Vec<SavedTab> = []
     for t in s.tabs {
         if t.session == "" || t.url == "" { continue }
-        list.push(SavedTab { url: t.url.clone(), title: t.title.clone(), active: t.id == s.active })
+        list.push(SavedTab { url: t.url.clone(), title: t.title.clone(), active: t.id == s.active, scroll_y: t.scroll_y })
     }
     if list.is_empty() { return }
     log("no client for the idle timeout: freeing ${list.len()} tabs until one connects")
@@ -1545,6 +1560,7 @@ fn unpark(mut cdp: Cdp, mut s: Session)
     fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
     let list: Vec<SavedTab> = within_limit(std.mem.take(mut s.parked), s.max_tabs)
     log("reopening ${list.len()} tabs freed while idle")
+    for t in list { expect_scroll(mut s, t) }
     s.tabs_dirty = true
     if s.tabs.is_empty() || s.tabs[0].session == "" {
         for t in list { open_tab(mut cdp, mut s, t.url, t.active)? }
@@ -1556,6 +1572,43 @@ fn unpark(mut cdp: Cdp, mut s: Session)
     p.push_str("}")
     let _ = cdp.send_to("Page.navigate", p.to_str() ?? "{}", s.tabs[0].session)?
     for j in 1..list.len() { open_tab(mut cdp, mut s, list[j].url, list[j].active)? }
+}
+
+/// Remembers where reopened tab `t` was scrolled to, for when its page has loaded.
+fn expect_scroll(mut s: Session, t: SavedTab) needs { std.sys.Clock } {
+    if t.scroll_y == 0 { return }
+    s.restores.push(Restore { url: t.url.clone(), y: t.scroll_y, until: std.sys.Clock.now() + RESTORE_NS })
+}
+
+/// Scrolls tab `t` back to its saved position if one is waiting for its page. Tried when the
+/// tab is attached (a page that loads at once, such as a data: URL, has finished before its
+/// load events are heard) and when its page finishes loading (`done`, which uses the position
+/// up). The script acts only on the saved page, after it has loaded, and again after 0.5 s and
+/// 1.5 s for pages that lay out late, unless the user has scrolled meanwhile.
+fn restore_scroll(mut cdp: Cdp, mut s: Session, t: u64, done: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
+    let now: u64 = std.sys.Clock.now()
+    let keep: Vec<Restore> = []
+    let y: u32 = 0
+    for r in s.restores {
+        if now > r.until { continue }
+        if y == 0 && r.url == s.tabs[t].url {
+            y = r.y
+            if !done { keep.push(r.clone()) }
+        } else {
+            keep.push(r.clone())
+        }
+    }
+    s.restores = keep
+    if y == 0 || s.tabs[t].session == "" { return }
+    let js: std.bytes.Bytes = std.bytes.Bytes.new()
+    js.push_str("(function(url,y){if(location.href!==url)return;var last;function go(){if(last!==undefined&&Math.abs(window.scrollY-last)>2)return;window.scrollTo(0,y);last=window.scrollY}function start(){go();setTimeout(go,500);setTimeout(go,1500)}if(document.readyState==='complete')start();else addEventListener('load',start,{once:true})})(")
+    std.json.push_str(mut js, s.tabs[t].url)
+    js.push_str(",$y)")
+    let call: CdpCall = eval(js.to_str() ?? "")
+    let _ = cdp.send_to(call.method, call.params, s.tabs[t].session)?
+    s.tabs[t].scroll_y = y
 }
 
 /// Asks Chromium for a new tab. It is adopted when its `targetCreated` arrives, and shown then
@@ -1777,6 +1830,7 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             s.tabs[t].session = session.clone()
             let _ = cdp.send_to("Page.enable", "{}", session)?
             let _ = cdp.send_to("Emulation.setDeviceMetricsOverride", metrics_params(s.width, s.height, s.device_scale), session)?
+            if !s.restores.is_empty() { restore_scroll(mut cdp, mut s, t, false)? }
             log("opened tab ${s.tabs[t].id}")
             s.tabs_dirty = true
             if s.tabs[t].select || s.active == 0 {
@@ -1830,6 +1884,11 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             // scroll this frame already shows.
             let sy: f64 = meta.f64_or("scrollOffsetY", -1.0)?
             let scroll_y: u32 = if sy < 0.0 { proto.NO_SCROLL } else { (sy + 0.5).to_u64().to_u32() }
+            // Kept with the tab, so a restart reopens the page where it was.
+            if scroll_y != proto.NO_SCROLL && tab_by_id(s.tabs, s.active) is .Some(t) && s.tabs[t].scroll_y != scroll_y {
+                s.tabs[t].scroll_y = scroll_y
+                s.tabs_dirty = true
+            }
             let mw: f64 = meta.f64_or("deviceWidth", 0.0)?
             let mh: f64 = meta.f64_or("deviceHeight", 0.0)?
             // A frame still at the old size belongs to the old revision.
@@ -1935,6 +1994,7 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             let loading: bool = method == "Page.frameStartedLoading"
             if s.tabs[t].loading == loading { return }
             s.tabs[t].loading = loading
+            if !loading && !s.restores.is_empty() { restore_scroll(mut cdp, mut s, t, true)? }
             tell(mut clients, tabs_msg(s.tabs, s.active))
             if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
         },
@@ -1971,6 +2031,8 @@ fn on_cdp(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clien
             let info: std.json.Cursor = params.field("targetInfo")?
             let .Some(t) = tab_by_target(s.tabs, info.opt_str("targetId")? ?? "") else { return }
             update_tab(mut s, mut clients, t, info.opt_str("url")? ?? "", info.opt_str("title")? ?? "")
+            // A reopened tab reaching its saved address may already have loaded it.
+            if !s.restores.is_empty() { restore_scroll(mut cdp, mut s, t, false)? }
             if target is .Some(i) { flush(mut clients[i], mut cdp, mut adapt)? }
         },
         "Target.targetDestroyed" => {

@@ -11,7 +11,7 @@ fn write_twice(path: str) -> bool needs { std.sys.Fs } fails { DaemonError } {
     // Saving again replaces rather than appends.
     save_tabs(mut db, [
         SavedTab { url: "https://a.example/", title: "A — ü", active: false },
-        SavedTab { url: "https://b.example/?q='x'", title: "B", active: true },
+        SavedTab { url: "https://b.example/?q='x'", title: "B", active: true, scroll_y: 1234 },
     ])?
     empty
 }
@@ -31,7 +31,7 @@ test "saves and restores tabs across reopening the database" {
         let tabs: Vec<SavedTab> = read_back(path)?
         assert tabs.len() == 2
         assert tabs[0] == SavedTab { url: "https://a.example/", title: "A — ü", active: false }
-        assert tabs[1] == SavedTab { url: "https://b.example/?q='x'", title: "B", active: true }
+        assert tabs[1] == SavedTab { url: "https://b.example/?q='x'", title: "B", active: true, scroll_y: 1234 }
     }
 }
 
@@ -76,4 +76,29 @@ test "escapes LIKE wildcards" {
     assert worth_recording("https://x/")
     assert !worth_recording("about:blank")
     assert !worth_recording("data:text/html,hi")
+}
+
+fn old_file(path: str) -> Vec<SavedTab> needs { std.sys.Fs } fails { DaemonError } {
+    // The tabs table as it was before the scroll column.
+    let old: bsqlite.Database = bsqlite.Database.open_rw(path) catch { e => fail db_error("open", e) }
+    let _ = old.exec("CREATE TABLE tabs (pos INTEGER NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, active INTEGER NOT NULL); INSERT INTO tabs VALUES (0, 'https://old.example/', 'Old', 1);") catch {
+        e => {
+            bsqlite.Database.close(move old)
+            fail db_error("old schema", e)
+        },
+    }
+    bsqlite.Database.close(move old)
+    let db: bsqlite.Database = open_store(path)?
+    defer bsqlite.Database.close(move db)
+    load_tabs(mut db)?
+}
+
+test "a state file from before the scroll position still opens, at the top" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("offsite-store-old")?
+        defer dir.close_quiet()
+        let tabs: Vec<SavedTab> = old_file(dir.join("state.db")?)?
+        assert tabs.len() == 1
+        assert tabs[0] == SavedTab { url: "https://old.example/", title: "Old", active: true, scroll_y: 0 }
+    }
 }

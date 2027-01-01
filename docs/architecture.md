@@ -148,9 +148,15 @@ profile directory (default `~/.offsite/profile`) keeps cookies and logins betwee
 
 ## Saved state
 
-The open tabs (URL, title, which one is shown) are saved to a SQLite file (`--db`, default
+The open tabs (URL, title, which one is shown, and how far down the page it was scrolled when
+last shown, from the screencast's `scrollOffsetY`) are saved to a SQLite file (`--db`, default
 `~/.offsite/offsite.db`) at most once a second after a change, and at shutdown. The next
-start reopens them in order and shows the same tab. The file is written by `pkg/bsqlite` and is a
+start reopens them in order and shows the same tab. A reopened page is scrolled back once it is
+at its saved address and loaded (tried when the tab is attached, when its address is reported
+and when its load ends, since a page that loads at once finishes before its events are heard),
+and again after 0.5 s and 1.5 s for pages that lay out late, unless the user scrolled meanwhile;
+a position no load picks up within 30 s is dropped. Tabs freed by the idle timeout come back
+the same way. The file is written by `pkg/bsqlite` and is a
 normal SQLite 3 database, readable with `sqlite3`. Titles of background tabs are refreshed by
 polling one tab a second, since headless Chromium does not report them. The same file keeps
 history (each http(s) page shown, with its title) and bookmarks, which feed the omnibar's

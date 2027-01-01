@@ -309,7 +309,9 @@ Every other key and chord goes to the page.
 - **Sessions:** the engine outlives client connections, so a reconnecting client finds the page as
   it left it. The newest client wins; the one it replaces gets BYE and exits.
 - **Saved tabs:** open tabs are saved to a SQLite file (`--db`) and reopened in order on the next
-  start. The same file keeps history and bookmarks. The profile keeps cookies and logins.
+  start, each scrolled back to where it was (as last shown). The same file keeps history and
+  bookmarks. The profile keeps cookies and logins. What lives only in the page (a half-filled
+  form, a video's position, a tab's back/forward history) starts over.
 - **Limits:** at most `--max-tabs` tabs; extra tabs are refused and extra popups closed with a
   notice. After `--idle-timeout` minutes with no client, live pages are freed (their addresses are
   kept) and reopened on the next connect.

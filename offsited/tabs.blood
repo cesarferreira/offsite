@@ -22,6 +22,8 @@ pub struct Tab {
     pub loading: bool = false,
     /// The address the client last sent this tab to, shown in place of an engine error page's.
     pub opening: str = "",
+    /// How far down its page it was scrolled when last shown (CSS pixels), saved with the tabs.
+    pub scroll_y: u32 = 0,
 }
 
 pub fn tab_by_session(tabs: Vec<Tab>, session: str) -> Option<u64> {

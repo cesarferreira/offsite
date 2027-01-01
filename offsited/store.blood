@@ -5,7 +5,7 @@ namespace offsited
 // stay in Chromium's profile.
 
 const SCHEMA: str = """
-CREATE TABLE IF NOT EXISTS tabs (pos INTEGER NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, active INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS tabs (pos INTEGER NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, active INTEGER NOT NULL, scroll INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL, visited INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS history_url ON history (url);
 CREATE TABLE IF NOT EXISTS bookmarks (url TEXT PRIMARY KEY, title TEXT NOT NULL, added INTEGER NOT NULL);
@@ -16,6 +16,8 @@ pub struct SavedTab {
     pub url: str,
     pub title: str,
     pub active: bool,
+    /// How far down the page it was scrolled (CSS pixels), to scroll back to when it reopens.
+    pub scroll_y: u32 = 0,
 }
 
 fn db_error(what: str, e: bsqlite.Error) -> DaemonError {
@@ -29,6 +31,8 @@ pub fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { Da
     }
     errdefer bsqlite.Database.close(move db)
     let _ = db.exec(SCHEMA) catch { e => fail db_error("cannot set up $path", e) }
+    // Files from before the scroll position: add the column (an error means it is there).
+    let _ = try db.exec("ALTER TABLE tabs ADD COLUMN scroll INTEGER NOT NULL DEFAULT 0")
     db
 }
 
@@ -44,12 +48,13 @@ fn int_at(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
 
 pub fn load_tabs(mut db: bsqlite.Database) -> Vec<SavedTab> needs { std.sys.Fs } fails { DaemonError } {
     let none: Vec<bsqlite.OwnedVal> = []
-    let rows: bsqlite.RowSet = db.query_params("SELECT url, title, active FROM tabs ORDER BY pos", none.view_of()) catch {
+    let rows: bsqlite.RowSet = db.query_params("SELECT url, title, active, scroll FROM tabs ORDER BY pos", none.view_of()) catch {
         e => fail db_error("cannot read saved tabs", e),
     }
     let out: Vec<SavedTab> = []
     for i in 0..rows.len() {
-        out.push(SavedTab { url: text_at(rows, i, 0), title: text_at(rows, i, 1), active: int_at(rows, i, 2) != 0 })
+        let y: i64 = int_at(rows, i, 3)
+        out.push(SavedTab { url: text_at(rows, i, 0), title: text_at(rows, i, 1), active: int_at(rows, i, 2) != 0, scroll_y: if y > 0 { y.cast_unsigned().to_u32() } else { 0 } })
     }
     out
 }
@@ -63,8 +68,9 @@ pub fn save_tabs(mut db: bsqlite.Database, tabs: Vec<SavedTab>) needs { std.sys.
             bsqlite.OwnedVal.text(tabs[i].url),
             bsqlite.OwnedVal.text(tabs[i].title),
             bsqlite.OwnedVal.Int(if tabs[i].active { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(tabs[i].scroll_y.to_i64()),
         ]
-        let _ = db.exec_params("INSERT INTO tabs (pos, url, title, active) VALUES (?, ?, ?, ?)", p.view_of()) catch {
+        let _ = db.exec_params("INSERT INTO tabs (pos, url, title, active, scroll) VALUES (?, ?, ?, ?, ?)", p.view_of()) catch {
             e => {
                 let _ = try db.exec("ROLLBACK")
                 fail db_error("cannot save tabs", e)
