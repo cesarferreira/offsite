@@ -117,8 +117,9 @@ make install       # both binaries into ~/.local/bin (PREFIX=/usr/local for else
 make app           # dist/Offsite.app (ARGS="--addr mac-mini" to name the server)
 ```
 
-`scripts/release.sh` builds the archive the install script downloads
-(`dist/offsite-darwin-arm64.tar.gz`); `--publish` uploads it as a GitHub release.
+`make archive` builds the archive the install script downloads
+(`dist/offsite-darwin-arm64.tar.gz`). `make release` publishes it as GitHub release `vVERSION`:
+bump `version` in the three `package.blood` files, commit and push first (it refuses otherwise).
 
 </details>
 

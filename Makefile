@@ -7,7 +7,7 @@ ARGS ?=
 PREFIX ?= $(HOME)/.local
 
 .DEFAULT_GOAL := help
-.PHONY: help all build daemon client test check lint app install uninstall install-daemon uninstall-daemon clean
+.PHONY: help all build daemon client test check lint app archive release install uninstall install-daemon uninstall-daemon clean
 
 help: ## List the targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-17s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -34,6 +34,12 @@ lint: ## Lint every package
 
 app: client ## Wrap the client into dist/Offsite.app (ARGS: --addr ssh:HOST, --out DIR)
 	scripts/make-app.sh $(ARGS)
+
+archive: ## Build the release archive dist/offsite-OS-ARCH.tar.gz (what the install script downloads)
+	scripts/release.sh
+
+release: ## Publish that archive as GitHub release vVERSION (bump version in the package.blood files, commit and push first)
+	scripts/release.sh --publish
 
 install: build ## Install offsite and offsited into PREFIX/bin (default ~/.local/bin): then `offsite serve` on the server, `offsite client` on the client
 	install -d "$(PREFIX)/bin"
