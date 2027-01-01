@@ -265,11 +265,17 @@ pub fn cmd_status(cfg: Config, home: str) -> u8 needs { std.sys.Host } {
     }
     let running: str = if pid != 0 { running_engine(cfg.pid_file) } else { "" }
     say("  engine:  ${if running != "" { running } else { "${engine_name(cfg.engine)} (${engine_binary(cfg)})" }}")
-    say("  config:  ${if cfg.config_file == "" { "none (flags and defaults)" } else { cfg.config_file.clone() }}")
+    say("  config:  ${config_source(cfg)}")
     say("  log:     ${cfg.log_file}")
     let svc: str = installed_service(home)
     if svc != "" { say("  service: $svc") }
     if pid != 0 && up { 0 } else if pid != 0 { 1 } else { 3 }
+}
+
+/// Where the settings came from, for `status` and `doctor`.
+fn config_source(cfg: Config) -> str {
+    if cfg.service_file != "" { return "flags of the installed service (${cfg.service_file})" }
+    if cfg.config_file == "" { "none (flags and defaults)" } else { cfg.config_file.clone() }
 }
 
 pub fn engine_binary(cfg: Config) -> str {
@@ -391,7 +397,7 @@ fn others_bits(p: str) -> u16 needs { std.sys.Fs } {
 /// daemon working or weaken its isolation.
 pub fn cmd_doctor(cfg: Config, home: str) -> u8 needs { std.sys.Host } {
     let fails: u64 = 0
-    report(mut fails, .Ok, "config: ${if cfg.config_file == "" { "none (flags and defaults)" } else { cfg.config_file.clone() }}")
+    report(mut fails, .Ok, "config: ${config_source(cfg)}")
     if cfg.listen.starts_with("127.") {
         report(mut fails, .Ok, "listens on loopback (${cfg.listen})${if cfg.tailscale { "" } else { "; clients come in through ssh" }}")
     } else {
@@ -498,4 +504,77 @@ pub fn cmd_pair(cfg: Config) -> u8 needs { std.sys.Host } {
 fn listen_port_of(listen: str) -> str {
     let colon: u64 = listen.find(":") ?? listen.len()
     if colon < listen.len() { listen[colon + 1..listen.len()].clone() } else { "7330" }
+}
+
+/// The daemon flags an installed service starts offsited with: the `ProgramArguments` of the
+/// launchd plist, or the `ExecStart` of the systemd unit, as `scripts/install-daemon.sh` writes
+/// them, without the program itself. Empty when `text` is neither.
+pub fn service_args(text: str) -> Vec<str> {
+    let all: Vec<str> = if text.contains("<key>ProgramArguments</key>") { plist_args(text) } else { exec_start_args(text) }
+    if all.is_empty() { all } else { all.slice(1, all.len()) }
+}
+
+fn plist_args(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let key: u64 = text.find("<key>ProgramArguments</key>") ?? return out
+    let end: u64 = text.find_from("</array>", key) ?? return out
+    let at: u64 = key
+    loop {
+        let open: u64 = text.find_from("<string>", at) ?? break
+        if open >= end { break }
+        let from: u64 = open + 8
+        let close: u64 = text.find_from("</string>", from) ?? break
+        out.push(text[from..close].clone().replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+        at = close + 9
+    }
+    out
+}
+
+/// `ExecStart="a" "b c"`: each argument double-quoted, with `\\`, `\"`, `%%` and `$$` escaped.
+fn exec_start_args(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let line: str = ""
+    for l in text.lines() {
+        if l.trim().starts_with("ExecStart=") { line = l.trim()[10..l.trim().len()].clone() }
+    }
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let quoted: bool = false
+    loop (i: u64 = 0) {
+        if i >= line.len() { break }
+        let b: u8 = line.byte(i)
+        if !quoted {
+            if b == '"' { quoted = true }
+            continue(i + 1)
+        }
+        if b == '\\' && i + 1 < line.len() {
+            cur.push_byte(line.byte(i + 1))
+            continue(i + 2)
+        }
+        if (b == '%' || b == '$') && i + 1 < line.len() && line.byte(i + 1) == b {
+            cur.push_byte(b)
+            continue(i + 2)
+        }
+        if b == '"' {
+            out.push(cur.to_str() ?? "")
+            cur = std.bytes.Bytes.new()
+            quoted = false
+            continue(i + 1)
+        }
+        cur.push_byte(b)
+        continue(i + 1)
+    }
+    out
+}
+
+/// The flags for `status`, `doctor` and `pair`: those given, or when none are the installed
+/// service's, since that is the daemon these commands are about (the config file still applies
+/// underneath, as it does for the service).
+/// Returns the flags and the service file they came from ("" when not from one).
+pub fn inspect_flags(given: Vec<str>, home: str) -> (Vec<str>, str) needs { std.sys.Fs } {
+    if !given.is_empty() { return (given.clone(), "") }
+    let svc: str = installed_service(home)
+    if svc == "" { return (given.clone(), "") }
+    let text: str = std.sys.Fs.read_text(svc) catch { _ => return (given.clone(), "") }
+    let args: Vec<str> = service_args(text)
+    if args.is_empty() { (given.clone(), "") } else { (args, svc) }
 }

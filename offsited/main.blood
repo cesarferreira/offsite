@@ -54,6 +54,8 @@ pub struct Config {
     pub idle_minutes: u64 = 120,
     /// The config file the settings came from ("" when none was read).
     pub config_file: str = "",
+    /// The installed service file `status`, `doctor` and `pair` took their flags from ("" = none).
+    pub service_file: str = "",
     /// Where `start` sends the daemon's output, and what `logs` reads.
     pub log_file: str = "",
     /// Holds the running daemon's pid, for `stop` and `status`.
@@ -206,7 +208,10 @@ pub fn main() -> u8 {
             }
         }
         let msg: str = try {
-            let cfg: Config = load_config(flags, home)?
+            let inspecting: bool = command == "status" || command == "doctor" || command == "pair"
+            let (use_flags, svc) = if inspecting { inspect_flags(flags, home) } else { (flags.clone(), "") }
+            let cfg: Config = load_config(use_flags, home)?
+            cfg.service_file = svc
             match command {
                 "run" => run_supervised(cfg)?,
                 "start" => return cmd_start(cfg, flags, home),

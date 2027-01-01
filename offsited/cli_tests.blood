@@ -32,3 +32,14 @@ test "the log tail keeps the last lines" {
     assert last_lines("a\nb\nc\nd\n", 2) == "c\nd"
     assert last_lines("a\n", 5) == "a"
 }
+
+test "service flags come from the launchd plist" {
+    let plist: str = "<dict>\n<key>Label</key>\n<string>dev.offsite.offsited</string>\n<key>ProgramArguments</key>\n<array>\n<string>/h/.local/bin/offsited</string>\n<string>--engine</string>\n<string>chromium</string>\n<string>--chrome</string>\n<string>/a &amp; b/chrome</string>\n<string>--tailscale</string>\n</array>\n<key>StandardOutPath</key>\n<string>/h/log</string>\n</dict>"
+    assert service_args(plist) == ["--engine", "chromium", "--chrome", "/a & b/chrome", "--tailscale"]
+}
+
+test "service flags come from the systemd unit" {
+    let unit: str = "[Service]\nExecStart=\"/h/offsited\" \"--chrome\" \"/x y/\\\"c\\\"%%\" \"--tailscale\"\nRestart=on-failure\n"
+    assert service_args(unit) == ["--chrome", "/x y/\"c\"%", "--tailscale"]
+    assert service_args("nothing here").is_empty()
+}

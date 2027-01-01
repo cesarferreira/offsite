@@ -158,6 +158,8 @@ is tried this way too.
 | `offsited pair` | Print a one-time code (5 minutes, one try) that lets a device of another Tailscale account in |
 | `offsited logs [-n N] [-f]` | The end of the log; `-f` follows it |
 
+With no flags, `status`, `doctor` and `pair` use the installed service's flags (shown as `config:`), so they check the daemon the service runs. Pass flags to check other settings instead.
+
 The client:
 
 ```sh
