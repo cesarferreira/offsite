@@ -423,6 +423,10 @@ pub struct PendingAck {
 pub struct Client {
     pub id: u64,
     pub fd: std.os.Fd,
+    /// TLS around everything: `out` below is plaintext, sealed into `sec.out` as the socket drains.
+    pub sec: proto.Secure,
+    /// The first bytes were checked for a TLS record (an older client speaks plaintext).
+    pub tls_checked: bool = false,
     pub dec: proto.Decoder = proto.Decoder.new(),
     pub out: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub out_at: u64 = 0,
@@ -446,6 +450,36 @@ pub struct Client {
     /// logged since the last SEEN.
     pub dropped: u64 = 0,
     pub drop_logged: bool = false,
+}
+
+/// The daemon's TLS server: a leaf for the token's CA and one for the bootstrap CA
+/// (proto/secure.blood), rebuilt when the token changes (`offsited token rotate`).
+pub struct TlsKeys {
+    pub srv: tls.TlsServer,
+    pub token: str,
+}
+
+fn tls_keys(token: str) -> TlsKeys needs { std.sys.Random } fails { DaemonError } {
+    loop (n: u64 = 0) {
+        let r: Vec<u8> = std.sys.Random.bytes(48) catch { _ => fail DaemonError { why: "no randomness for the TLS key" } }
+        let key: [u8; 32] = [0; 32]
+        let serial: [u8; 16] = [0; 16]
+        for i in 0..32 { key[i] = r[i] }
+        for i in 0..16 { serial[i] = r[32 + i] }
+        serial[0] = (serial[0] & 0x7f) | 0x01
+        // Rarely, 32 random bytes are not a valid P-256 key: draw again.
+        let cfg: tls.ServerConfig = proto.tls_server_config(token, key, serial) catch {
+            proto.SecureError { .. } if n < 8 => continue(n + 1),
+            proto.SecureError { why } => fail DaemonError { why },
+        }
+        let srv: tls.TlsServer = tls.TlsServer.from_config(move cfg) catch { e => fail DaemonError { why: "TLS server: ${std.text.show(e)}" } }
+        break TlsKeys { srv, token: token.clone() }
+    }
+}
+
+fn close_keys(move k: TlsKeys) {
+    let TlsKeys { srv, .. } = k
+    srv.close()
 }
 
 const TOKEN_LISTENER: u64 = 1
@@ -474,6 +508,8 @@ const TAILNET_RETRY_NS: u64 = 15_000_000_000
 const FIRST_CLIENT: u64 = 100
 const MAX_CLIENTS: u64 = 8
 const HANDSHAKE_NS: u64 = 5_000_000_000
+/// Plaintext sealed per TLS write: small enough to keep the queue close to the socket.
+const SEAL_CHUNK: u64 = 65536
 /// Screenshot frames: about 15 fps after input or change, backing off to 2 fps on a still page.
 const SHOT_FAST_NS: u64 = 66_000_000
 const SHOT_SLOW_NS: u64 = 500_000_000
@@ -488,6 +524,8 @@ fn run(cfg: Config, notice: str) needs { std.sys.Host, std.os.Libc }
     }
     if url_denied(cfg.start_url, cfg.allow_private) is .Some(why) { fail DaemonError { why: "--url: $why" } }
     let token: str = load_or_create_token(cfg.token_file)?
+    let keys: TlsKeys = tls_keys(token)?
+    defer close_keys(move keys)
     let caps: Capabilities = documented_capabilities(cfg.engine)
     if cfg.frames is .Some(f) { caps.frames = f }
     let chrome: Chrome = match cfg.engine {
@@ -610,7 +648,7 @@ fn run(cfg: Config, notice: str) needs { std.sys.Host, std.os.Libc }
     let fatal: str = ""
     let outcome: u8 = loop {
         let r: u8 = try {
-            step(mut poller, listener, mut tail, mut cdp, mut s, mut adapt, mut clients, mut next_id, mut events, sig, mut chrome, mut token, mut db)?
+            step(mut poller, listener, mut tail, mut cdp, mut s, mut adapt, mut clients, mut next_id, mut events, sig, mut chrome, mut token, mut keys, mut db)?
         } catch {
             DaemonError { why } => { fatal = why; 3 },
             std.sys.IoError { kind, path } => { fatal = "io error: ${std.text.show(kind)} $path"; 3 },
@@ -662,6 +700,7 @@ fn step(
     sig: std.sys.SignalWatcher,
     mut chrome: Chrome,
     mut token: str,
+    mut keys: TlsKeys,
     mut db: bsqlite.Database,
 ) -> u8 needs { std.sys.Host, std.os.Libc }
     fails { DaemonError, std.sys.IoError, http.WsError, std.os.Errno, std.Malformed, std.json.Bad } {
@@ -673,8 +712,8 @@ fn step(
     for e in events {
         let t: u64 = e.token.raw
         if t == TOKEN_SIGNALS { stop = true }
-        if t == TOKEN_LISTENER { accept_all(listener, false, mut poller, mut clients, mut next_id, s, mut token)? }
-        if t == TOKEN_TAILNET && tail.listeners.len() > 0 { accept_all(tail.listeners[0].fd, true, mut poller, mut clients, mut next_id, s, mut token)? }
+        if t == TOKEN_LISTENER { accept_all(listener, false, mut poller, mut clients, mut next_id, s, mut token, mut keys)? }
+        if t == TOKEN_TAILNET && tail.listeners.len() > 0 { accept_all(tail.listeners[0].fd, true, mut poller, mut clients, mut next_id, s, mut token, mut keys)? }
         if t == TOKEN_CDP {
             msgs.clear()
             cdp.pump(mut msgs)?
@@ -693,7 +732,7 @@ fn step(
     }
     // Replies queued while handling input (PONG, CLIPBOARD) go out now, not at the next tick.
     for i in 0..clients.len() {
-        if !clients[i].dead && clients[i].out_at < clients[i].out.len() { flush(mut clients[i], mut cdp, mut adapt)? }
+        if !clients[i].dead && (clients[i].out_at < clients[i].out.len() || clients[i].sec.pending() > 0) { flush(mut clients[i], mut cdp, mut adapt)? }
     }
     if stop || std.sys.Signals.try_recv(sig)? is .Some(_) { return 1 }
     if chrome.child.try_wait()? is .Some(_) { return 2 }
@@ -773,7 +812,9 @@ fn step(
             let _ = std.sys.Poll.deregister(mut poller, c.fd.borrow().raw_fd()) ?? ()
             if c.authed { log("client ${c.id} gone: ${c.why} after ${s.frames} frames") } else if c.why != "" && c.why != "disconnected" { log("connection ${c.id} closed: ${c.why}") }
             for a in c.acks { acks.push(a.sid) }
-            std.sys.Net.close_quiet(move c.fd)
+            let Client { fd, sec, .. } = c
+            sec.close()
+            std.sys.Net.close_quiet(move fd)
         } else {
             clients.push(c)
         }
@@ -801,7 +842,11 @@ fn step(
 }
 
 fn close_all(move clients: Vec<Client>) needs { std.sys.Net } {
-    for c in move clients { std.sys.Net.close_quiet(move c.fd) }
+    for c in move clients {
+        let Client { fd, sec, .. } = c
+        sec.close()
+        std.sys.Net.close_quiet(move fd)
+    }
 }
 
 /// The index of the authenticated client, if one is connected.
@@ -825,7 +870,7 @@ fn promote(mut cdp: Cdp, mut s: Session, mut adapt: Adapt, mut clients: Vec<Clie
             // Tell it why, so it exits instead of reconnecting and taking over back. Best effort:
             // its queue may hold part of a frame; whatever the socket takes now is sent before close.
             proto.encode_server(proto.ServerMsg.Bye("another client took over"), mut clients[j].out)
-            let _ = std.sys.Net.send_from(clients[j].fd, clients[j].out, clients[j].out_at) ?? 0
+            push_now(mut clients[j])
             // Its unacked frames are acked when it is swept; none of them reach anyone now.
         }
     }
@@ -884,6 +929,7 @@ fn on_readable(mut c: Client, mut cdp: Cdp, mut s: Session, token: str, mut db: 
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process }
     fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
         rx.clear()
         let n: u64 = try { std.sys.Net.recv_upto(c.fd, mut rx, 65536)? } catch {
@@ -899,8 +945,36 @@ fn on_readable(mut c: Client, mut cdp: Cdp, mut s: Session, token: str, mut db: 
             c.why = "disconnected"
             return false
         }
-        c.dec.push(rx.view_of())
+        if !c.tls_checked {
+            c.tls_checked = true
+            // 0x16 starts a TLS handshake record. Anything else is a client from before TLS:
+            // tell it in its own (plaintext) protocol, then hang up.
+            if rx.view_of()[0] != 0x16 {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                proto.encode_server(proto.ServerMsg.Reject { why: "this offsited encrypts its connection (TLS); update this client" }, mut out)
+                let _ = std.sys.Net.send_from(c.fd, out, 0) ?? 0
+                c.dead = true
+                c.why = "rejected: a client from before TLS"
+                return false
+            }
+        }
+        plain.clear()
+        c.sec.feed(rx.view_of(), mut plain) catch {
+            proto.SecureError { why } => {
+                c.dead = true
+                c.why = why
+                return false
+            },
+        }
+        if plain.len() > 0 { c.dec.push(plain.view_of()) }
+        if c.sec.peer_closed {
+            c.dead = true
+            c.why = "disconnected"
+        }
     }
+    // A connection on the bootstrap CA has not been shown the server holds the token, so the
+    // client sends none there; one that did anyway is not let in by it.
+    let boot: bool = c.sec.alpn == proto.ALPN_BOOT
     let became_authed: bool = false
     loop {
         let next: Option<proto.Message> = try { c.dec.next()? } catch {
@@ -925,7 +999,7 @@ fn on_readable(mut c: Client, mut cdp: Cdp, mut s: Session, token: str, mut db: 
                         reject(mut c, "protocol version $version, daemon speaks ${proto.VERSION}")
                         false
                     } else {
-                        match admission(c, s, token, got) {
+                        match admission(c, s, token, if boot { "" } else { got }) {
                             Admit.Token => true,
                             Admit.Owner => {
                                 // Tailscale vouches for it: one of this machine's owner's devices.
@@ -945,7 +1019,7 @@ fn on_readable(mut c: Client, mut cdp: Cdp, mut s: Session, token: str, mut db: 
                     if version != proto.VERSION {
                         reject(mut c, "protocol version $version, daemon speaks ${proto.VERSION}")
                     } else {
-                        match admission(c, s, token, got) {
+                        match admission(c, s, token, if boot { "" } else { got }) {
                             Admit.Refused(why) => reject(mut c, why),
                             a => {
                                 let how: str = if a is Admit.Token { "the token matches" } else { "a device of this machine's Tailscale user (gets the token on connect)" }
@@ -1009,7 +1083,7 @@ fn on_readable(mut c: Client, mut cdp: Cdp, mut s: Session, token: str, mut db: 
 
 /// Takes every pending connection on `listener`. Ones on the Tailscale listener remember the
 /// peer's address, so the handshake can ask Tailscale whose device it is.
-fn accept_all(listener: std.os.Fd, tailnet: bool, mut poller: std.sys.Poller, mut clients: Vec<Client>, mut next_id: u64, s: Session, mut token: str)
+fn accept_all(listener: std.os.Fd, tailnet: bool, mut poller: std.sys.Poller, mut clients: Vec<Client>, mut next_id: u64, s: Session, mut token: str, mut keys: TlsKeys)
     needs { std.sys.Host, std.os.Libc }
     fails { std.sys.IoError } {
     loop {
@@ -1025,10 +1099,30 @@ fn accept_all(listener: std.os.Fd, tailnet: bool, mut poller: std.sys.Poller, mu
         }
         // `token rotate` rewrites the file; a new connection is checked against what it holds now.
         if reload_token(s.token_file) is .Some(t) { token = t }
+        if keys.token != token {
+            // A rotated token: new TLS keys, so clients with the old one cannot verify this server.
+            match try tls_keys(token) {
+                .Ok(k) => {
+                    let old: TlsKeys = std.mem.replace(mut keys, move k)
+                    close_keys(move old)
+                    log("token changed: new TLS keys")
+                },
+                .Err(DaemonError { why }) => log("cannot make TLS keys for the new token: $why"),
+            }
+        }
         let peer: str = if tailnet { peer_of(fd) } else { "" }
         let id: u64 = next_id
         next_id += 1
-        clients.push(Client { id, fd, since: std.sys.Clock.now(), peer })
+        // Each handshake needs fresh randomness; never a fixed fallback.
+        let got: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(32)?) } catch { _ => .None }
+        let .Some(r) = got else {
+            log("refusing connection: no randomness for its TLS handshake")
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let seed: [u8; 32] = [0; 32]
+        for i in 0..32 { seed[i] = r[i] }
+        clients.push(Client { id, fd, sec: proto.Secure.server(keys.srv, seed), since: std.sys.Clock.now(), peer })
         let last: u64 = clients.len() - 1
         std.sys.Net.set_nonblocking(clients[last].fd, true)?
         std.sys.Poll.register(mut poller, clients[last].fd.borrow().raw_fd(), std.sys.Token { raw: id }, readable())?
@@ -1102,10 +1196,9 @@ fn reject(mut c: Client, why: str) needs { std.sys.Net } {
 
 /// Sends `m` and drops the connection, logging `why`.
 fn say_and_close(mut c: Client, m: proto.ServerMsg, why: str) needs { std.sys.Net } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    proto.encode_server(m, mut out)
+    proto.encode_server(m, mut c.out)
     // Best effort: the socket is fresh, so this small write fits its buffer.
-    let _ = std.sys.Net.send_from(c.fd, out, 0) ?? 0
+    push_now(mut c)
     c.dead = true
     c.why = why.clone()
 }
@@ -1290,27 +1383,41 @@ fn take_req(mut reqs: Vec<PendingReq>, cmd: u64) -> u32 {
     found
 }
 
-/// Writes as much of the client's send queue as its socket takes, acking frames that are now
-/// fully handed over. Arms write-readiness while bytes remain.
+/// Writes as much of the client's send queue as its socket takes: plaintext is sealed into TLS
+/// records only once the last ones are in the kernel, so the queue (and frame acks) still
+/// follow the socket. Acks frames now fully handed over. Arms write-readiness while bytes remain.
 fn flush(mut c: Client, mut cdp: Cdp, mut adapt: Adapt)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, DaemonError, http.WsError, std.os.Errno } {
     loop {
-        if c.out_at >= c.out.len() { break }
-        let n: u64 = try { std.sys.Net.send_from(c.fd, c.out, c.out_at)? } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => break,
-            std.sys.IoError { kind, .. } => {
+        if c.sec.pending() > 0 {
+            let n: u64 = try { std.sys.Net.send_from(c.fd, c.sec.out, c.sec.out_at)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => break,
+                std.sys.IoError { kind, .. } => {
+                    c.dead = true
+                    c.why = "write failed: ${std.text.show(kind)}"
+                    return
+                },
+            }
+            if n == 0 { break }
+            c.sec.sent(n)
+            continue
+        }
+        if c.out_at >= c.out.len() || !c.sec.is_open() { break }
+        let end: u64 = std.num.min(c.out.len(), c.out_at + SEAL_CHUNK)
+        c.sec.seal(c.out.view_of()[c.out_at..end]) catch {
+            proto.SecureError { why } => {
                 c.dead = true
-                c.why = "write failed: ${std.text.show(kind)}"
+                c.why = why
                 return
             },
         }
-        if n == 0 { break }
-        c.out_at += n
+        c.out_at = end
     }
+    let drained: bool = c.sec.pending() == 0
     let keep: Vec<PendingAck> = []
     for a in c.acks {
-        if a.end <= c.out_at {
+        if a.end <= c.out_at && drained {
             let _ = cdp.send("Page.screencastFrameAck", "{\"sessionId\":${a.sid}}", true)?
         } else {
             keep.push(a)
@@ -1318,7 +1425,7 @@ fn flush(mut c: Client, mut cdp: Cdp, mut adapt: Adapt)
     }
     c.acks = keep
     let now: u64 = std.sys.Clock.now()
-    if c.out_at >= c.out.len() {
+    if c.out_at >= c.out.len() && drained {
         c.out.clear()
         c.out_at = 0
         if c.busy_since > 0 {
@@ -1910,4 +2017,17 @@ fn first_sending(list: Vec<Download>) -> Option<u64> {
         if list[i].phase == .Sending { return .Some(i) }
     }
     .None
+}
+
+/// Best effort, for a last message before closing: seals what is queued and hands the socket
+/// what it takes now.
+fn push_now(mut c: Client) needs { std.sys.Net } {
+    if c.sec.is_open() && c.out_at < c.out.len() {
+        let ok: bool = try { c.sec.seal(c.out.view_of()[c.out_at..c.out.len()])?; true } catch { proto.SecureError { .. } => false }
+        if ok { c.out_at = c.out.len() }
+    }
+    if c.sec.pending() > 0 {
+        let n: u64 = std.sys.Net.send_from(c.fd, c.sec.out, c.sec.out_at) ?? 0
+        c.sec.sent(n)
+    }
 }

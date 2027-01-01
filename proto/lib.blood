@@ -1,6 +1,7 @@
 namespace proto
 
-// Offsite wire protocol, version 3. One TCP stream, client <-> offsited.
+// Offsite wire protocol, version 4. One TCP stream, client <-> offsited, inside TLS 1.3 from the
+// first byte (secure.blood).
 //
 //   message = len: u32 LE (kind + body) | kind: u8 | body
 //
@@ -11,7 +12,8 @@ namespace proto
 /// 2: TABS carries each tab's loading state; NAV has Search.
 /// 3: REQ / DONE / FAILED request ids; FRAME names its tab and viewport revision; SEEN; PAIR and
 /// TOKEN for Tailscale direct connections.
-pub const VERSION: u16 = 3
+/// 4: the whole connection inside TLS 1.3 (secure.blood).
+pub const VERSION: u16 = 4
 
 // Client -> daemon.
 pub const HELLO: u8 = 1

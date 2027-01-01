@@ -23,7 +23,7 @@ fn others_bits(p: str) -> u16 needs { std.sys.Fs } {
 
 /// `doctor [HOST] [--token-file PATH]`: exit 1 when something would stop `offsite HOST` working.
 pub fn doctor(args: Vec<str>, home: str) -> u8
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     let fails: u64 = 0
     let host: str = ""
     let token_file: str = std.path.join(home, ".offsite/token")
@@ -146,7 +146,7 @@ fn tunnel_hint(why: str, host: str) -> str {
 }
 
 /// Asks offsited at `addr` whether `token` (or this device) gets in, and reports its answer.
-fn check_daemon(mut fails: u64, addr: str, token: str, label: str) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+fn check_daemon(mut fails: u64, addr: str, token: str, label: str) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Random } {
     let said: str = try { Link.check(addr, token)? } catch { LinkError { why, .. } => {
         report(mut fails, .Fail, why)
         return

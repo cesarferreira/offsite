@@ -4,14 +4,14 @@
 
 | Path | What |
 |---|---|
-| `proto/` | Wire protocol (version 3) shared by both sides: typed client and daemon messages, framing, handshake |
+| `proto/` | Wire protocol (version 4) shared by both sides: typed client and daemon messages, framing, handshake; `secure.blood` is the TLS layer |
 | `offsited/` | Daemon: launches Chromium, speaks CDP over WebSocket, keeps the tabs, screencasts the shown one to one authenticated client, translates input, adapts JPEG quality |
 | `offsite/` | Client: `connect` (native window via `pkg/ui`), `pair`, `doctor`, `server` (runs offsited), and `probe` (headless measurement harness); `tailnet.blood` finds the server through `tailscale status` |
 | `offsited/tailnet.blood` | The daemon's Tailscale address, `whois` owner checks, pairing codes |
 | `scripts/` | `build.sh` (both binaries into `bin/`, unit tests), `install.sh` (curl installer), `install-daemon.sh` (launchd / systemd service), `make-app.sh` (macOS app) |
 
 ```
-offsite (client)  --TCP: HELLO/PAIR/CHECK, MOUSE, KEY, REQ(NAV, TAB_*...), SEEN, VIEWPORT-->  offsited  --CDP/WebSocket-->  Chromium (headless)
+offsite (client)  --TLS over TCP: HELLO/PAIR/CHECK, MOUSE, KEY, REQ(NAV, TAB_*...), SEEN, VIEWPORT-->  offsited  --CDP/WebSocket-->  Chromium (headless)
                     <--TOKEN, WELCOME, FRAME, DONE/FAILED, URL, TITLE, TABS, DOWNLOAD, FILE, BYE--     <--screencastFrame--
 ```
 
@@ -21,7 +21,24 @@ Every message is `u32 length | u8 kind | body`, with little-endian fields and le
 UTF-8 strings (`proto/lib.blood`). The client's first message must be HELLO with the protocol
 version and the token (or PAIR or CHECK, below). The daemon answers WELCOME, or REJECT and closes. Unknown kinds are
 skipped, so either side can add messages. A version mismatch is refused with REJECT rather than
-half-understood; the current version is 3.
+half-understood; the current version is 4.
+
+### TLS
+
+Since version 4 the whole stream is TLS 1.3 (`proto/secure.blood`, over Blood's `pkg/tls`), from
+the first byte. Both ends derive a P-256 CA from the token (ECDSA signing is deterministic, so they
+write identical certificates); the daemon issues a leaf for `offsited` from it under a key it draws
+at start, and the client trusts only that CA. Without a token the client uses SNI
+`bootstrap.offsited` and ALPN `offsite/4-bootstrap`, verified against a CA derived from a public
+constant: encrypted, not authenticated. The daemon reads the ALPN, and never admits a connection
+by token on the bootstrap CA; the client never sends one there. A client whose token no longer
+verifies the server (rotated) retries on the bootstrap CA without it, so a device of the server's
+own Tailscale user is handed the new token. A first byte that is not a TLS record gets a plaintext
+REJECT telling an older client to update.
+
+The daemon keeps plaintext in each client's send queue and seals it into TLS records (64 KiB at a
+time) only once the previous records are in the kernel, so screencast acks still follow the
+socket.
 
 ### Getting in
 

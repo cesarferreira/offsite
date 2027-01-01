@@ -69,7 +69,7 @@ pub fn centre_brightness(jpeg: [u8]) -> u64 {
 }
 
 pub fn probe(cfg: ProbeConfig) -> str
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random }
     fails { std.sys.IoError, proto.TooLarge, LinkError } {
     let r: str = "# Offsite probe\n\ndaemon: ${cfg.addr}\n\n"
     let (l, _) = Link.connect(cfg.addr, load_token(cfg.token_file)?)?

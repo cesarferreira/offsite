@@ -278,7 +278,7 @@ const RECONNECT_MAX_NS: u64 = 5_000_000_000
 /// Opens the client window and runs until it is closed, reconnecting when the link drops.
 /// Returns the exit status.
 pub fn run_window(cfg: WindowConfig) -> u8
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, std.sys.Random }
     fails { LinkError } {
     let token: str = load_token(cfg.token_file) catch {
         LinkError { why, fatal } => {
@@ -294,7 +294,7 @@ pub fn run_window(cfg: WindowConfig) -> u8
 }
 
 fn run_window_with(cfg: WindowConfig, first_token: str) -> u8
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, std.sys.Random }
     fails { LinkError } {
     let token: str = first_token.clone()
     let width: f32 = 1280.0
@@ -391,7 +391,7 @@ fn note_resize(mut st: WinState, e: ui.engine.HostEvent) needs { std.sys.Clock }
 /// One connection through a fresh SSH tunnel, closed when the connection ends. A tunnel that
 /// dies drops the connection, which the caller retries like any other.
 fn serve_tunnelled(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowConfig, token: str) -> Outcome
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, ui.WindowHost } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, ui.WindowHost, std.sys.Random } {
     st.app.status = "opening ssh tunnel to ${cfg.ssh}"
     w.invalidate()
     let kind: ui.engine.FrameKind = w.step_host(st.app, mut sh)
@@ -407,7 +407,7 @@ fn serve_tunnelled(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cf
 
 /// One connection: connect, stream until it ends, say how.
 fn serve(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowConfig, token: str) -> Outcome
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, ui.WindowHost } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, ui.WindowHost, std.sys.Random } {
     let (l, welcome) = Link.connect(cfg.addr, token) catch {
         LinkError { why, fatal } => return if fatal { Outcome.Ended(why) } else { Outcome.Lost(why) },
     }

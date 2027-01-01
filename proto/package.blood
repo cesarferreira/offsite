@@ -1,4 +1,9 @@
 Package {
     name: "proto"
     version: "0.1.0"
+    // TLS for the connection (secure.blood). Pure Blood; .Fs only because pkg/tls declares it for
+    // the system trust store, which proto never reads.
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
 }

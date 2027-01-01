@@ -1,0 +1,260 @@
+namespace proto
+
+// TLS 1.3 around the whole connection, so nothing on either machine below the two programs
+// (a network filter, a packet capture on the Tailscale interface) reads frames, addresses,
+// typing or the token. WireGuard still carries it between the machines.
+//
+// No certificate files: both ends derive the same certificate authority from a secret they
+// share, and the server issues itself a leaf from it at start.
+//
+// - With the token, the CA comes from the token: only a holder of the token can be the server.
+// - Without it (a device's first connection, pairing, `offsite doctor` before there is a
+//   token) the CA comes from a fixed public secret. That still encrypts against anyone only
+//   reading, since the session keys come from an ephemeral key exchange, but it does not prove
+//   who the server is. The client never sends the token over such a connection.
+//
+// The connection says which it is by ALPN, so the daemon knows too.
+//
+// pkg/tls is pre-alpha and unaudited (its README says not to use it in production).
+
+/// The name every leaf is issued for and every client checks, whatever address it dialled.
+pub const TLS_NAME: str = "offsited"
+pub const TLS_BOOT_NAME: str = "bootstrap.offsited"
+pub const ALPN_TOKEN: str = "offsite/4"
+pub const ALPN_BOOT: str = "offsite/4-bootstrap"
+/// Public on purpose: it only has to encrypt, not prove anything.
+pub const BOOT_SECRET: str = "offsite bootstrap CA, public by design"
+
+/// 2020-01-01 to 2099-12-31: fixed, so both ends write the same CA, and wide, so clock skew never
+/// breaks a connection.
+fn validity() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_577_836_800 * 1_000_000_000 },
+        not_after: std.time.Timestamp { ns: 4_102_358_400 * 1_000_000_000 },
+    }
+}
+
+/// SHA-256 of `label` and `secret`, with a counter for the rare digest that is not a valid key.
+fn derive32(label: str, secret: str, n: u8) -> [u8; 32] {
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    data.push_bytes(std.bytes.of_str(label).view_of())
+    data.push_byte(n)
+    data.push_bytes(std.bytes.of_str(secret).view_of())
+    let out: [u8; 32] = [0; 32]
+    std.crypto.sha256_into(data.view_of(), mut out)
+    out
+}
+
+/// The CA certificate (DER) and its key for `secret`. The same secret gives the same bytes on
+/// both machines: the key is derived and ECDSA signing here is deterministic (RFC 6979).
+pub fn tls_ca(secret: str) -> (Vec<u8>, [u8; 32]) fails { tls.CertWriteError } {
+    loop (n: u8 = 0) {
+        let key: [u8; 32] = derive32("offsite ca key", secret, n)
+        let serial: [u8; 16] = [0; 16]
+        let s: [u8; 32] = derive32("offsite ca serial", secret, 0)
+        for i in 0..16 { serial[i] = s[i] }
+        // A positive, nonzero serial.
+        serial[0] = (serial[0] & 0x7f) | 0x01
+        let der: Vec<u8> = try {
+            tls.cert_ca_p256(tls.CertAuthority { common_name: "Offsite", key, serial, validity: validity() })?
+        } catch {
+            tls.CertWriteError.BadKey if n < 8 => continue(n + 1),
+            e => fail e,
+        }
+        break (der, key)
+    }
+}
+
+/// How a client connects: with the token's CA, or the bootstrap CA when it has no token.
+pub fn tls_client_config(token: str) -> tls.ClientConfig fails { SecureError } {
+    let boot: bool = token == ""
+    let (der, key) = tls_ca(if boot { BOOT_SECRET } else { token }) catch { e => fail SecureError { why: "cannot make the TLS CA: ${std.text.show(e)}" } }
+    let _ = key
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(der.view_of()) catch { _ => fail SecureError { why: "the TLS CA was refused as a trust anchor" } }
+    let name: tls.ServerName = tls.ServerName.parse(if boot { TLS_BOOT_NAME } else { TLS_NAME }) catch { _ => fail SecureError { why: "bad TLS server name" } }
+    tls.ClientConfig { server_name: name, roots, alpn: [if boot { ALPN_BOOT } else { ALPN_TOKEN }] }
+}
+
+/// The daemon's TLS config: a leaf from the token's CA and one from the bootstrap CA, both under
+/// `leaf_key` (32 random bytes; retried by the caller when it is not a valid key).
+pub fn tls_server_config(token: str, leaf_key: [u8; 32], serial: [u8; 16]) -> tls.ServerConfig fails { SecureError } {
+    let mine: tls.ServerIdentity = tls_identity(token, TLS_NAME, leaf_key, serial)?
+    errdefer mine.wipe()
+    let boot: tls.ServerIdentity = tls_identity(BOOT_SECRET, TLS_BOOT_NAME, leaf_key, serial)?
+    let ids: Vec<tls.ServerIdentity> = Vec.new_linear<tls.ServerIdentity>()
+    ids.push_linear(move mine)
+    ids.push_linear(move boot)
+    tls.ServerConfig { identities: ids, alpn: [ALPN_TOKEN, ALPN_BOOT] }
+}
+
+/// A leaf for `name` issued by `secret`'s CA, as a server identity (chain: leaf, then the CA).
+fn tls_identity(secret: str, name: str, leaf_key: [u8; 32], serial: [u8; 16]) -> tls.ServerIdentity fails { SecureError } {
+    let (ca, ca_key) = tls_ca(secret) catch { e => fail SecureError { why: "cannot make the TLS CA: ${std.text.show(e)}" } }
+    let leaf: Vec<u8> = tls.cert_leaf_p256(name, validity(), ca.view_of(), ca_key, leaf_key, serial) catch { e => fail SecureError { why: "cannot issue the TLS certificate: ${std.text.show(e)}" } }
+    let chain: std.bytes.Bytes = std.bytes.Bytes.new()
+    chain.push_bytes(tls.cert_pem(leaf.view_of()).view_of())
+    chain.push_bytes(tls.cert_pem(ca.view_of()).view_of())
+    let key_pem: Vec<u8> = tls.p256_pkcs8_pem(leaf_key) catch { e => fail SecureError { why: "bad TLS key: ${std.text.show(e)}" } }
+    tls.ServerIdentity.from_pem(chain.view_of(), key_pem.view_of(), [name.clone()]) catch { e => fail SecureError { why: "bad TLS identity: ${std.text.show(e)}" } }
+}
+
+/// Why a secure connection failed.
+pub struct SecureError { pub why: str }
+
+enum SecureState {
+    Idle,
+    ClientHs(tls.TlsHandshake),
+    ServerHs(tls.ServerHandshake),
+    Open(tls.Session),
+}
+
+/// One end of a TLS connection over bytes the caller moves: received bytes go in with `feed`,
+/// `out` holds what must be sent (from `out_at` on). Plaintext comes out of `feed` and goes in
+/// with `seal`. Holds the linear handshake or session, so one `close` releases everything.
+pub struct Secure {
+    priv state: SecureState,
+    priv rx: std.bytes.Bytes,
+    /// Encrypted bytes to send: `out[out_at..]`.
+    pub out: std.bytes.Bytes,
+    pub out_at: u64 = 0,
+    /// The negotiated ALPN once open: ALPN_TOKEN or ALPN_BOOT.
+    pub alpn: str = "",
+    /// The peer closed the session (close_notify).
+    pub peer_closed: bool = false,
+}
+
+/// A client end; its ClientHello is in `out` at once.
+pub fn Secure.client(move cfg: tls.ClientConfig, seed: [u8; 32], now: std.time.Timestamp) -> Secure fails { SecureError } {
+    let s: Secure = Secure { state: SecureState.ClientHs(tls.TlsHandshake.client(move cfg, seed, now)), rx: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() }
+    let none: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.feed([], mut none) catch { e => { s.close(); fail e } }
+    s
+}
+
+/// A server end, waiting for the ClientHello.
+pub fn Secure.server(srv: tls.TlsServer, seed: [u8; 32]) -> Secure {
+    Secure { state: SecureState.ServerHs(srv.handshake(seed)), rx: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() }
+}
+
+pub fn Secure.is_open(s: Secure) -> bool {
+    s.state is SecureState.Open(_)
+}
+
+/// Bytes waiting to be sent.
+pub fn Secure.pending(s: Secure) -> u64 {
+    s.out.len() - s.out_at
+}
+
+/// Marks `n` bytes of `out` as sent, and empties it once all of it is.
+pub fn Secure.sent(mut s: Secure, n: u64) {
+    s.out_at += n
+    if s.out_at >= s.out.len() {
+        s.out.clear()
+        s.out_at = 0
+    }
+}
+
+/// Takes received bytes: advances the handshake, or appends the plaintext they complete to
+/// `plain`. Anything to answer lands in `out`.
+pub fn Secure.feed(mut s: Secure, data: [u8], mut plain: std.bytes.Bytes) fails { SecureError } {
+    s.rx.push_bytes(data)
+    loop {
+        let st: SecureState = std.mem.replace(mut s.state, SecureState.Idle)
+        match move st {
+            SecureState.Idle => fail SecureError { why: "the TLS session is closed" },
+            SecureState.ClientHs(hs) => {
+                let before: u64 = s.rx.len()
+                match try hs.step(mut s.rx, mut s.out) {
+                    .Ok(tls.Progress.NeedMore { hs: h }) => {
+                        s.put(SecureState.ClientHs(h))
+                        if s.rx.len() == before || s.rx.is_empty() { return }
+                    },
+                    .Ok(tls.Progress.Established { session, peer }) => {
+                        s.alpn = peer.alpn ?? ""
+                        s.put(SecureState.Open(session))
+                    },
+                    .Err(e) => fail SecureError { why: "TLS handshake failed: ${std.text.show(e)}" },
+                }
+            },
+            SecureState.ServerHs(hs) => {
+                let before: u64 = s.rx.len()
+                match try hs.step(mut s.rx, mut s.out) {
+                    .Ok(tls.ServerProgress.NeedMore { hs: h }) => {
+                        s.put(SecureState.ServerHs(h))
+                        if s.rx.len() == before || s.rx.is_empty() { return }
+                    },
+                    .Ok(tls.ServerProgress.Established { session, peer }) => {
+                        s.alpn = peer.alpn ?? ""
+                        s.put(SecureState.Open(session))
+                    },
+                    .Err(e) => fail SecureError { why: "TLS handshake failed: ${std.text.show(e)}" },
+                }
+            },
+            SecureState.Open(sess) => {
+                match try sess.open(mut s.rx, mut plain, mut s.out) {
+                    .Ok(tls.Opened.NeedMore) => {
+                        s.put(SecureState.Open(sess))
+                        return
+                    },
+                    .Ok(tls.Opened.PeerClosed) => {
+                        s.peer_closed = true
+                        sess.close_notify(mut s.out)
+                        return
+                    },
+                    .Ok(_) => s.put(SecureState.Open(sess)),
+                    .Err(e) => {
+                        sess.abort()
+                        fail SecureError { why: "TLS record refused: ${std.text.show(e)}" }
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Puts `st` back in place of the Idle the caller took out.
+fn Secure.put(mut s: Secure, move st: SecureState) {
+    let old: SecureState = std.mem.replace(mut s.state, move st)
+    release(move old)
+}
+
+fn release(move st: SecureState) {
+    match move st {
+        SecureState.Idle => {},
+        SecureState.ClientHs(hs) => { let _ = hs.abort() },
+        SecureState.ServerHs(hs) => { let _ = hs.abort() },
+        SecureState.Open(sess) => sess.abort(),
+    }
+}
+
+/// Encrypts `plain` into `out`, in records of at most 16 KiB.
+pub fn Secure.seal(mut s: Secure, plain: [u8]) fails { SecureError } {
+    let st: SecureState = std.mem.replace(mut s.state, SecureState.Idle)
+    match move st {
+        SecureState.Open(sess) => {
+            s.out.reserve(tls.sealed_len(plain.len))
+            match sess.seal(plain, mut s.out) {
+                .Ok(()) => s.put(SecureState.Open(sess)),
+                .Err(e) => {
+                    sess.abort()
+                    fail SecureError { why: "TLS seal failed: ${std.text.show(e)}" }
+                },
+            }
+        },
+        other => {
+            release(move other)
+            fail SecureError { why: "TLS is not open yet" }
+        },
+    }
+}
+
+/// Ends the session: a close_notify goes into `out` when open (best effort to send), and every
+/// key is wiped.
+pub fn Secure.close(move s: Secure) {
+    let Secure { state, out, .. } = s
+    match move state {
+        SecureState.Open(sess) => sess.close_notify(mut out),
+        other => release(move other),
+    }
+}

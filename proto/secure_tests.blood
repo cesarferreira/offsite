@@ -1,0 +1,83 @@
+namespace proto
+
+const T_TOKEN: str = "3f9a0c1e5b7d2a4c6e8f0a1b3c5d7e9f1a2b3c4d5e6f708192a3b4c5d6e7f809"
+const T_NOW: i64 = 1_767_225_600
+
+fn t_leaf_key() -> [u8; 32] {
+    let k: [u8; 32] = [7; 32]
+    k[0] = 0x11
+    k
+}
+
+/// Shuttles bytes between `a` and `b` until neither has anything to send.
+fn t_pump(mut a: Secure, mut b: Secure, mut a_plain: std.bytes.Bytes, mut b_plain: std.bytes.Bytes) fails { SecureError } {
+    loop (n: u64 = 0) {
+        if a.pending() == 0 && b.pending() == 0 { break }
+        if n > 16 { fail SecureError { why: "no progress" } }
+        if a.pending() > 0 {
+            let bytes: Vec<u8> = a.out.view_of()[a.out_at..a.out.len()].to_vec()
+            a.sent(bytes.len())
+            b.feed(bytes.view_of(), mut b_plain)?
+        }
+        if b.pending() > 0 {
+            let bytes: Vec<u8> = b.out.view_of()[b.out_at..b.out.len()].to_vec()
+            b.sent(bytes.len())
+            a.feed(bytes.view_of(), mut a_plain)?
+        }
+        continue(n + 1)
+    }
+}
+
+/// Connects a client holding `client_token` to a server holding `server_token`, then sends `msg`
+/// each way. Returns (what the client read, what the server read, the ALPN the server saw).
+fn t_session(server_token: str, client_token: str, msg: str) -> (str, str, str) fails { SecureError } {
+    let cfg: tls.ServerConfig = tls_server_config(server_token, t_leaf_key(), [1; 16])?
+    let srv: tls.TlsServer = tls.TlsServer.from_config(move cfg) catch { e => fail SecureError { why: std.text.show(e) } }
+    defer srv.close()
+    let ccfg: tls.ClientConfig = tls_client_config(client_token)?
+    let c: Secure = Secure.client(move ccfg, [3; 32], std.time.Timestamp { ns: T_NOW * 1_000_000_000 })?
+    defer c.close()
+    let s: Secure = Secure.server(srv, [5; 32])
+    defer s.close()
+    let cp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sp: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_pump(mut c, mut s, mut cp, mut sp)?
+    if !c.is_open() || !s.is_open() { fail SecureError { why: "not open" } }
+    s.seal(std.bytes.of_str(msg).view_of())?
+    c.seal(std.bytes.of_str("from the client: $msg").view_of())?
+    t_pump(mut c, mut s, mut cp, mut sp)?
+    (cp.to_str() ?? "", sp.to_str() ?? "", s.alpn.clone())
+}
+
+test "the token's CA is the same on both machines" {
+    let (a, _) = tls_ca(T_TOKEN)?
+    let (b, _) = tls_ca(T_TOKEN)?
+    let (c, _) = tls_ca("another token")?
+    assert a == b
+    assert a != c
+}
+
+test "a client with the token connects, and both ends read what the other sealed" {
+    let (got, back, alpn) = t_session(T_TOKEN, T_TOKEN, "https://example.com/ secret title")?
+    assert got == "https://example.com/ secret title"
+    assert back == "from the client: https://example.com/ secret title"
+    assert alpn == ALPN_TOKEN
+}
+
+test "a client without a token connects on the bootstrap CA, and the server can tell" {
+    let (got, _, alpn) = t_session(T_TOKEN, "", "hello")?
+    assert got == "hello"
+    assert alpn == ALPN_BOOT
+}
+
+test "a client with another token does not accept the server" {
+    let ok: bool = try { let _ = t_session(T_TOKEN, "a different token", "x")?; true } catch { _ => false }
+    assert !ok
+}
+
+test "a large message survives in 16 KiB records" {
+    let big: str = ""
+    for i in 0..5000 { big.push("frame bytes $i ") }
+    let (got, _, _) = t_session(T_TOKEN, T_TOKEN, big)?
+    assert got == big
+}

@@ -82,7 +82,7 @@ make install-daemon ARGS="--blood-browser $HOME/bin/blood-browser"
 
 This copies `offsited` to `~/.local/bin`, starts it now and at every login, and restarts it if it
 exits. It listens on `127.0.0.1:7330` and on the machine's Tailscale address, never on a plain LAN
-address (WireGuard encrypts the tailnet; Offsite has no encryption of its own). Check it:
+address (WireGuard encrypts the tailnet, and Offsite wraps its own connection in TLS). Check it:
 
 ```sh
 ~/.local/bin/offsited doctor
@@ -309,7 +309,7 @@ How the protocol, the daemon loop, tabs and downloads work in detail:
 
 ## Privacy
 
-Pages are fetched by the server. The client machine's network sees only the encrypted connection to the server (Tailscale or SSH): no DNS
+Pages are fetched by the server. The client machine's network sees only the encrypted connection to the server (TLS inside Tailscale or SSH): no DNS
 lookups, no connections to sites, no cookies. The client receives frames plus the current tab's URL
 and title, keeps them in memory only, and writes no history, cache or cookies. History, bookmarks
 and tabs live in the server's database. Neither side logs URLs or titles.
@@ -318,16 +318,33 @@ Limits:
 
 - Anything that can see the screen or the client process can see the page: screen recording, an
   MDM agent or device administrator, accessibility tools, swap or a memory dump. Hiding activity
-  from the machine's administrator is not a goal.
+  from the machine's administrator is not a goal. TLS keeps network-level observers on the client
+  machine (a network filter or endpoint agent reading app traffic, a capture on the Tailscale
+  interface) from reading the connection; they still see that it exists, and when and how much.
 - Clipboard copies, and downloads you explicitly save, land on the client.
 
 ## Security
 
-Offsite does no cryptography of its own; the network does. The daemon listens on loopback and,
-with `--tailscale`, on the machine's Tailscale address, where WireGuard encrypts every connection
-and only devices on your tailnet can reach it. It never listens on a plain LAN address (a
-non-loopback `--listen` is refused without `--allow-remote-listen`). Over SSH, OpenSSH does the
-encryption and authentication.
+The daemon listens on loopback and, with `--tailscale`, on the machine's Tailscale address, where
+WireGuard encrypts every connection and only devices on your tailnet can reach it. It never
+listens on a plain LAN address (a non-loopback `--listen` is refused without
+`--allow-remote-listen`). Over SSH, OpenSSH encrypts and authenticates the tunnel.
+
+Inside that, the whole Offsite connection is TLS 1.3 from the first byte, so nothing on either
+machine below the two programs can read it (WireGuard and SSH decrypt on the machine itself). There
+are no certificate files: both ends derive the same certificate authority from the token, and the
+daemon issues itself a certificate from it at start, so only a server holding your token passes
+the client's check. A device without the token yet (its first Tailscale connection, pairing)
+connects on a fixed public CA instead: still encrypted against anyone only reading, but not proof
+of who the server is, so the client never sends a token over it. The client also falls back to
+that when the server fails the token check (a rotated token), without its token; a device of the
+server's own Tailscale user is then handed the new one. Rotating the token (`offsited token
+rotate`) rotates the TLS keys.
+
+> [!WARNING]
+> The TLS implementation is Blood's `pkg/tls`, which its authors describe as pre-alpha and
+> unaudited. It is a layer on top of WireGuard or SSH, which remain the audited protection between
+> the machines.
 
 Who gets in:
 

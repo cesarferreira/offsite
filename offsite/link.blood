@@ -1,10 +1,13 @@
 namespace offsite
 
-/// The client's end of the daemon connection: typed messages in and out.
+/// The client's end of the daemon connection: typed messages in and out, inside TLS
+/// (proto/secure.blood) from the first byte.
 pub struct Link {
     pub fd: std.os.Fd,
+    priv sec: proto.Secure,
     priv dec: proto.Decoder,
     priv buf: std.bytes.Bytes,
+    priv plain: std.bytes.Bytes,
     priv out: std.bytes.Bytes,
     pub bytes_in: u64,
 }
@@ -38,23 +41,45 @@ pub fn load_token(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Li
 
 /// Connects and authenticates. Fails with the daemon's reason when it refuses.
 pub fn Link.connect(addr: str, token: str) -> (Link, Welcome)
-    needs { std.sys.Net, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { LinkError } {
     Link.open(addr, proto.ClientMsg.Hello { version: proto.VERSION, token: token.clone() })?
 }
 
+/// The token `first` carries ("" for PAIR): it picks the TLS CA the server must prove.
+fn token_in(m: proto.ClientMsg) -> str {
+    match m {
+        proto.ClientMsg.Hello { token, .. } => token.clone(),
+        proto.ClientMsg.Check { token, .. } => token.clone(),
+        _ => "",
+    }
+}
+
+/// `first` with its token taken out, for a connection on the bootstrap CA: the token is never
+/// sent to a server that has not proved it holds it.
+fn without_token(m: proto.ClientMsg) -> proto.ClientMsg {
+    match m {
+        proto.ClientMsg.Hello { version, .. } => proto.ClientMsg.Hello { version, token: "" },
+        proto.ClientMsg.Check { version, .. } => proto.ClientMsg.Check { version, token: "" },
+        other => other.clone(),
+    }
+}
+
 /// Connects and sends `first` (HELLO, or PAIR with a pairing code), then waits for WELCOME.
 pub fn Link.open(addr: str, first: proto.ClientMsg) -> (Link, Welcome)
-    needs { std.sys.Net, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { LinkError } {
-    let colon: u64 = addr.find(":") catch { NotFound { .. } => fail LinkError { why: "address must be HOST:PORT" } }
-    let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(addr[0..colon].clone()) catch { _ => fail LinkError { why: "host must be an IPv4 address" } }
-    let port: u64 = std.num.parse_u64(addr[colon + 1..addr.len()].clone()) catch { _ => fail LinkError { why: "bad port" } }
-    let sa: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip, port: port.to_u16() }
-    let fd: std.os.Fd = std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch {
-        std.sys.IoError { kind, .. } => fail LinkError { why: "cannot reach offsited at $addr: ${std.text.show(kind)}" },
+    let token: str = token_in(first)
+    let l: Link = Link.secure(addr, token, 1 << 20) catch {
+        // A server that cannot prove it holds this token: it has a new one (rotated), or it is not
+        // the right server. Connect on the bootstrap CA without the token; a device of the
+        // server's own Tailscale user is handed the current one, anyone else is told to pair.
+        LinkError { why, fatal: false } if token != "" && why.starts_with("TLS") => {
+            let (l, w) = Link.open(addr, without_token(first))?
+            return (l, w)
+        },
+        e => fail e,
     }
-    let l: Link = Link { fd, dec: proto.Decoder.new(), buf: std.bytes.Bytes.with_capacity(1 << 20), out: std.bytes.Bytes.new(), bytes_in: 0 }
     errdefer l.close()
     l.send(first) catch {
         std.sys.IoError { kind, .. } => fail LinkError { why: "handshake failed: ${std.text.show(kind)}" },
@@ -77,14 +102,98 @@ pub fn Link.open(addr: str, first: proto.ClientMsg) -> (Link, Welcome)
     }
 }
 
+/// Opens TCP to `addr` and completes the TLS handshake: on the CA derived from `token`, or the
+/// bootstrap CA when it is "". A failure to verify the server says "TLS ...".
+fn Link.secure(addr: str, token: str, buf_cap: u64) -> Link
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { LinkError } {
+    let colon: u64 = addr.find(":") catch { NotFound { .. } => fail LinkError { why: "address must be HOST:PORT" } }
+    let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(addr[0..colon].clone()) catch { _ => fail LinkError { why: "host must be an IPv4 address" } }
+    let port: u64 = std.num.parse_u64(addr[colon + 1..addr.len()].clone()) catch { _ => fail LinkError { why: "bad port" } }
+    let sa: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip, port: port.to_u16() }
+    let cfg: tls.ClientConfig = proto.tls_client_config(token) catch { proto.SecureError { why } => fail LinkError { why, fatal: true } }
+    let seed: [u8; 32] = [0; 32]
+    let r: Vec<u8> = std.sys.Random.bytes(32) catch { _ => fail LinkError { why: "no randomness for TLS", fatal: true } }
+    for i in 0..32 { seed[i] = r[i] }
+    let sec: proto.Secure = proto.Secure.client(move cfg, seed, std.time.Timestamp { ns: std.time.wall_ns() }) catch {
+        proto.SecureError { why } => fail LinkError { why, fatal: true },
+    }
+    let fd: std.os.Fd = std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch {
+        std.sys.IoError { kind, .. } => {
+            sec.close()
+            fail LinkError { why: "cannot reach offsited at $addr: ${std.text.show(kind)}" }
+        },
+    }
+    let l: Link = Link { fd, sec, dec: proto.Decoder.new(), buf: std.bytes.Bytes.with_capacity(buf_cap), plain: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), bytes_in: 0 }
+    errdefer l.close()
+    let deadline: u64 = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        l.push_out() catch { std.sys.IoError { kind, .. } => fail LinkError { why: "TLS handshake failed: ${std.text.show(kind)}" } }
+        if l.sec.is_open() { break }
+        let more: bool = l.pull(deadline) catch {
+            std.sys.IoError { kind, .. } => fail LinkError { why: "TLS handshake failed: ${std.text.show(kind)}" },
+            LinkError { why, fatal } => fail LinkError { why: if why == "offsited closed the connection" { "TLS handshake failed: offsited closed the connection (is it older than this client?)" } else { why }, fatal },
+        }
+        if !more { fail LinkError { why: "TLS handshake failed: offsited did not answer (is it from before TLS? update it: git pull, then reinstall the daemon)" } }
+    }
+    l
+}
+
 pub fn Link.close(move l: Link) needs { std.sys.Net } {
-    std.sys.Net.close_quiet(move l.fd)
+    let Link { fd, sec, .. } = l
+    sec.close()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends what TLS has queued, blocking until the socket takes all of it.
+fn Link.push_out(mut l: Link) needs { std.sys.Net } fails { std.sys.IoError } {
+    if l.sec.pending() == 0 { return }
+    let n: u64 = l.sec.pending()
+    std.sys.Net.send(l.fd, l.sec.out.view_of()[l.sec.out_at..l.sec.out.len()])?
+    l.sec.sent(n)
 }
 
 pub fn Link.send(mut l: Link, m: proto.ClientMsg) needs { std.sys.Net } fails { std.sys.IoError } {
     l.out.clear()
     proto.encode_client(m, mut l.out)
-    std.sys.Net.send(l.fd, l.out.view_of())?
+    l.sec.seal(l.out.view_of()) catch { proto.SecureError { .. } => fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
+    l.push_out()?
+}
+
+/// Reads what has arrived (waiting until `deadline` for something) and passes it through TLS:
+/// plaintext goes to the decoder. False when nothing came before the deadline.
+fn Link.pull(mut l: Link, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, LinkError } {
+    loop {
+        std.sys.Net.set_nonblocking(l.fd, true)?
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(l.fd, mut l.buf, 1 << 20)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            _ => ?,
+        }
+        std.sys.Net.set_nonblocking(l.fd, false)?
+        match got {
+            .Some(0) => fail LinkError { why: "offsited closed the connection" },
+            .Some(n) => {
+                l.bytes_in += n
+                l.plain.clear()
+                l.sec.feed(l.buf.view_of(), mut l.plain) catch { proto.SecureError { why } => fail LinkError { why } }
+                l.buf.clear()
+                if l.plain.len() > 0 { l.dec.push(l.plain.view_of()) }
+                // Handshake replies and KeyUpdate answers.
+                l.push_out()?
+                if l.sec.peer_closed { fail LinkError { why: "offsited closed the connection" } }
+                return true
+            },
+            .None => {
+                if std.sys.Clock.now() >= deadline { return false }
+                // Short sleep: bounds measurement error to ~0.1 ms without a busy spin.
+                std.sys.Clock.sleep(std.time.nanos(100_000))
+            },
+        }
+    }
 }
 
 /// The next message, or `.None` if none arrives before `deadline` (a `Clock.now()` value).
@@ -99,43 +208,23 @@ pub fn Link.next(mut l: Link, deadline: u64) -> Option<proto.ServerMsg>
             }
             return .Some(msg)
         }
-        std.sys.Net.set_nonblocking(l.fd, true)?
-        let got: Option<u64> = try {
-            .Some(std.sys.Net.recv_upto(l.fd, mut l.buf, 1 << 20)?)
-        } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => .None,
-            _ => ?,
-        }
-        std.sys.Net.set_nonblocking(l.fd, false)?
-        match got {
-            .Some(0) => fail LinkError { why: "offsited closed the connection" },
-            .Some(n) => {
-                l.bytes_in += n
-                l.dec.push(l.buf.view_of())
-                l.buf.clear()
-            },
-            .None => {
-                if std.sys.Clock.now() >= deadline { return .None }
-                // Short sleep: bounds measurement error to ~0.1 ms without a busy spin.
-                std.sys.Clock.sleep(std.time.nanos(100_000))
-            },
-        }
+        if !l.pull(deadline)? { return .None }
     }
 }
 
 /// Asks the daemon whether `token` (or this device) would be let in, without taking over from
 /// the client already connected: its "ok: ..." summary, or a failure with its reason.
 pub fn Link.check(addr: str, token: str) -> str
-    needs { std.sys.Net, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { LinkError } {
-    let colon: u64 = addr.find(":") catch { NotFound { .. } => fail LinkError { why: "address must be HOST:PORT" } }
-    let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(addr[0..colon].clone()) catch { _ => fail LinkError { why: "host must be an IPv4 address" } }
-    let port: u64 = std.num.parse_u64(addr[colon + 1..addr.len()].clone()) catch { _ => fail LinkError { why: "bad port" } }
-    let sa: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip, port: port.to_u16() }
-    let fd: std.os.Fd = std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch {
-        std.sys.IoError { kind, .. } => fail LinkError { why: "cannot reach offsited at $addr: ${std.text.show(kind)}" },
+    let l: Link = Link.secure(addr, token, 65536) catch {
+        // As in `open`: a server that cannot prove this token is asked without it.
+        LinkError { why, fatal: false } if token != "" && why.starts_with("TLS") => {
+            let said: str = Link.check(addr, "")?
+            return "$said (note: it did not prove it holds this device's token: the token was rotated, or pair again)"
+        },
+        e => fail e,
     }
-    let l: Link = Link { fd, dec: proto.Decoder.new(), buf: std.bytes.Bytes.with_capacity(65536), out: std.bytes.Bytes.new(), bytes_in: 0 }
     defer l.close()
     l.send(proto.ClientMsg.Check { version: proto.VERSION, token: token.clone() }) catch {
         std.sys.IoError { kind, .. } => fail LinkError { why: "check failed: ${std.text.show(kind)}" },

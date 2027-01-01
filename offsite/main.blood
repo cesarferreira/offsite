@@ -58,7 +58,7 @@ fn default_addr(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
 /// `pair HOST CODE`: presents a code from `offsited pair` and keeps the token the daemon hands
 /// back, so this device connects from then on.
 fn pair(host: str, code: str, home: str) -> str
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { LinkError } {
     let t: Target = resolve_target(host)?
     if t.addr == "" { fail LinkError { why: "$host is not on your tailnet: pairing needs offsited --tailscale on a tailnet device (over ssh the token is fetched by itself)", fatal: true } }
