@@ -25,7 +25,9 @@ version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' "$here/offsite/package.blood")
 app="$out/Offsite.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-install -m 0755 "$here/bin/offsite" "$app/Contents/MacOS/offsite"
+# Not MacOS/offsite: on a case-insensitive disk (the macOS default) that is the same file as the
+# MacOS/Offsite launcher below, which would overwrite the client with itself.
+install -m 0755 "$here/bin/offsite" "$app/Contents/MacOS/offsite-client"
 
 cat > "$app/Contents/MacOS/Offsite" <<'EOF'
 #!/bin/sh
@@ -33,7 +35,7 @@ cat > "$app/Contents/MacOS/Offsite" <<'EOF'
 # The client never logs what you browse (URLs, titles, file names), so the log holds only
 # connection errors.
 mkdir -p "$HOME/.offsite"
-exec "$(dirname "$0")/offsite" connect 2>>"$HOME/.offsite/client.log"
+exec "$(dirname "$0")/offsite-client" connect 2>>"$HOME/.offsite/client.log"
 EOF
 chmod 0755 "$app/Contents/MacOS/Offsite"
 
@@ -73,6 +75,7 @@ if [ -n "$addr" ]; then
 fi
 if [ "$(uname -s)" = Darwin ]; then
     plutil -lint "$app/Contents/Info.plist" >/dev/null
-    codesign --force --deep --sign - "$app" >/dev/null 2>&1 || echo "note: ad hoc signing failed; the app may need right-click > Open the first time" >&2
+    # The client first, then the bundle: --deep does not reach a Mach-O beside a script executable.
+    { codesign --force --sign - "$app/Contents/MacOS/offsite-client" && codesign --force --sign - "$app"; } >/dev/null 2>&1 || echo "note: ad hoc signing failed; the app may need right-click > Open the first time" >&2
 fi
 echo "built $app"
