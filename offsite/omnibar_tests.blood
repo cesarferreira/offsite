@@ -30,3 +30,10 @@ test "a forced search drops the question mark" {
     assert omnibar_nav("  ?  node.js ") == proto.ClientMsg.Nav { kind: .Search, url: "node.js" }
     assert omnibar_nav(" example.com ") == proto.ClientMsg.Nav { kind: .Go, url: "example.com" }
 }
+
+test "the address bar hints at typing on a blank tab" {
+    assert address_label(false, "", "about:blank") == ("Search or type a URL  (click here or Cmd+L)", true)
+    assert address_label(false, "", "https://example.com/") == ("https://example.com/", false)
+    assert address_label(true, "", "https://example.com/") == ("|  Search or type a URL", true)
+    assert address_label(true, "kittens", "https://example.com/") == ("kittens|", false)
+}

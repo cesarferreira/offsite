@@ -265,7 +265,8 @@ Shortcuts use Cmd on macOS, Ctrl on Linux:
 | 1–8 / 9 | Show that tab / the last tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 
-- **Address bar:** takes an address or search terms. Text with a scheme (`https://`, `about:`), or
+- **Address bar:** the line under the tabs. Click it or press Cmd+L (a new tab opens ready to
+  type; a blank tab says "Search or type a URL"), type, then Enter. It takes an address or search terms. Text with a scheme (`https://`, `about:`), or
   whose host is `localhost`, an IP address, has a port, or has a dot between labels (`example.com`,
   `node.js`) opens as an address. Anything else, including text with spaces, is searched on the
   daemon's `--search` page. A leading `?` always searches.

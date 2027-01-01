@@ -55,3 +55,17 @@ fn ascii_lower(s: str) -> str {
     for i in 0..s.len() { b.push_byte(lower(s.byte(i).to_i32()).to_u8()) }
     b.to_str() ?? ""
 }
+
+/// Placeholder shown in the address bar when there is nothing else to show there.
+pub const ADDRESS_HINT: str = "Search or type a URL"
+
+/// What the address bar shows, and whether it is a placeholder (drawn dimmed): the draft while
+/// editing, the page's address otherwise, and a hint at how to type one on a blank tab.
+pub fn address_label(editing: bool, draft: str, url: str) -> (str, bool) {
+    if editing {
+        if draft == "" { return ("|  $ADDRESS_HINT", true) }
+        return ("${draft}|", false)
+    }
+    if url == "" || url == "about:blank" { return ("$ADDRESS_HINT  (click here or Cmd+L)", true) }
+    (url.clone(), false)
+}
