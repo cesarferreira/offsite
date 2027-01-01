@@ -82,6 +82,14 @@ pub struct BloodOptions {
     pub extra_args: Vec<str> = [],
 }
 
+/// `blood-browser serve --cdp` on loopback at the port offsited then waits on (blood-browser's own
+/// default is 9222), then the extra arguments.
+pub fn blood_args(o: BloodOptions) -> Vec<str> {
+    let args: Vec<str> = ["serve", "--cdp", "--host", "127.0.0.1", "--port", "${o.port}"]
+    for a in o.extra_args { args.push(a.clone()) }
+    args
+}
+
 /// Starts `blood-browser serve --cdp` and waits for its DevTools endpoint on 127.0.0.1:port,
 /// found the standard way: `GET /json/version` answers `webSocketDebuggerUrl`.
 pub fn launch_blood(o: BloodOptions) -> Chrome
@@ -93,8 +101,7 @@ pub fn launch_blood(o: BloodOptions) -> Chrome
         fail DaemonError { why: "port ${o.port} is already serving DevTools; stop that or pass --engine-port" }
     }
     let cmd: std.sys.Command = std.sys.command(o.binary)
-    cmd.args = ["serve", "--cdp"]
-    for a in o.extra_args { cmd.args.push(a.clone()) }
+    cmd.args = blood_args(o)
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
     opts.stdin = .Null
     opts.stdout = .Null

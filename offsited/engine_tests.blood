@@ -32,3 +32,8 @@ test "knows when a response body is complete" {
     assert !response_complete("HTTP/1.1 200 OK\r\nContent-Type: x\r\n\r\n{}")
     assert !response_complete("HTTP/1.1 200 OK\r\n")
 }
+
+test "blood-browser is told the port offsited waits on" {
+    let o: BloodOptions = BloodOptions { binary: "bb", port: 9333, dir: "/d", extra_args: ["--x"] }
+    assert blood_args(o) == ["serve", "--cdp", "--host", "127.0.0.1", "--port", "9333", "--x"]
+}
