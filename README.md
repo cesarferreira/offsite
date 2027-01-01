@@ -277,9 +277,13 @@ Shortcuts use Cmd on macOS, Ctrl on Linux:
   Enter or a click opens. An empty address lists bookmarks and recent pages.
 - **Tabs and toolbar:** click a tab to show it, × closes it, + opens one. The button after the
   star reloads (↻), or stops (✕) while loading; a loading tab shows ◌.
-- **Status line:** drawn by the client, never by the page: `connected · host · engine · round
-  trip · title`. A failed navigation says why (`could not open the page:
-  net::ERR_NAME_NOT_RESOLVED`) and keeps the failed address in the bar.
+- **Where the page runs:** the address starts with a `via mac-mini` chip naming the machine
+  that loads and renders it; its dot is green while connected, amber while connecting and red
+  when the connection is lost. The shown tab has the same teal accent.
+- **Status line:** drawn by the client, never by the page: the round trip to the server
+  (green under 40 ms, amber under 120 ms, red beyond), then the engine. A failed navigation
+  says why (`could not open the page: net::ERR_NAME_NOT_RESOLVED`) and keeps the failed address
+  in the bar.
 - **Answers:** every action (navigate, tab, bookmark, copy, save) is answered by the daemon. A
   refusal shows why, and an action unanswered after 10 s is reported rather than forgotten. A
   click or keypress that lands just as a tab switch or resize takes effect is dropped instead of

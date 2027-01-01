@@ -53,6 +53,25 @@ pub struct Viewer {
     /// Why there is no connection, drawn over the last frame ("" while connected). Page input is
     /// dropped meanwhile, never queued for later.
     pub offline: str = "",
+    /// The machine the pages run on, as the route chip names it, and whether the connection
+    /// to it is up.
+    pub route: str = "",
+    pub linked: bool = false,
+    /// The last measured round trip (ns, 0 = none yet).
+    pub rtt: u64 = 0,
+}
+
+/// The remote session's accent: the route chip and the shown tab.
+const ACCENT: u32 = 0x2dd4bf
+
+/// Green while connected, amber while connecting, red when the connection is lost.
+pub fn link_color(linked: bool, offline: bool) -> u32 {
+    if offline { 0xf87171 } else if linked { 0x4ade80 } else { 0xfbbf24 }
+}
+
+/// The round trip, coloured by how it feels: green under 40 ms, amber under 120 ms, red beyond.
+pub fn rtt_color(rtt_ns: u64) -> u32 {
+    if rtt_ns < 40_000_000 { 0x4ade80 } else if rtt_ns < 120_000_000 { 0xfbbf24 } else { 0xf87171 }
 }
 
 impl ui.App<Msg> for Viewer {
@@ -82,17 +101,33 @@ impl ui.App<Msg> for Viewer {
         let veil_hint: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xb0b0b0, 1.0)) })
         let veil_text: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xffffff, 1.0)) })
         let sug_on: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2d4a7a, 1.0)), pad: ui.Insets.xy(12.0, 5.0) })
+        // The route chip: where the page really runs, at the start of the address.
+        let chip: ui.StyleId = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0x123f3b, 1.0)),
+            border: .Some(ui.Color.from_rgb(0x1f6f66, 1.0)),
+            border_w: 1.0,
+            radius: 4.0,
+            pad: ui.Insets.xy(7.0, 1.0),
+        })
+        let chip_text: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x99f6e4, 1.0)) })
+        let dot: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(link_color(s.linked, s.offline != ""), 1.0)) })
+        let rtt_text: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(rtt_color(s.rtt), 1.0)) })
+        let accent: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ACCENT, 1.0)) })
         v.col("root", ui.Box { gap: 0.0 }) { mut v =>
             v.row("strip", ui.Box { w: .Fill, h: .Fixed(TABBAR_H), gap: 0.0, style: strip }) { mut v =>
                 if inset > 0.0 { v.row("buttons", ui.Box { w: .Fixed(inset), h: .Fixed(TABBAR_H), gap: 0.0 }) { mut v => } }
                 for i in 0..s.tabs.len() {
                     let t: proto.TabInfo = s.tabs[i].clone()
                     let on: bool = t.id == s.active_tab
-                    v.row("tab${t.id}", ui.Box { w: .Fixed(tw), h: .Fixed(TABBAR_H), gap: 0.0, style: if on { tab_on } else { tab_off } }) { mut v =>
-                        v.row("label${t.id}", ui.Box { w: .Fixed(tw - CLOSE_W - 10.0), gap: 0.0 }) { mut v =>
-                            v.text("name${t.id}", tab_label(t, tw), if on { label_on } else { label_off })
+                    v.col("tabc${t.id}", ui.Box { w: .Fixed(tw), h: .Fixed(TABBAR_H), gap: 0.0 }) { mut v =>
+                        // The shown tab carries the remote session's accent along its top.
+                        if on { v.row("acc${t.id}", ui.Box { w: .Fixed(tw), h: .Fixed(2.0), gap: 0.0, style: accent }) { mut v => } }
+                        v.row("tab${t.id}", ui.Box { w: .Fixed(tw), h: .Fixed(if on { TABBAR_H - 2.0 } else { TABBAR_H }), gap: 0.0, style: if on { tab_on } else { tab_off } }) { mut v =>
+                            v.row("label${t.id}", ui.Box { w: .Fixed(tw - CLOSE_W - 10.0), gap: 0.0 }) { mut v =>
+                                v.text("name${t.id}", tab_label(t, tw), if on { label_on } else { label_off })
+                            }
+                            v.text("close${t.id}", "×", label_off)
                         }
-                        v.text("close${t.id}", "×", label_off)
                     }
                 }
                 v.row("new", ui.Box { w: .Fixed(NEW_TAB_W), h: .Fixed(TABBAR_H), gap: 0.0, style: tab_off }) { mut v =>
@@ -103,9 +138,16 @@ impl ui.App<Msg> for Viewer {
                 v.text("star", if s.bookmarked { "★" } else { "☆" }, if s.bookmarked { star_on } else { stat })
                 v.text("reload", if s.loading { "✕" } else { "↻" }, stat)
                 let (shown, hint) = address_label(s.editing, s.draft, s.url)
-                v.row("field", ui.Box { w: .Fixed(address_width(s.win_w)), gap: 0.0, style: field }) { mut v =>
+                v.row("field", ui.Box { w: .Fixed(address_width(s.win_w)), gap: 8.0, align: .Center, style: field }) { mut v =>
+                    if s.route != "" {
+                        v.row("route", ui.Box { w: .Hug, gap: 5.0, align: .Center, style: chip }) { mut v =>
+                            v.text("routedot", "●", dot)
+                            v.text("routename", "via ${s.route}", chip_text)
+                        }
+                    }
                     v.text("addr", shown, if hint { stat } else { addr })
                 }
+                if s.linked && s.rtt > 0 { v.text("rtt", "${ms(s.rtt)} ms", rtt_text) }
                 v.text("status", s.status.clone(), stat)
             }
             if s.editing {
@@ -318,6 +360,7 @@ fn run_window_with(cfg: WindowConfig, first_token: str) -> u8
         host: if cfg.label != "" { cfg.label.clone() } else if cfg.ssh != "" { cfg.ssh.clone() } else { cfg.addr.clone() },
         trace: std.sys.Env.var("OFFSITE_TRACE_EVENTS") is .Some(_),
     }
+    st.app.route = st.host.clone()
     // Retina displays get frames at their full pixel density.
     st.scale = if cfg.screenshot != "" { 1 } else {
         let d: f32 = (sh.display_at_pointer() ?? ui.DisplayMetrics.zero()).scale
@@ -352,6 +395,7 @@ fn run_window_with(cfg: WindowConfig, first_token: str) -> u8
                 if std.sys.Clock.now() - connected_at > 3_000_000_000 { backoff = RECONNECT_MIN_NS }
                 std.sys.Stdio.eprintln("offsite: $why; reconnecting in ${backoff / 1_000_000} ms")
                 st.app.status = "$why; reconnecting..."
+                st.app.linked = false
                 st.app.offline = "Disconnected from ${st.host}: $why"
                 match idle(mut st, mut sh, mut w, std.sys.Clock.now() + backoff) {
                     Idle.Closed => return 0,
@@ -453,8 +497,10 @@ fn serve(mut st: WinState, mut sh: ui.Window, mut w: ui.Scene<Msg>, cfg: WindowC
         st.new_token = welcome.token.clone()
     }
     st.app.url = welcome.url
-    st.app.status = "connected"
+    st.app.status = ""
     st.app.offline = ""
+    st.app.linked = true
+    st.app.rtt = 0
     st.rtt = 0
     st.ping_at = 0
     // Unanswered actions belonged to the last connection; they are not resent.
@@ -813,7 +859,10 @@ fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bo
         },
         proto.ServerMsg.Pong(sent) => {
             let now: u64 = std.sys.Clock.now()
-            if sent <= now { st.rtt = now - sent }
+            if sent <= now {
+                st.rtt = now - sent
+                st.app.rtt = st.rtt
+            }
             false
         },
         proto.ServerMsg.Stats { quality, kbit_s, .. } => {
@@ -827,11 +876,10 @@ fn on_server(mut st: WinState, mut sh: ui.Window, move m: proto.ServerMsg) -> bo
 /// The app-owned status line: connection, host, engine, round trip, then the page title. The
 /// client's frame timings follow only with OFFSITE_TRACE_EVENTS.
 fn status_line(st: WinState, timing: str) -> str {
-    let parts: Vec<str> = ["connected", st.host.clone()]
-    if st.engine != "" { parts.push(st.engine.clone()) }
-    if st.rtt > 0 { parts.push("${ms(st.rtt)} ms RTT") }
+    // The host and round trip have their own chip and figure; the title is on the tab.
+    let parts: Vec<str> = []
     if st.app.loading { parts.push("loading") }
-    if st.app.title != "" { parts.push(st.app.title.clone()) }
+    if st.engine != "" { parts.push(st.engine.clone()) }
     if st.trace { parts.push(timing.clone()) }
     std.text.join(parts, "  ·  ")
 }
