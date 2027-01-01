@@ -60,7 +60,7 @@ pub fn data_url(html: str) -> str {
 /// frame does not decode (counted as "not the expected colour" by the caller).
 pub fn centre_brightness(jpeg: [u8]) -> u64 {
     // Scale is in eighths: 1/8 size is plenty for one pixel and much faster.
-    let img: image.Image = image.jpeg_decode(jpeg, image.Caps.default(), 1) catch { e => { dbg(e); return 999 } }
+    let img: image.Image = image.jpeg_decode(jpeg, image.Caps.default(), 1) catch { _ => { return 999 } }
     if img.w == 0 || img.h == 0 { return 999 }
     let px: u64 = img.pixels.len() / (img.w.to_u64() * img.h.to_u64())
     let at: u64 = ((img.h.to_u64() / 2) * img.w.to_u64() + img.w.to_u64() / 2) * px
