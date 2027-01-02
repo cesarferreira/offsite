@@ -1,7 +1,7 @@
 <div align="center">
   <h1>offsite</h1>
   <p>
-    Browse from this computer while another one does all the networking: this one only sees pixels
+    A remote browser for machines you own: the server runs Chromium or Blood Browser and does all the networking, a native client shows its pixels and sends back your input
   </p>
 
   <p>
@@ -13,7 +13,7 @@
     <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
   </p>
 
-  <img src="public/demo.gif" width="900" alt="offsite client browsing Wikipedia and OpenStreetMap on a mac-mini">
+  <img src="public/header.png" width="900" alt="offsite client showing cesarferreira.com via mac-mini, with the Inspect button and the blood engine label">
 </div>
 
 Offsite splits a browser across two computers you own:
