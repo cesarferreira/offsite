@@ -16,7 +16,9 @@ namespace offsite
 /// How long a flip takes.
 pub const FLIP_NS: u64 = 520_000_000
 /// The flip button's slot in the toolbar, right of reload.
-pub const FLIP_W: f32 = 28.0
+pub const FLIP_W: f32 = 92.0
+/// The button's own width inside that slot (the rest is the toolbar's gap).
+pub const FLIP_BUTTON_W: f32 = 80.0
 /// Rows kept for each log.
 pub const LOG_ROWS: u64 = 40
 /// Seconds of history the sparklines show.

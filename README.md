@@ -265,8 +265,8 @@ Shortcuts use Cmd on macOS, Ctrl on Linux:
 - **Suggestions:** while editing, matching bookmarks (★) and history appear below; Up/Down pick,
   Enter or a click opens. An empty address lists bookmarks and recent pages.
 - **Tabs and toolbar:** click a tab to show it, × closes it, + opens one. The button after the
-  star reloads (↻), or stops (✕) while loading; a loading tab shows ◌. The ⇄ after it flips the
-  window over to the link inspector.
+  star reloads (↻), or stops (✕) while loading; a loading tab shows ◌. The ⇄ Inspect button after
+  it flips the window over to the link inspector.
 - **Link inspector:** the back of the window. It turns over like a card and shows, live and
   colour-coded, what crosses the encrypted link: every message each way with its size (repeats
   folded), rates and totals in and out, frames, fps, JPEG quality, round trip, a minute of

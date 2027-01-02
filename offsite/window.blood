@@ -6,7 +6,7 @@ namespace offsite
 // Shortcuts (Cmd on macOS, Ctrl on Linux): L edit address, [ back, ] forward, R reload,
 // . stop loading, C copy the page selection to this machine's clipboard, V paste this machine's clipboard,
 // X copy then cut, D bookmark the page, T new tab, W close tab, 1-8 that tab, 9 the last tab, Ctrl+Tab and
-// Ctrl+Shift+Tab next and previous tab, Shift+I (or the ⇄ button) flips the window over to the link
+// Ctrl+Shift+Tab next and previous tab, Shift+I (or the ⇄ Inspect button) flips the window over to the link
 // inspector and back. Everything else goes to the page.
 
 pub const TOOLBAR_H: f32 = 36.0
@@ -124,6 +124,15 @@ impl ui.App<Msg> for Viewer {
         let dot: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(link_color(s.linked, s.offline != ""), 1.0)) })
         let rtt_text: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(rtt_color(s.rtt), 1.0)) })
         let accent: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ACCENT, 1.0)) })
+        let flip_btn: ui.StyleId = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0x0e2a33, 1.0)),
+            hover_bg: .Some(ui.Color.from_rgb(0x12404d, 1.0)),
+            border: .Some(ui.Color.from_rgb(0x1d6b7d, 1.0)),
+            border_w: 1.0,
+            radius: 5.0,
+            pad: ui.Insets.xy(6.0, 2.0),
+        })
+        let flip_text: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.from_rgb(C_IN, 1.0)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
         let clip: ui.StyleId = v.style(ui.Style { clip_children: true, bg: .Some(ui.Color.from_rgb(0x1a1b1e, 1.0)) })
         v.col("root", ui.Box { gap: 0.0 }) { mut v =>
             v.row("strip", ui.Box { w: .Fill, h: .Fixed(TABBAR_H), gap: 0.0, style: strip }) { mut v =>
@@ -149,7 +158,11 @@ impl ui.App<Msg> for Viewer {
             v.row("bar", ui.Box { w: .Fill, h: .Fixed(TOOLBAR_H), gap: 12.0, align: .Center, style: bar }) { mut v =>
                 v.text("star", if s.bookmarked { "★" } else { "☆" }, if s.bookmarked { star_on } else { stat })
                 v.text("reload", if s.loading { "✕" } else { "↻" }, stat)
-                v.text("flip", "⇄", stat)
+                // The way to the link inspector, labelled so it is found.
+                v.row("flip", ui.Box { w: .Fixed(FLIP_BUTTON_W), gap: 5.0, align: .Center, justify: .Center, style: flip_btn }) { mut v =>
+                    v.text("flipi", "⇄", flip_text)
+                    v.text("flipt", "Inspect", flip_text)
+                }
                 let (shown, hint) = address_label(s.editing, s.draft, s.url)
                 v.row("field", ui.Box { w: .Fixed(address_width(s.win_w)), gap: 8.0, align: .Center, style: field }) { mut v =>
                     if s.route != "" {
